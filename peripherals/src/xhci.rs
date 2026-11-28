@@ -983,4 +983,118 @@ mod tests {
         assert_eq!(events.iter().map(|e| (e.0, e.1 >> 24, (e.2 >> 16) & 0x1f)).collect::<Vec<_>>(), [(ring, 1, 2), (ring + 16, 1, 2), (ring + 32, 1, 2)]);
         assert_eq!(devs.audio.as_mut().unwrap().take_output().1.len(), 288);
     }
+
+    /// A UVC webcam on a bulk endpoint, driven as Linux's uvcvideo does: five 16 KiB URBs
+    /// (`dwMaxPayloadTransferSize` 64 KiB over 512-byte packets, at most 32 a URB), resubmitted after
+    /// the interrupt that completed them, on a transfer ring of two segments that wraps many times
+    /// (a payload spans four URBs, a frame 38). Every frame comes, whole, at 30 a second.
+    #[test]
+    fn a_bulk_webcam_streams_across_ring_wraps() {
+        use emu_core::usb::{Camera, CAM_FRAME};
+        for lat in [0, 2_000_000] {
+            let mut ram = vec![0u8; 0x40000];
+            let mut devs = Devices { camera: Some(Camera::new()), ..Default::default() };
+            let mut x = Xhci::new(Layout { usb3: 0..1, usb2: 1..2 });
+            x.trace = false;
+            x.attach(&[Some(DevId::Camera)]);
+            const EVENTS_N: u64 = 256; // EVENTS..ERST
+            let (dcbaa, out, input, seg, buf) = (0x4000u64, 0x5000u64, 0x6000u64, [0x8000u64, 0x9000], 0x10000u64);
+            let (urbs, urb) = (5u64, 16384usize);
+            let mut d = Dma { ram: &mut ram, base: 0 };
+            wr64(&mut d, ERST, EVENTS);
+            wr32(&mut d, ERST + 8, EVENTS_N as u32);
+            wr64(&mut d, dcbaa + 8, out);
+            for (o, v) in [(0x58, 8), (0x50, dcbaa as u32), (0x54, 0), (0x38, RING as u32 | 1), (0x3c, 0), (0x628, 1), (0x638, EVENTS as u32), (0x630, ERST as u32), (0x634, 0), (0x620, 2), (0x20, 5)] {
+                x.write(o, v, &mut d, &mut devs);
+            }
+            x.write(PORTS + 0x10, PS_PR | PS_PP, &mut d, &mut devs);
+            // Enable Slot, Address Device (root port 2), Configure Endpoint (EP 1 IN, bulk)
+            wr32(&mut d, input + 4, 3);
+            wr32(&mut d, input + 32 + 4, 2 << 16);
+            wr64(&mut d, input + 64 + 8, 0x7800 | 1);
+            let cmd = |d: &mut Dma, k: u64, param: u64, control: u32| { wr64(d, RING + 16 * k, param); wr32(d, RING + 16 * k + 12, control | 1); };
+            cmd(&mut d, 0, 0, 9 << 10);
+            cmd(&mut d, 1, input, 11 << 10 | 1 << 24);
+            x.write(DB, 0, &mut d, &mut devs);
+            wr32(&mut d, input + 4, 1 << 3);
+            wr32(&mut d, input + 128 + 4, 512 << 16 | 6 << 3);
+            wr64(&mut d, input + 128 + 8, seg[0] | 1);
+            cmd(&mut d, 2, input, 12 << 10 | 1 << 24);
+            x.write(DB, 0, &mut d, &mut devs);
+            // the ring: two segments of 256 TRBs, each ending in a link (the second toggles the cycle)
+            wr64(&mut d, seg[0] + 16 * 255, seg[1]);
+            wr32(&mut d, seg[0] + 16 * 255 + 12, T_LINK << 10);
+            wr64(&mut d, seg[1] + 16 * 255, seg[0]);
+            wr32(&mut d, seg[1] + 16 * 255 + 12, T_LINK << 10 | 2);
+            // the camera configured and its default mode (YUYV 640x480, 30 fps) committed
+            let c = devs.camera.as_mut().unwrap();
+            assert!(c.setup([0, 9, 1, 0, 0, 0, 0, 0]));
+            c.control_in(0);
+            assert!(c.setup([0x21, 1, 0, 2, 1, 0, 34, 0]));
+            c.control_out(&[0, 0, 1, 1, 0x15, 0x16, 0x05, 0]);
+            // the driver's side: the ring's enqueue pointer, the event ring's dequeue pointer
+            let (mut enq, mut pcs, mut ev, mut ccs) = ((0usize, 0u64), true, 0u64, true);
+            let mut urb_at = std::collections::HashMap::new();
+            let submit = |d: &mut Dma, k: u64, enq: &mut (usize, u64), pcs: &mut bool, urb_at: &mut std::collections::HashMap<u64, u64>| {
+                let a = seg[enq.0] + 16 * enq.1;
+                wr64(d, a, buf + k * urb as u64);
+                wr32(d, a + 8, urb as u32);
+                wr32(d, a + 12, T_NORMAL << 10 | 1 << 5 | 1 << 2 | *pcs as u32);
+                urb_at.insert(a, k);
+                enq.1 += 1;
+                if enq.1 == 255 {
+                    // the link TRB is handed to the controller with the producer's cycle
+                    let l = seg[enq.0] + 16 * 255;
+                    wr32(d, l + 12, (rd32(d, l + 12) & !1) | *pcs as u32);
+                    if enq.0 == 1 { *pcs = !*pcs; }
+                    *enq = (1 - enq.0, 0);
+                }
+            };
+            for k in 0..urbs { submit(&mut d, k, &mut enq, &mut pcs, &mut urb_at); }
+            x.write(DB + 4, 3, &mut d, &mut devs);
+            // uvcvideo's bulk decode: a payload ends with a short URB or at 64 KiB. The driver runs on
+            // the interrupt, at most every `lat`: it acknowledges, takes the events, moves the
+            // dequeue pointer, then resubmits the URBs (uvcvideo's work queue)
+            let (mut payload, mut header, mut frame, mut frames) = (0usize, None::<u8>, 0usize, Vec::new());
+            let (mut now, mut next_irq) = (0u64, 0u64);
+            while now < 2_000_000_000 {
+                now += 500_000;
+                x.tick(now, &mut d, &mut devs);
+                if !x.irq() || now < next_irq { continue; }
+                next_irq = now + lat;
+                x.write(0x24, STS_EINT, &mut d, &mut devs);
+                x.write(0x620, 3, &mut d, &mut devs);
+                let mut done = Vec::new();
+                loop {
+                    let e = EVENTS + 16 * ev;
+                    let control = rd32(&d, e + 12);
+                    if (control & 1 != 0) != ccs { break; }
+                    ev += 1;
+                    if ev == EVENTS_N { ev = 0; ccs = !ccs; }
+                    if (control >> 10) & 0x3f != T_TRANSFER_EV { continue; }
+                    let (trb, status) = (rd64(&d, e), rd32(&d, e + 8));
+                    let k = urb_at.remove(&trb).expect("an event for a queued URB");
+                    let n = urb - (status & 0xff_ffff) as usize;
+                    let b = d.get(buf + k * urb as u64, n).unwrap().to_vec();
+                    payload += n;
+                    let mut data = n;
+                    if header.is_none() && n >= 2 { header = Some(b[1]); data -= 2; }
+                    frame += data;
+                    if n < urb || payload >= 65536 {
+                        if header.is_some_and(|h| h & 2 != 0) { frames.push((now, frame)); frame = 0; }
+                        (payload, header) = (0, None);
+                    }
+                    done.push(k);
+                }
+                x.write(0x638, (EVENTS + 16 * ev) as u32 | 8, &mut d, &mut devs);
+                x.write(0x63c, 0, &mut d, &mut devs);
+                for k in done {
+                    submit(&mut d, k, &mut enq, &mut pcs, &mut urb_at);
+                    x.write(DB + 4, 3, &mut d, &mut devs);
+                }
+            }
+            assert!(frames.iter().all(|f| f.1 == CAM_FRAME), "whole frames");
+            assert_eq!(frames.len(), 60, "30 fps for 2 s (driver every {} ms); the last at {} ms", lat / 1_000_000, frames.last().map_or(0, |f| f.0 / 1_000_000));
+        }
+    }
 }
