@@ -1,8 +1,8 @@
 //! The QPU shader JIT: runs of V3D 4.2 instructions become blocks of the shared `simd_jit` IR
-//! (16-lane vectors and lane masks), compiled to AArch64 NEON natively (WebAssembly SIMD in the
-//! browser once that backend is in).
+//! (16-lane vectors and lane masks), compiled to AArch64 NEON natively and to WebAssembly SIMD
+//! in the browser.
 //!
-//! A block is a run of ALU instructions without control flow, lowered exactly as `Thread::alu`
+//! A block is a run of ALU instructions, lowered exactly as `Thread::alu`
 //! runs them (operands read first, uniform signals, add then mul writes, flag pushes and
 //! updates, result signals, and the one-instruction delay of SFU results to r4 and of
 //! `ldvary`'s C coefficient to r5). The thread's state maps onto the block's:
@@ -19,11 +19,13 @@
 //!
 //! A block may have one thread switch (`thrsw`) and then ends at its second delay slot (where
 //! the program may end: the interpreter's bookkeeping of thread switches is done after the
-//! block). It ends before a branch, an instruction it cannot take (rare ops,
-//! `ldvpm`, `setmsf`, rotation by r5, `ldtlb`, `ldunifa`, writes to UNIFA or the barrier),
-//! and before an `ldtmu` whose request was made in the block itself. It starts only where the
-//! interpreter has nothing pending (no branch delay slots, no delayed write, not in a final
-//! thread switch's delay slots).
+//! block). A branch ends a block with its three delay slots, if they fit: flag A at the branch
+//! is kept in flag 2, and the branch (and a reload of the uniform stream) is decided after the
+//! block. A block ends before an instruction it cannot take (the 16-bit-pair ops, `ldvpm`,
+//! `setmsf`, rotation by r5, `ldtlb`, `ldunifa`, writes to UNIFA or the barrier), and before an
+//! `ldtmu` whose request was made in the block itself. It starts only where the interpreter has
+//! nothing pending (no branch delay slots, no delayed write, not in a final thread switch's
+//! delay slots).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -175,13 +177,43 @@ pub use simd_jit::set_reset_count;
 
 /// Blocks by the instruction words they were made from: the same shader in the next job (or on
 /// another render worker) gets the same code without compiling it again.
-type Cache = HashMap<Vec<u64>, Option<Arc<Blk>>>;
+/// Blocks (or "none") by every instruction word looking for them examined, found again by the
+/// first word: each render worker looks blocks up again for each job (memory is mapped anew), and
+/// comparing words through the instruction cache costs much less than lowering a block again.
+#[derive(Default)]
+struct Cache {
+    by_words: HashMap<Vec<u64>, Option<Arc<Blk>>>,
+    by_first: HashMap<u64, Vec<Vec<u64>>>,
+}
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 const CACHE_MAX: usize = 8192;
 
 /// The block starting with the instructions `fetch(k)` gives (decoded, with their words), if
 /// there is one worth running. Instructions are fetched only as far as the block reaches.
 pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>> {
+    let first = fetch(0);
+    {
+        let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = c.as_ref() {
+            for key in c.by_first.get(&first.1).into_iter().flatten() {
+                if (1..key.len()).all(|k| fetch(k).1 == key[k]) { return c.by_words[key].clone(); }
+            }
+        }
+    }
+    let blk = make_block(&mut |k| if k == 0 { first } else { fetch(k) });
+    let (key, blk) = blk;
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = c.get_or_insert_with(Cache::default);
+    if c.by_words.len() >= CACHE_MAX { *c = Cache::default(); }
+    if !c.by_words.contains_key(&key) {
+        c.by_first.entry(key[0]).or_default().push(key.clone());
+        c.by_words.insert(key, blk.clone());
+    }
+    blk
+}
+
+/// `block_for` without the cache: the block, and the words of every instruction looked at.
+fn make_block(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> (Vec<u64>, Option<Arc<Blk>>) {
     let mut low = Low::new();
     let mut insts: Vec<(Inst, u64)> = Vec::new();
     let mut get = |insts: &mut Vec<(Inst, u64)>, k: usize| -> Inst { while insts.len() <= k { insts.push(fetch(insts.len())); } insts[k].0 };
@@ -207,13 +239,9 @@ pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>
         }
         n += 1;
     }
-    if n < MIN_INSNS { return None; }
-    let key: Vec<u64> = insts[..n].iter().map(|x| x.1).collect();
-    {
-        let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = c.as_ref().and_then(|m| m.get(&key)) { return b.clone(); }
-    }
     let stop = if stats_on() { describe(Some(&get(&mut insts, n))) } else { String::new() };
+    let key: Vec<u64> = insts.iter().map(|x| x.1).collect();
+    if n < MIN_INSNS { return (key, None); }
     if stats_on() {
         let raw = low.b.len();
         let b = low.clone_block();
@@ -224,11 +252,7 @@ pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>
                   ops(&b, &|x| matches!(x, simd_jit::Node::Reg(_) | simd_jit::Node::Store(..) | simd_jit::Node::StoreAll(..))));
     }
     let blk = low.finish(n as u32).map(|mut b| { if let Some(x) = Arc::get_mut(&mut b) { x.stop = stop; } b });
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let m = c.get_or_insert_with(HashMap::new);
-    if m.len() >= CACHE_MAX { m.clear(); }
-    m.insert(key, blk.clone());
-    blk
+    (key, blk)
 }
 
 /// Lowering state: what the block has read and written so far.
