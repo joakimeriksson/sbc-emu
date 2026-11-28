@@ -24,6 +24,7 @@ pub mod bin;
 pub mod render;
 pub mod par;
 pub mod raster;
+pub mod capture;
 
 use std::collections::HashMap;
 pub use mem::Gmem;
@@ -212,6 +213,8 @@ pub struct Exec {
     pub host_ns: [u64; 4],
     /// bin jobs run, for the marks they leave in tile list memory
     bins: u32,
+    /// `SBC_V3D_CAPTURE`: jobs being written out for replay (`capture`)
+    capture: Option<capture::Capture>,
 }
 
 /// A job as the kernel started it.
@@ -229,6 +232,7 @@ struct Done { gen: u64, hub: bool, bits: u32, reg: Option<(usize, u32)>, counter
 
 impl Exec {
     fn run(&mut self, job: &Job, ram: &mut [u8], pt: u64, mmu: bool, gen: u64) -> Done {
+        if let Some(c) = self.capture.as_mut() { c.job(job, ram, pt, mmu, self.bins); }
         let t0 = Clock::now();
         let mut m = Gmem::new(ram, pt, mmu);
         let (k, hub, bits, reg, counter) = match job {
@@ -381,7 +385,7 @@ impl V3d {
     pub fn new() -> V3d {
         LOG_ON.store(std::env::var_os("SBC_V3D_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
         if let Some(n) = std::env::var("SBC_V3D_TRACE").ok().and_then(|s| s.parse().ok()) { TRACE.store(n, std::sync::atomic::Ordering::Relaxed); }
-        let exec = Exec { code: Code::default(), binned: HashMap::new(), bin_jobs: HashMap::new(), jobs: [0; 4], insns: 0, host_ns: [0; 4], bins: 0 };
+        let exec = Exec { code: Code::default(), binned: HashMap::new(), bin_jobs: HashMap::new(), jobs: [0; 4], insns: 0, host_ns: [0; 4], bins: 0, capture: capture::Capture::from_env() };
         let mut v = V3d { hub: vec![0; 0x4000 / 4], core: vec![0; 0x4000 / 4], exec: std::sync::Arc::new(std::sync::Mutex::new(exec)),
             #[cfg(not(target_arch = "wasm32"))] worker: None, tfu_stats: Default::default(), gen: 0, gen_now: Default::default(), powered: true, now: 0, pending: Vec::new(),
             time_scale: std::env::var("SBC_GPU_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0), wall_clock: false };
