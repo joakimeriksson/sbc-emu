@@ -1099,10 +1099,9 @@ impl Thread {
 
     /// Whether branch `b` is taken with flag A `fa`.
     fn branch_taken(&self, b: &BranchInst, fa: u16) -> bool {
-        let msf = self.msf_mask();
         let consider: u16 = match b.msfign {
-            1 => msf,
-            2 => { let mut q = 0u16; for k in 0..4 { if msf & (0xf << (4 * k)) != 0 { q |= 0xf << (4 * k); } } q }
+            1 => self.msf_mask(),
+            2 => { let msf = self.msf_mask(); let mut q = 0u16; for k in 0..4 { if msf & (0xf << (4 * k)) != 0 { q |= 0xf << (4 * k); } } q }
             _ => 0xffff,
         };
         let (a, na) = (fa & consider, !fa & consider);

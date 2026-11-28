@@ -291,6 +291,198 @@ remove most of that and keep values in registers across instructions: it would r
 the QPU time again in ALU-bound scenes (perhaps 20–25% of a Phong frame), much less in
 texture-bound ones, where the TMU is the next target.
 
+### Job capture and replay
+
+`SBC_V3D_CAPTURE=FILE` writes the GPU jobs to a file as they start: each job's registers and
+everything the GPU's MMU maps at that moment (each distinct 4 KiB page once).
+`SBC_V3D_CAPTURE_SKIP=N` leaves out the first N jobs and `SBC_V3D_CAPTURE_JOBS=M` keeps M
+(default 64). `v3d-replay` runs the captured jobs again on the host, each on the memory it
+started from, and prints the host time and CPU time per job kind and a hash of the memory every
+job left:
+
+```sh
+SBC_V3D_CAPTURE=out/phong.cap SBC_V3D_CAPTURE_SKIP=60 SBC_V3D_CAPTURE_JOBS=12 \
+  sbc-emu run --sd cache/os/raspios-gpu-demo.img --restore web/assets/gpu-demo.snap --hdmi-mode 1024x768 \
+  --script SCRIPT      # types glmark2-es2-drm --run-forever -b shading:shading=phong on the serial console
+cargo run --release -p v3d --example v3d-replay -- out/phong.cap 5 [-v]
+```
+
+The hash makes it a check as well: two builds, `SBC_V3D_JIT=0` and 1, or 1 and 16 threads that
+render the same give the same hash. The CPU time is the measure to use on a shared host: under
+load the wall-clock time of a job varies by a factor of two, its CPU time by a few percent.
+Captures of 12 jobs (6 frames) of the scenes below are 15–60 MB.
+
+**Where the time went** (November 2026, before the changes below): one render thread, the share
+of each job's host time (`samply` on the replay; "QPU" is the fast-path interpreter, TMU the
+texture unit, "tiles" tile buffer loads, stores and clears, "other" mostly per-draw setup):
+
+| Scene | QPU FS | QPU VS/CS | TMU | binning | raster + depth | TLB / blend | tiles | other |
+|---|---|---|---|---|---|---|---|---|
+| build | 9% | 18% | 0% | 24% | 25% | 8% | 14% | 1% |
+| texture (linear) | 17% | 0% | 59% | 0% | 10% | 8% | 6% | 0% |
+| shading (phong) | 45% | 14% | 0% | 16% | 14% | 7% | 4% | 1% |
+| bump (high-poly) | 22% | 21% | 0% | 33% | 15% | 5% | 3% | 1% |
+| effect2d (3×3) | 28% | 0% | 60% | 0% | 5% | 6% | 1% | 0% |
+| desktop (shadow) | 14% | 0% | 56% | 0% | 11% | 12% | 8% | 0% |
+| jellyfish | 23% | 0% | 52% | 1% | 11% | 12% | 1% | 0% |
+| shadow | 13% | 6% | 8% | 10% | 10% | 5% | 47% | 1% |
+| conditionals (FS 5 steps) | 60% | 2% | 0% | 3% | 17% | 12% | 5% | 0% |
+| loop (FS uniform) | 59% | 3% | 0% | 3% | 17% | 13% | 5% | 0% |
+| refract | 13% | 9% | 13% | 16% | 12% | 4% | 27% | 6% |
+| terrain | 17% | 4% | 67% | 7% | 1% | 1% | 2% | 1% |
+
+With 16 threads the bin jobs, which run on one thread, weigh more: in bump (high-poly), terrain,
+refract and shadow they take as long as the render jobs or longer.
+
+### Texturing fast path
+
+Nearly every texture glmark2 and the desktop sample is the same kind: 2D, RGBA8, UIF tiling,
+filtered to 16-bit results. `tmu::rgba8_2d` runs those lookups (any number of mip levels; no
+offsets, depth compare, gather, sRGB or array layers) with the general path's arithmetic in the
+same order, with what is the same for every lane worked out once per request, texels read as
+words through the translation cache and their channels from a table. The half conversions
+(`qpu::f16_to_f32`, `f32_to_f16`) are now branch-light (after F. Giesen) and checked against
+the old ones on every half and every single. Texture-bound jobs take 25–33% less CPU time
+(texture, effect2d, desktop, jellyfish, terrain: the "before" and "JIT off" columns below),
+with the same memory hashes.
+
+### QPU shader JIT
+
+`v3d/src/jit.rs` turns runs of QPU instructions into code through the shared `simd-jit` crate
+(16-lane vectors and lane masks; AArch64 NEON natively, WebAssembly SIMD in the browser), which
+the Raspberry Pi 3's VideoCore IV uses too. The lowering follows `Thread::alu` instruction by
+instruction: operands read first, uniform signals, the add and then the mul ALU's writes (with
+conditions and 16-bit packing), flag pushes and updates, result signals, and the one-instruction
+delay of SFU results (to r4) and of `ldvary`'s C coefficient (to r5).
+
+- **State.** The block works on the thread's registers as one array (rf0..63, r0..r5, the
+  MULTOP carry: `qpu::Regs`) and on flags A and B. Uniforms the block reads (`ldunif`,
+  `ldunifrf`, `wrtmuc`, TLBU/TMUAU writes) are fetched before it runs, as are its varyings
+  (`Env::ldvary` reads only the lanes' positions and its own count), the TMU results its
+  `ldtmu`s take (queued by requests made before the block) and the fragment coordinates.
+- **Writes outside the QPU** (TMU, TLB, VPM, other magic registers) are block outputs, replayed
+  in order after the block through the interpreter's own `write_reg`, with the uniform pointer
+  where it would have been.
+- **Block ends.** A block may have one thread switch and then ends at its second delay slot
+  (where the program can end); a branch ends it with its three delay slots, decided after the
+  block on flag A as it was at the branch (uniform-stream reloads included). A block ends before
+  an `ldtmu` whose request it made itself, `ldvpm` (a per-lane VPM address), `ldtlb`,
+  `ldunifa`, `setmsf`, rotation by r5, writes to UNIFA or the barrier, and the 16-bit-pair
+  operations. A block starts only where nothing is pending (branch or thread-end delay slots,
+  delayed writes).
+- Blocks are compiled once per run of instruction words (a cache shared by all render workers
+  and jobs) and found per worker through the instruction cache. Half conversions are made of
+  integer operations and one float addition, so they need no per-lane helper call.
+
+`SBC_V3D_JIT=0` turns it off; `SBC_V3D_JIT_STATS=1` counts block runs by what ended them (shown
+by `v3d-replay`). Over 90% of the QPU instructions of nearly all scenes run in blocks, 5 to 25
+instructions a block.
+
+**Checks:** `cargo test -p v3d` runs 20,000 random blocks (random instruction words the lowering
+takes, a third ending with a branch and its delay slots, many with a thread switch) on random
+registers, flags, VPM and TMU queues, through the interpreter, through the block's IR (`eval`)
+and through its native code, and compares registers, flags, uniform pointer, TMU, VPM, delayed
+writes, thread-switch and branch state, and every TMU and TLB access in order;
+`node tools/wasm-v3d-jit-check.mjs` does the same in the browser build (and the crate's own
+random blocks). The replays of all twelve captures give the same memory hashes with the JIT on
+and off, and as before these changes. The GL and Vulkan scenes (`tests/gpu/gltest.c`,
+`vktest.c`) give byte-identical images with the JIT on and off and on 1 and 16 threads, and so
+do the scenes under the Ubuntu snap's Mesa 25.2 (`tests/gpu/run-snap-mesa.sh`); `atlas_pbo`
+fails in both as before, everything else passes. `kmscube` runs at 60 fps. (These runs typed the
+test sources into the guest over the serial console instead of fetching them from
+`tools/gpu_server.py`; the comparison runs in the guest either way.)
+
+**Results.** Host time of 6 frames' bin and render jobs in the replays (one thread: CPU time; 16
+threads: wall-clock time; Apple M5 Max, load average 8–15 from other work), before these changes
+(origin/main), and with them, the JIT off and on:
+
+| Scene | 1 thread: before | JIT off | JIT on | 16 threads: before | JIT off | JIT on |
+|---|---|---|---|---|---|---|
+| build | 127 ms | 118 ms | 105 ms (-17%) | 40 ms | 37 ms | 33 ms (-15%) |
+| texture (linear) | 237 ms | 177 ms | 170 ms (-28%) | 28 ms | 22 ms | 21 ms (-26%) |
+| shading (phong) | 337 ms | 302 ms | 204 ms (-39%) | 79 ms | 68 ms | 63 ms (-20%) |
+| bump (high-poly) | 545 ms | 483 ms | 385 ms (-29%) | 200 ms | 180 ms | 176 ms (-12%) |
+| effect2d (3×3) | 1136 ms | 780 ms | 642 ms (-43%) | 115 ms | 79 ms | 73 ms (-37%) |
+| desktop (shadow) | 532 ms | 384 ms | 369 ms (-31%) | 55 ms | 41 ms | 40 ms (-27%) |
+| jellyfish | 1337 ms | 981 ms | 819 ms (-39%) | 156 ms | 121 ms | 108 ms (-31%) |
+| shadow | 282 ms | 277 ms | 262 ms (-7%) | 48 ms | 45 ms | 44 ms (-8%) |
+| conditionals (FS 5 steps) | 269 ms | 258 ms | 151 ms (-44%) | 38 ms | 38 ms | 30 ms (-21%) |
+| loop (FS uniform) | 273 ms | 272 ms | 187 ms (-32%) | 38 ms | 38 ms | 32 ms (-14%) |
+| refract | 948 ms | 851 ms | 747 ms (-21%) | 211 ms | 193 ms | 186 ms (-11%) |
+| terrain | 1185 ms | 804 ms | 676 ms (-43%) | 146 ms | 114 ms | 103 ms (-30%) |
+
+On 16 threads the bin jobs, which run on one thread, are a large part of bump, refract, shadow
+and terrain, so the gain there is smaller.
+
+glmark2-es2-drm 2023.01 at 1920×1080 (`scripts/gpu-glmark2.txt` on the Raspberry Pi OS image),
+the same build with `SBC_V3D_JIT=0` and 1, guest-time frame rates as above. One render thread
+(`SBC_V3D_THREADS=1`) and 16; a job's done interrupt is held back by at most 250 ms of its host
+time, so frame times near 250 ms on one thread are that cap, not the GPU's speed. The 1-thread
+runs were made with the build before the block-cache lookup (`jit::block_for` lowered each block
+again for each job; on one thread that costs little); load average 8–20 from other work:
+
+| Scene | Options | 1 thread, JIT off | 1 thread, JIT on | 16 threads, JIT off | 16 threads, JIT on |
+|---|---|---|---|---|---|
+| build | `use-vbo=false` | 57 fps | 56 fps | 246 fps | 274 fps |
+| build | `use-vbo=true` | 57 fps | 53 fps | 236 fps | 276 fps |
+| texture | `texture-filter=nearest` | 29 fps | 29 fps | 195 fps | 218 fps |
+| texture | `texture-filter=linear` | 23 fps | 23 fps | 166 fps | 186 fps |
+| texture | `texture-filter=mipmap` | 21 fps | 21 fps | 135 fps | 175 fps |
+| shading | `shading=gouraud` | 38 fps | 41 fps | 162 fps | 183 fps |
+| shading | `shading=blinn-phong-inf` | 26 fps | 31 fps | 131 fps | 165 fps |
+| shading | `shading=phong` | 18 fps | 27 fps | 98 fps | 152 fps |
+| shading | `shading=cel` | 17 fps | 27 fps | 94 fps | 154 fps |
+| bump | `bump-render=high-poly` | 16 fps | 20 fps | 48 fps | 65 fps |
+| bump | `bump-render=normals` | 32 fps | 38 fps | 153 fps | 249 fps |
+| bump | `bump-render=height` | 22 fps | 27 fps | 145 fps | 189 fps |
+| effect2d | `kernel=0,1,0;1,-4,1;0,1,0;` | 244 ms | 244 ms | 28 fps | 38 fps |
+| effect2d | `kernel=1,1,1,1,1;1,1,1,1,1;1,1,1,1,1;` | 244 ms | 244 ms | 12 fps | 16 fps |
+| pulsar | `light=false:quads=5:texture=false` | 21 fps | 21 fps | 119 fps | 143 fps |
+| desktop | `blur-radius=5:effect=blur:passes=1:separable=true:windows=4` | 1185 ms | 1155 ms | 157 ms | 127 ms |
+| desktop | `effect=shadow:windows=4` | 399 ms | 391 ms | 20 fps | 25 fps |
+| buffer | `columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=map` | 13 fps | 14 fps | 54 fps | 69 fps |
+| buffer | `columns=200:interleave=false:update-dispersion=0.9:update-fraction=0.5:update-method=subdata` | 13 fps | 14 fps | 55 fps | 68 fps |
+| buffer | `columns=200:interleave=true:update-dispersion=0.9:update-fraction=0.5:update-method=map` | 13 fps | 15 fps | 61 fps | 79 fps |
+| ideas | `speed=duration` | 16 fps | 17 fps | 84 fps | 108 fps |
+| jellyfish | `<default>` | 241 ms | 236 ms | 26 fps | 36 fps |
+| terrain | `<default>` | 1466 ms | 1385 ms | 902 ms | 666 ms |
+| shadow | `<default>` | 175 ms | 166 ms | 39 fps | 51 fps |
+| refract | `<default>` | 616 ms | 600 ms | 256 ms | 233 ms |
+| conditionals | `fragment-steps=0:vertex-steps=0` | 29 fps | 33 fps | 146 fps | 196 fps |
+| conditionals | `fragment-steps=5:vertex-steps=0` | 15 fps | 28 fps | 100 fps | 184 fps |
+| conditionals | `fragment-steps=0:vertex-steps=5` | 29 fps | 33 fps | 147 fps | 200 fps |
+| function | `fragment-complexity=low:fragment-steps=5` | 22 fps | 30 fps | 125 fps | 193 fps |
+| function | `fragment-complexity=medium:fragment-steps=5` | 15 fps | 22 fps | 93 fps | 168 fps |
+| loop | `fragment-loop=false:fragment-steps=5:vertex-steps=5` | 22 fps | 29 fps | 120 fps | 192 fps |
+| loop | `fragment-steps=5:fragment-uniform=false:vertex-steps=5` | 22 fps | 31 fps | 123 fps | 193 fps |
+| loop | `fragment-steps=5:fragment-uniform=true:vertex-steps=5` | 15 fps | 22 fps | 93 fps | 159 fps |
+| **Score** |  | **18** | **21** | **98** | **132** |
+
+In the browser build (`tools/wasm-gpu-bench.mjs`, Node 26, 1024×768, one thread, `SBC_V3D_JIT=0`
+and 1): kmscube 45 / 44 fps (vsync-bound), the horse (build) 39 / 44 fps, Phong 15 / 24 fps,
+jellyfish 3.8 / 4.3 fps.
+
+**Where the time goes now** (one render thread; "QPU code" is the blocks' code, "block setup"
+fetching their uniforms, varyings and TMU results and replaying their writes):
+
+| Scene | QPU code | block setup | QPU interpreter | TMU | binning | raster + depth | TLB / blend | tiles | other |
+|---|---|---|---|---|---|---|---|---|---|
+| build | 3% | 5% | 4% | 0% | 25% | 28% | 12% | 22% | 2% |
+| texture (linear) | 7% | 6% | 1% | 49% | 0% | 15% | 12% | 10% | 0% |
+| shading (phong) | 24% | 10% | 4% | 0% | 21% | 23% | 11% | 7% | 2% |
+| bump (high-poly) | 14% | 8% | 4% | 0% | 38% | 24% | 6% | 4% | 2% |
+| effect2d (3×3) | 9% | 10% | 1% | 58% | 0% | 10% | 9% | 2% | 0% |
+| desktop (shadow) | 4% | 6% | 1% | 43% | 0% | 17% | 17% | 11% | 0% |
+| jellyfish | 6% | 9% | 2% | 42% | 1% | 18% | 20% | 2% | 0% |
+| shadow | 3% | 4% | 2% | 9% | 8% | 13% | 5% | 55% | 0% |
+| conditionals (FS 5 steps) | 17% | 6% | 3% | 0% | 5% | 33% | 23% | 12% | 1% |
+| loop (FS uniform) | 10% | 30% | 4% | 0% | 4% | 25% | 18% | 8% | 0% |
+| refract | 4% | 4% | 2% | 11% | 17% | 14% | 4% | 34% | 9% |
+| terrain | 8% | 5% | 1% | 66% | 11% | 2% | 2% | 3% | 1% |
+Rasterization, binning and tile stores are now the largest parts in the ALU-bound scenes; the
+TMU in the texture-bound ones (its general path for depth textures in shadow and refract).
+Vertex shaders' VPM loads (`ldvpm`, a per-lane row address) end blocks.
+
 ## In the browser
 
 `web/gpu.html` runs the 3D demos in the WebAssembly build: it restores a snapshot of Raspberry
@@ -366,5 +558,9 @@ filtering instead.
 - `SBC_GPU_TIME=X`: scale the guest time GPU jobs take (default 1: their host time; 0: instant).
 - `SBC_V3D_QPU_FAST=0`: run every QPU instruction on the interpreter's general path instead of
   the pre-decoded fast path (see [QPU fast path](#qpu-fast-path)); the images are the same.
+- `SBC_V3D_JIT=0`: no QPU shader JIT (see [QPU shader JIT](#qpu-shader-jit)); the images are
+  the same. `SBC_V3D_JIT_STATS=1`: block runs counted by what ended each block.
+- `SBC_V3D_CAPTURE=FILE` (with `SBC_V3D_CAPTURE_SKIP`, `SBC_V3D_CAPTURE_JOBS`): write the GPU
+  jobs for `v3d-replay` ([Job capture and replay](#job-capture-and-replay)).
 - `SBC_V3D_THREADS=N`: host threads for rendering (1: everything on one thread, as before
   [parallel rendering](#parallel-rendering); useful to tell a threading problem from another).
