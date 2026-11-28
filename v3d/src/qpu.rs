@@ -965,14 +965,11 @@ impl Thread {
         Stop::Done
     }
 
-    #[cfg(test)]
-    pub(crate) fn prev_thrsw_for_tests(&self) -> bool { self.prev_thrsw }
-    #[cfg(test)]
-    pub(crate) fn set_prev_thrsw_for_tests(&mut self, v: bool) { self.prev_thrsw = v; }
-    #[cfg(test)]
-    pub(crate) fn end_in_for_tests(&self) -> Option<u8> { self.end_in }
-    #[cfg(test)]
-    pub(crate) fn delayed_for_tests(&self) -> (Vec<(u8, V)>, Vec<(u8, V)>) { (self.delayed.clone(), self.delayed_next.clone()) }
+    // (for `jit_check`)
+    pub(crate) fn prev_thrsw_dbg(&self) -> bool { self.prev_thrsw }
+    pub(crate) fn set_prev_thrsw_dbg(&mut self, v: bool) { self.prev_thrsw = v; }
+    pub(crate) fn end_in_dbg(&self) -> Option<u8> { self.end_in }
+    pub(crate) fn delayed_dbg(&self) -> (Vec<(u8, V)>, Vec<(u8, V)>) { (self.delayed.clone(), self.delayed_next.clone()) }
 
     /// Run compiled block `b` from the current instruction (see `jit`): false if it cannot run
     /// now (fewer TMU results queued than it reads), then nothing changed.

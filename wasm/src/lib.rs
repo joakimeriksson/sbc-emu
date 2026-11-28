@@ -522,6 +522,31 @@ pub extern "C" fn sbc_shader_jit_report_len() -> usize {
     SHADER_JIT_REPORT.with(|s| s.borrow().len())
 }
 
+/// Turn the Raspberry Pi 4's QPU JIT on (1) or off (0) (v3d/src/jit.rs); returns whether it
+/// is on.
+#[no_mangle]
+pub extern "C" fn sbc_v3d_jit(on: u32) -> u32 {
+    v3d::jit::set_enabled(on != 0);
+    v3d::jit::enabled() as u32
+}
+
+/// The shared QPU JIT (`simd-jit`) against its IR's evaluation on `cases` random blocks, then
+/// the Raspberry Pi 4's QPU JIT against its interpreter on `cases` random blocks
+/// (tools/wasm-v3d-jit-check.mjs): 0 if every one agreed. The report is at
+/// `sbc_shader_jit_report`.
+#[no_mangle]
+pub extern "C" fn sbc_v3d_jit_check(seed: f64, cases: u32) -> u32 {
+    let (r, text) = match simd_jit::check::check(seed as u64, cases as usize) {
+        Err(e) => (1, format!("simd-jit: {e}")),
+        Ok(n) => match v3d::jit_check::check(seed as u64, cases as usize) {
+            Ok(s) => (0, format!("simd-jit: {n} of {cases} blocks compiled; {s}")),
+            Err(e) => (1, format!("v3d: {e}")),
+        },
+    };
+    SHADER_JIT_REPORT.with(|s| *s.borrow_mut() = text);
+    r
+}
+
 /// Turn the block JIT on (1) or off (0); returns whether it is active.
 #[no_mangle]
 pub extern "C" fn sbc_jit(on: u32) -> u32 {

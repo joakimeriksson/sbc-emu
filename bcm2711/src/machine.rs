@@ -1138,7 +1138,12 @@ impl Machine {
             }
             if v10 {
                 if r.bool().map_err(e)? {
-                    let g = self.soc.v3d.get_or_insert_with(v3d::V3d::new);
+                    let g = self.soc.v3d.get_or_insert_with(|| {
+                        // the QPU JIT shares the page's function table with the CPU's
+                        #[cfg(target_arch = "wasm32")]
+                        v3d::jit::set_reset_count(arm_a64::wasm_jit_resets);
+                        v3d::V3d::new()
+                    });
                     g.load_state(&mut r).map_err(e)?;
                 } else {
                     self.soc.v3d = None;

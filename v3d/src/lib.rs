@@ -26,6 +26,7 @@ pub mod par;
 pub mod raster;
 pub mod capture;
 pub mod jit;
+pub mod jit_check;
 
 use std::collections::HashMap;
 pub use mem::Gmem;
