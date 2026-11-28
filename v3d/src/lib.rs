@@ -155,10 +155,11 @@ impl Code {
 
     /// The JIT's block starting at `pc`, if there is one (made on first use).
     #[inline]
-    pub fn block(&mut self, pc: u32, env: &mut dyn qpu::Env) -> Option<std::sync::Arc<jit::Blk>> {
+    pub fn block(&mut self, pc: u32, env: &mut dyn qpu::Env) -> Option<&jit::Blk> {
         let k = self.slot(pc, env);
         match &self.blocks[k] {
-            JitSlot::Yes(b) => return Some(b.clone()),
+            // (a reference: the blocks' counts are shared by all render workers)
+            JitSlot::Yes(_) => return match &self.blocks[k] { JitSlot::Yes(b) => Some(b), _ => None },
             JitSlot::No => return None,
             JitSlot::Unknown => {}
         }
@@ -169,8 +170,8 @@ impl Code {
         });
         // (the slots of the later instructions may have pushed out this one's)
         let k = self.slot(pc, env);
-        self.blocks[k] = match &b { Some(b) => JitSlot::Yes(b.clone()), None => JitSlot::No };
-        b
+        self.blocks[k] = match b { Some(b) => JitSlot::Yes(b), None => JitSlot::No };
+        match &self.blocks[k] { JitSlot::Yes(b) => Some(b), _ => None }
     }
 }
 

@@ -92,6 +92,8 @@ pub struct Blk {
     /// reads the fragment coordinates (inputs 0..4)
     pub coords: bool,
     pub ins: Vec<InKind>,
+    /// input slots the front end fills (`IN_DYN` and those of `ins`)
+    pub nin: u16,
     /// `ldtmu`s (queued results it needs)
     pub ntmu: usize,
     pub acts: Vec<Act>,
@@ -209,6 +211,15 @@ pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>
         if let Some(b) = c.as_ref().and_then(|m| m.get(&key)) { return b.clone(); }
     }
     let stop = if stats_on() { describe(Some(&get(&mut insts, n))) } else { String::new() };
+    if stats_on() {
+        let raw = low.b.len();
+        let b = low.clone_block();
+        let ops = |b: &simd_jit::Block, f: &dyn Fn(&simd_jit::Node) -> bool| b.ir.iter().filter(|x| f(x)).count();
+        eprintln!("v3d jit: {n} insns: {raw} nodes built, {} after finish ({} Ftz, {} Sel, {} Bits/Expand, {} Reg/Store)", b.ir.len(),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Un(Un::Ftz, _))), ops(&b, &|x| matches!(x, simd_jit::Node::Sel(..))),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Bits(_) | simd_jit::Node::Expand(_))),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Reg(_) | simd_jit::Node::Store(..) | simd_jit::Node::StoreAll(..))));
+    }
     let blk = low.finish(n as u32).map(|mut b| { if let Some(x) = Arc::get_mut(&mut b) { x.stop = stop; } b });
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let m = c.get_or_insert_with(HashMap::new);
@@ -277,6 +288,9 @@ impl Low {
         Low { b, s: St { fa, fb, nunif: 0, coords: false, ins: Vec::new(), nin: IN_DYN, acts: Vec::new(), nouts: 0, now: Vec::new(), next: Vec::new(), tmu_issued: false, ntmu: 0, n: 0, thrsw: None, branch: None, uses_lr: false } }
     }
 
+    /// The block as built so far (statistics).
+    fn clone_block(&self) -> simd_jit::Block { self.b.clone().finish() }
+
     pub(crate) fn finish(mut self, len: u32) -> Option<Arc<Blk>> {
         let all = self.b.simm(0xffff);
         self.b.store_flag(0, self.s.fa, all);
@@ -293,7 +307,7 @@ impl Low {
         }
         let code = simd_jit::Code::new(block);
         if !code.compiled() { return None; }
-        Some(Arc::new(Blk { code, len, nunif: self.s.nunif, coords: self.s.coords, ins: self.s.ins, ntmu: self.s.ntmu, acts: self.s.acts, thrsw: self.s.thrsw, branch: self.s.branch, stop: String::new() }))
+        Some(Arc::new(Blk { code, len, nunif: self.s.nunif, coords: self.s.coords, ins: self.s.ins, nin: self.s.nin, ntmu: self.s.ntmu, acts: self.s.acts, thrsw: self.s.thrsw, branch: self.s.branch, stop: String::new() }))
     }
 
     fn out(&mut self, v: Id) -> u16 {
@@ -353,6 +367,9 @@ impl Low {
     }
 
     fn ftz(&mut self, x: Id) -> Id { self.b.un(Un::Ftz, x) }
+    /// `qnan(ftz(x))`, as `ftz(qnan(x))` (the two commute: a flush leaves NaNs alone, the NaN is
+    /// not denormal): a flush last, which the next operand's flush folds into.
+    fn flush_canon(&mut self, x: Id) -> Id { let c = self.qnan(x); self.ftz(c) }
     /// `qnan`: any NaN to the one quiet NaN
     fn qnan(&mut self, x: Id) -> Id { self.b.canon(x, 0x7fc0_0000) }
 
@@ -540,8 +557,7 @@ impl Low {
             let p = s.unpack(x, add.ua).ok_or(())?;
             let q = s.unpack(y, add.ub).ok_or(())?;
             let r = s.b.bin(op, p, q);
-            let r = s.ftz(r);
-            Ok((s.qnan(r), p, q))
+            Ok((s.flush_canon(r), p, q))
         };
         let int = |s: &mut Low, op: Bin| s.b.bin(op, x, y);
         Ok(match add.op {
@@ -596,8 +612,7 @@ impl Low {
                 let a = self.b.shuffle(p, hi);
                 let b = self.b.shuffle(p, lo);
                 let d = self.b.bin(Bin::FSub, a, b);
-                let d = self.ftz(d);
-                (Some(self.qnan(d)), Fk::Fzn, x, y)
+                (Some(self.flush_canon(d)), Fk::Fzn, x, y)
             }
             Tidx => (Some(self.b.arg(ARG_TIDX)), Fk::Int, x, y),
             Eidx => (Some(self.b.lane()), Fk::Int, x, y),
@@ -689,8 +704,7 @@ impl Low {
                 let p = self.unpack(mx, mul.ua)?;
                 let q = self.unpack(my, mul.ub)?;
                 let r = self.b.bin(Bin::FMul, p, q);
-                let r = self.ftz(r);
-                (Some(self.qnan(r)), Fk::F3, p, q)
+                (Some(self.flush_canon(r)), Fk::F3, p, q)
             }
             MulOp::Umul24 => {
                 let (p, q) = (mask24(self, mx), mask24(self, my));

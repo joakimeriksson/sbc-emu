@@ -906,7 +906,7 @@ impl Thread {
             // slots, delayed writes)
             if jit && self.branch.is_none() && self.end_in.is_none() && self.delayed.is_empty() && self.delayed_next.is_empty() {
                 if let Some(b) = code.block(self.pc, env) {
-                    if self.insns + b.len as u64 <= stop_at && self.run_block(&b, env) { continue; }
+                    if self.insns + b.len as u64 <= stop_at && self.run_block(b, env) { continue; }
                 }
             }
             let k = code.slot(self.pc, env);
@@ -987,27 +987,28 @@ impl Thread {
         let mut args = std::mem::take(&mut self.jit_args);
         let mut ins = std::mem::take(&mut self.jit_in);
         let mut outs = std::mem::take(&mut self.jit_out);
-        args.clear();
-        args.extend_from_slice(&[self.tidx, self.lr, self.barrier_id]);
+        // (the vectors only grow: every slot a block reads is filled, every output written)
         let unif0 = self.unif;
-        for k in 0..b.nunif as u32 { args.push(env.read32(unif0.wrapping_add(4 * k))); }
-        ins.clear();
+        let na = crate::jit::ARG_UNIF as usize + b.nunif as usize;
+        if args.len() < na { args.resize(na, 0); }
+        args[..3].copy_from_slice(&[self.tidx, self.lr, self.barrier_id]);
+        for k in 0..b.nunif as usize { args[3 + k] = env.read32(unif0.wrapping_add(4 * k as u32)); }
+        let ni = (blk.ninputs as usize).max(b.nin as usize);
+        if ins.len() < ni { ins.resize(ni, [0; LANES]); }
         if b.coords {
-            ins.push(self.fx.map(f32::to_bits));
-            ins.push(self.fy.map(f32::to_bits));
-            ins.push(self.xcd.map(|v| v as u32));
-            ins.push(self.ycd.map(|v| v as u32));
-        } else {
-            ins.resize(crate::jit::IN_DYN as usize, [0; LANES]);
+            ins[0] = self.fx.map(f32::to_bits);
+            ins[1] = self.fy.map(f32::to_bits);
+            ins[2] = self.xcd.map(|v| v as u32);
+            ins[3] = self.ycd.map(|v| v as u32);
         }
+        let mut at = crate::jit::IN_DYN as usize;
         for k in &b.ins {
             match k {
-                InKind::Vary => { let (v, c) = env.ldvary(self); ins.push(v); ins.push(c); }
-                InKind::Tmu => { let v = self.tmu_out.pop_front().unwrap_or([0; LANES]); ins.push(v); }
+                InKind::Vary => { let (v, c) = env.ldvary(self); ins[at] = v; ins[at + 1] = c; at += 2; }
+                InKind::Tmu => { ins[at] = self.tmu_out.pop_front().unwrap_or([0; LANES]); at += 1; }
             }
         }
-        outs.clear();
-        outs.resize(blk.nouts as usize, [0; LANES]);
+        if outs.len() < blk.nouts as usize { outs.resize(blk.nouts as usize, [0; LANES]); }
         let mut flags = [self.fa as u32, self.fb as u32, 0];
         if eval {
             simd_jit::eval(blk, self.r.as_slice(), &mut flags, &args, &ins, &mut outs);
