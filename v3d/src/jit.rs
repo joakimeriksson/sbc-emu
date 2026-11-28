@@ -333,7 +333,9 @@ impl Low {
             return None;
         }
         let code = simd_jit::Code::new(block);
-        if !code.compiled() { return None; }
+        // (where there is no backend, blocks still run their IR: for the checks; the run loop
+        // does not use them there, `enabled`)
+        if !code.compiled() && simd_jit::available() { return None; }
         Some(Arc::new(Blk { code, len, nunif: self.s.nunif, coords: self.s.coords, ins: self.s.ins, nin: self.s.nin, ntmu: self.s.ntmu, acts: self.s.acts, thrsw: self.s.thrsw, branch: self.s.branch, stop: String::new() }))
     }
 
