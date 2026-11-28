@@ -216,33 +216,40 @@ pub fn run_vs(m: &mut Gmem, code: &mut Code, insns: &mut u64, d: &DrawState, coo
     let defaults = r.address_of_default_attribute_values;
     let mut out = Vec::with_capacity(verts.len());
     let mut env = VsEnv { m };
+    // one thread and one VPM input buffer for all batches (the registers start at zero for each
+    // batch, as from `Thread::new`)
+    let mut t = Box::new(Thread::new(pc, unif, final_sec));
+    let mut rows: Vec<u32> = Vec::new();
+    let mut row_len = [0usize; LANES];
     for chunk in verts.chunks(LANES) {
         if code.runaway {
             // a shader in this job ran away: the remaining vertices get zero outputs
             for _ in chunk { out.push(vec![0; (out_size as usize * 8).max(64)]); }
             continue;
         }
-        // VPM inputs for each lane
-        let mut rows: Vec<Vec<u32>> = Vec::new();
-        for &(vtx, inst) in chunk {
-            let mut v = Vec::new();
-            if iid { v.push(inst); }
-            if biid { v.push(d.base_instance); }
-            if vid { v.push(vtx); }
+        // VPM inputs for each lane, one after the other in `rows`
+        rows.clear();
+        for (l, &(vtx, inst)) in chunk.iter().enumerate() {
+            let n0 = rows.len();
+            if iid { rows.push(inst); }
+            if biid { rows.push(d.base_instance); }
+            if vid { rows.push(vtx); }
             for (k, a) in d.attrs.iter().enumerate() {
                 let n = if coord { a.number_of_values_read_by_coordinate_shader } else { a.number_of_values_read_by_vertex_shader };
-                if n > 0 { fetch_attr(env.m, a, k, defaults, vtx, inst, d.base_instance, n, &mut v); }
+                if n > 0 { fetch_attr(env.m, a, k, defaults, vtx, inst, d.base_instance, n, &mut rows); }
             }
-            rows.push(v);
+            row_len[l] = rows.len() - n0;
         }
-        let in_rows = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        let mut t = Thread::new(pc, unif, final_sec);
+        let in_rows = row_len[..chunk.len()].iter().copied().max().unwrap_or(0);
+        t.reset(pc, unif, final_sec);
+        *t.rf = [[0; LANES]; 64];
         t.tidx = tidx;
         t.valid = if chunk.len() == LANES { 0xffff } else { (1u16 << chunk.len()) - 1 };
         for l in chunk.len()..LANES { t.msf[l] = 0; }
         let in_seg = if separate { in_rows.max(1) } else { 0 };
-        t.vpm = vec![[0u32; LANES]; in_seg.max(in_rows) + (out_size as usize * 8).max(64)];
-        for (l, row) in rows.iter().enumerate() { for (k, &v) in row.iter().enumerate() { t.vpm[k][l] = v; } }
+        t.vpm.resize(in_seg.max(in_rows) + (out_size as usize * 8).max(64), [0u32; LANES]);
+        let mut at = 0;
+        for l in 0..chunk.len() { for k in 0..row_len[l] { t.vpm[k][l] = rows[at + k]; } at += row_len[l]; }
         t.vpm_out_base = in_seg;
         let before = t.insns;
         let stop = t.run(code, &mut env, 20_000_000);

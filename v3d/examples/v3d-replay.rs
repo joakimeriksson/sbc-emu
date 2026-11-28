@@ -10,6 +10,19 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+/// CPU time of the whole process (all threads) in ns: on a shared host the wall-clock time of a
+/// job depends on the other load, its CPU time much less.
+fn cpu_ns() -> u64 {
+    #[repr(C)]
+    struct Ts { s: i64, ns: i64 }
+    extern "C" { fn clock_gettime(clk: i32, ts: *mut Ts) -> i32; }
+    const PROCESS_CPU: i32 = if cfg!(target_os = "macos") { 12 } else { 2 };
+    let mut t = Ts { s: 0, ns: 0 };
+    // SAFETY: a plain libc call writing the struct it is given
+    unsafe { clock_gettime(PROCESS_CPU, &mut t) };
+    t.s as u64 * 1_000_000_000 + t.ns as u64
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "-v");
@@ -20,6 +33,7 @@ fn main() {
     let mut mem = v3d::capture::ReplayMem::new(&cap);
     eprintln!("{} jobs, {} distinct pages, {} MiB of replay memory", cap.jobs.len(), cap.pages.len(), mem.ram.len() >> 20);
     let mut times = vec![[0u64; 4]; rounds];
+    let mut cpu = vec![[0u64; 4]; rounds];
     let mut insns = [0u64; 4];
     let mut count = [0usize; 4];
     let mut first_hash = None;
@@ -28,9 +42,11 @@ fn main() {
         let mut all = DefaultHasher::new();
         for (n, j) in cap.jobs.iter().enumerate() {
             mem.load(&cap, j);
+            let c0 = cpu_ns();
             let r = rep.run(&mut mem, j);
             let k = j.kind as usize & 3;
             times[round][k] += r.ns;
+            cpu[round][k] += cpu_ns() - c0;
             if round == 0 { insns[k] += r.insns; count[k] += 1; }
             r.hash.hash(&mut all);
             if verbose && round == 0 { println!("{n:4} {:6} {:9.3} ms {:10} insns  {:016x}", j.kind_name(), r.ns as f64 / 1e6, r.insns, r.hash); }
@@ -43,8 +59,11 @@ fn main() {
         let mut t: Vec<u64> = times.iter().map(|t| t[k]).collect();
         t.sort();
         let med = t[t.len() / 2] as f64 / 1e6;
-        println!("{name:6} {:4} jobs  {:9.2} ms/round (median of {rounds}; min {:.2})  {:6.2} ms/job  {:12} QPU instructions",
-                 count[k], med, t[0] as f64 / 1e6, med / count[k] as f64, insns[k]);
+        let mut c: Vec<u64> = cpu.iter().map(|t| t[k]).collect();
+        c.sort();
+        let cmed = c[c.len() / 2] as f64 / 1e6;
+        println!("{name:6} {:4} jobs  {:9.2} ms/round (median of {rounds}; min {:.2})  {:6.2} ms/job  CPU {:9.2} ms/round (min {:.2})  {:12} QPU instructions",
+                 count[k], med, t[0] as f64 / 1e6, med / count[k] as f64, cmed, c[0] as f64 / 1e6, insns[k]);
     }
     println!("hash {:016x}", first_hash.unwrap_or(0));
 }

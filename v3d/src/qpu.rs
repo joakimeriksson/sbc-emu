@@ -327,7 +327,46 @@ pub fn decode(w: u64) -> Inst {
 
 // ------------------------------------------------------------------------- numerics
 
+/// IEEE half to single, exactly (NaN payloads kept).
+#[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
+    // F. Giesen's branch-light conversion: shift exponent and mantissa into place, rebias, then
+    // fix up infinities/NaNs (exponent 31) and subnormals (renormalised by a float subtraction)
+    let h = h as u32;
+    let mut o = (h & 0x7fff) << 13;
+    let exp = o & 0x0f80_0000;
+    o = o.wrapping_add((127 - 15) << 23);
+    if exp == 0x0f80_0000 {
+        o = o.wrapping_add((128 - 16) << 23);
+    } else if exp == 0 {
+        o = (f32::from_bits(o + (1 << 23)) - f32::from_bits(113 << 23)).to_bits();
+    }
+    f32::from_bits(o | (h & 0x8000) << 16)
+}
+
+/// f32 to IEEE half, round to nearest even, overflow to infinity, any NaN to the quiet NaN 0x7e00
+/// (with the sign).
+#[inline]
+pub fn f32_to_f16(f: f32) -> u16 {
+    // F. Giesen's float_to_half_fast3_rtne: subnormal halves come from a float addition (which
+    // rounds to nearest even), normal ones from integer rounding of the mantissa
+    let b = f.to_bits();
+    let sign = (b >> 16) & 0x8000;
+    let x = b & 0x7fff_ffff;
+    let o = if x >= 0x4780_0000 {
+        if x > 0x7f80_0000 { 0x7e00 } else { 0x7c00 }
+    } else if x < 0x3880_0000 {
+        (f32::from_bits(x) + 0.5).to_bits() - 0x3f00_0000
+    } else {
+        let odd = (x >> 13) & 1;
+        (x.wrapping_add(((15u32).wrapping_sub(127) << 23).wrapping_add(0xfff)) + odd) >> 13
+    };
+    (o | sign) as u16
+}
+
+/// The conversions as they were first written (the reference the fast ones are tested against).
+#[cfg(test)]
+pub fn f16_to_f32_ref(h: u16) -> f32 {
     let s = ((h >> 15) as u32) << 31;
     let e = ((h >> 10) & 0x1f) as u32;
     let m = (h & 0x3ff) as u32;
@@ -347,8 +386,8 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// f32 to IEEE half, round to nearest even, overflow to infinity.
-pub fn f32_to_f16(f: f32) -> u16 {
+#[cfg(test)]
+pub fn f32_to_f16_ref(f: f32) -> u16 {
     let b = f.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
     let e = ((b >> 23) & 0xff) as i32;
@@ -1330,6 +1369,20 @@ mod tests {
         }
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(f32_to_f16(70000.0), 0x7c00);
+    }
+
+    /// The fast half conversions give the same bits as the reference ones: every half, and
+    /// every single (a sample of them in debug builds).
+    #[test]
+    fn half_conversions_exact() {
+        for h in 0..=u16::MAX { assert_eq!(f16_to_f32(h).to_bits(), f16_to_f32_ref(h).to_bits(), "{h:#x}"); }
+        let step = if cfg!(debug_assertions) { 997 } else { 1 };
+        let mut b = 0u64;
+        while b <= u32::MAX as u64 {
+            let f = f32::from_bits(b as u32);
+            assert_eq!(f32_to_f16(f), f32_to_f16_ref(f), "{b:#x}");
+            b += step;
+        }
     }
 
     #[test]

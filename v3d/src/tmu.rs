@@ -143,16 +143,28 @@ impl Tex {
         let a = self.level_addr(l, layer, z);
         if self.one_d {
             let mut b = [0u8; 16];
-            m.read(a.wrapping_add(x * f.cpp), &mut b[..f.cpp as usize]);
+            read_texel(m, a.wrapping_add(x * f.cpp), f.cpp, &mut b);
             return decode_texel(self.ts.texture_type, &b);
         }
         let lv = &self.levels[l.min(self.levels.len() - 1)];
         let (bx, by) = (x / f.bw, y / f.bh);
         let off = tiling::offset(lv.tiling, f.cpp, lv.stride, lv.ph * f.bh.max(1) / f.bh.max(1), bx, by);
         let mut b = [0u8; 16];
-        m.read(a.wrapping_add(off), &mut b[..f.cpp as usize]);
+        read_texel(m, a.wrapping_add(off), f.cpp, &mut b);
         if f.bw > 1 { return crate::formats::decode_block(self.ts.texture_type, &b, x % f.bw, y % f.bh); }
         decode_texel(self.ts.texture_type, &b)
+    }
+}
+
+/// The `cpp` bytes of a texel at `a` into `b` (as `Gmem::read`): word by word through the
+/// translation cache when the texel is word-aligned (the common case: textures are), else bytes.
+#[inline]
+fn read_texel(m: &mut Gmem, a: u32, cpp: u32, b: &mut [u8; 16]) {
+    match cpp {
+        4 | 8 | 16 if a & 3 == 0 => for k in 0..cpp / 4 { b[4 * k as usize..4 * k as usize + 4].copy_from_slice(&m.r32(a.wrapping_add(4 * k)).to_le_bytes()); },
+        2 if a & 1 == 0 => { let w = m.r32(a & !3) >> ((a & 2) * 8); b[0] = w as u8; b[1] = (w >> 8) as u8; }
+        1 => b[0] = m.r8(a),
+        _ => m.read(a, &mut b[..cpp as usize]),
     }
 }
 
@@ -207,8 +219,8 @@ pub fn texture(m: &mut Gmem, _t: &Thread, kind: TmuKind, cfg: &[u32], req: &TmuR
     // uploads create and free a buffer-texture view per upload, all in one job)
     let key = (ts_addr, ss_addr, one_d as u8 | (is_3d as u8) << 1);
     let mut raw = [0u8; 48];
-    raw[..24].copy_from_slice(&m.bytes(ts_addr, TextureShaderState::LEN));
-    if ss_addr != 0 { raw[24..].copy_from_slice(&m.bytes(ss_addr, SamplerState::LEN)); }
+    m.read(ts_addr, &mut raw[..TextureShaderState::LEN]);
+    if ss_addr != 0 { m.read(ss_addr, &mut raw[24..24 + SamplerState::LEN]); }
     let tex = tex_cache(|c| c.get(&key).filter(|t| t.raw == raw).cloned()).unwrap_or_else(|| {
         let ts = TextureShaderState::parse(&raw[..24]);
         let ss = if ss_addr != 0 { Some(SamplerState::parse(&raw[24..])) } else { None };
@@ -251,6 +263,15 @@ pub fn texture(m: &mut Gmem, _t: &Thread, kind: TmuKind, cfg: &[u32], req: &TmuR
         }, None => 0 }
     };
 
+    // the common case, on a path of its own: a 2D RGBA8 texture of one level, sampled with the
+    // same filter whether magnified or minified (so the level of detail does not matter), no
+    // offsets, depth compare, gather, sRGB or arrays. The same arithmetic as below, in the same
+    // order, with what does not change between lanes worked out once.
+    if kind == TmuKind::Tex && !one_d && !is_3d && nlevels(&tex) == 1 && mag_nearest == min_nearest && !gather && !tex.srgb
+        && tex.ts.texture_type == 4 && req.i.is_none() && req.off.is_none() && req.dref.is_none() && (off_s, off_t) == (0, 0) {
+        let border4 = [border(0), border(1), border(2), border(3)];
+        return rgba8_2d(m, &tex, req, lanes, fs, unnorm, mag_nearest, (wrap_s, wrap_t), border4, ret_mask, out32, (width, height));
+    }
     let zero = [0u32; LANES];
     let s = req.s.unwrap_or(zero);
     let tq = req.t.unwrap_or(zero);
@@ -405,6 +426,68 @@ pub fn texture(m: &mut Gmem, _t: &Thread, kind: TmuKind, cfg: &[u32], req: &TmuR
                 let h = |k: usize| -> u32 { if fmt.int { r[k] & 0xffff } else { f32_to_f16(f32::from_bits(r[k])) as u32 } };
                 if w < 2 { h(w * 2) | h(w * 2 + 1) << 16 } else { 0 }
             };
+        }
+        out.push(v);
+    }
+    out
+}
+
+fn nlevels(t: &Tex) -> usize { t.levels.len() }
+
+/// RGBA8 unorm channel values (`formats::unorm(v, 8)`).
+fn unorm8() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|v| v as f32 / 255.0))
+}
+
+/// `texture` for a 2D RGBA8 texture of one level (see the conditions there): the same results.
+#[allow(clippy::too_many_arguments)]
+fn rgba8_2d(m: &mut Gmem, tex: &Tex, req: &TmuReq, lanes: u16, fs: bool, unnorm: bool, nearest: bool, (wrap_s, wrap_t): (u32, u32),
+            border: [u32; 4], ret_mask: u32, out32: bool, (width, height): (u32, u32)) -> Vec<V> {
+    let lv = tex.levels[0];
+    let base = tex.level_addr(0, 0, 0);
+    let (iw, ih) = (lv.w.max(1) as f32 as i32, lv.h.max(1) as f32 as i32);
+    let un = unorm8();
+    let zero = [0u32; LANES];
+    let (s, t) = (req.s.unwrap_or(zero), req.t.unwrap_or(zero));
+    let sw = [tex.ts.swizzle_r, tex.ts.swizzle_g, tex.ts.swizzle_b, tex.ts.swizzle_a];
+    // texel (x, y) as four channels, or the border colour outside a clamp-to-border texture
+    let mut texel = |x: i32, y: i32| -> [f32; 4] {
+        let (Some(x), Some(y)) = (wrap(x, iw, wrap_s), wrap(y, ih, wrap_t)) else { return border.map(f32::from_bits) };
+        let w = m.r32(base.wrapping_add(tiling::offset(lv.tiling, 4, lv.stride, lv.ph, x as u32, y as u32)));
+        [un[(w & 0xff) as usize], un[(w >> 8 & 0xff) as usize], un[(w >> 16 & 0xff) as usize], un[(w >> 24) as usize]]
+    };
+    let mut results = [[0u32; 4]; LANES];
+    for l in 0..LANES {
+        if lanes & (1 << l) == 0 && !fs { continue; }
+        let (fs_, ft) = (f32::from_bits(s[l]), f32::from_bits(t[l]));
+        let (u, v) = if unnorm { (fs_, ft) } else { (fs_ * width as f32, ft * height as f32) };
+        let c: [u32; 4] = if nearest {
+            texel(u.floor() as i32, v.floor() as i32).map(f32::to_bits)
+        } else {
+            let (fu, fv) = (u - 0.5, v - 0.5);
+            let (x0, y0) = (fu.floor() as i32, fv.floor() as i32);
+            let (a, b) = (fu - fu.floor(), fv - fv.floor());
+            let mut acc = [0f32; 4];
+            for (dx, dy, wxy) in [(0, 1, (1.0 - a) * b), (1, 1, a * b), (1, 0, a * (1.0 - b)), (0, 0, (1.0 - a) * (1.0 - b))] {
+                let ch = texel(x0 + dx, y0 + dy);
+                // (the general path's `* wz`, the 2D weight 1.0, changes nothing: channels are finite)
+                for q in 0..4 { acc[q] += ch[q] * wxy; }
+            }
+            acc.map(f32::to_bits)
+        };
+        for k in 0..4 {
+            results[l][k] = match sw[k] { 0 => 0, 1 => 1f32.to_bits(), s => c[(s - 2) as usize & 3] };
+        }
+    }
+    let mut out = Vec::with_capacity(4);
+    for w in (0..4usize).filter(|k| ret_mask & (1 << k) != 0) {
+        let mut v = [0u32; LANES];
+        for l in 0..LANES {
+            let r = &results[l];
+            v[l] = if out32 { r[w] } else if w < 2 {
+                f32_to_f16(f32::from_bits(r[w * 2])) as u32 | (f32_to_f16(f32::from_bits(r[w * 2 + 1])) as u32) << 16
+            } else { 0 };
         }
         out.push(v);
     }
