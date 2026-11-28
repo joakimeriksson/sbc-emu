@@ -136,6 +136,9 @@ fn describe(i: Option<&Inst>) -> String {
             let mut v = Vec::new();
             for (on, n) in [(g.thrsw, "thrsw"), (g.ldtmu, "ldtmu"), (g.ldvary, "ldvary"), (g.ldunifa || g.ldunifarf, "ldunifa"), (g.ldtlb || g.ldtlbu, "ldtlb"),
                             (g.rotate, "rotate"), (g.ldvpm, "ldvpm"), (g.ucb, "ucb")] { if on { v.push(n.to_string()); } }
+            if matches!(i.add.op, AddOp::LdvpmvIn | AddOp::LdvpmdIn | AddOp::LdvpmvOut | AddOp::LdvpmdOut) {
+                v.push(format!("(mux {} raddr_a {} raddr_b {} imm {})", i.add.a, i.raddr_a, i.raddr_b, i.sig.small_imm_b));
+            }
             v.push(format!("{:?}{}", i.add.op, if i.add.magic { format!("->m{}", i.add.waddr) } else { String::new() }));
             v.push(format!("{:?}{}", i.mul.op, if i.mul.magic { format!("->m{}", i.mul.waddr) } else { String::new() }));
             v.join(" ")

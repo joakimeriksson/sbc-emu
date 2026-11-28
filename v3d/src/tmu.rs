@@ -263,14 +263,16 @@ pub fn texture(m: &mut Gmem, _t: &Thread, kind: TmuKind, cfg: &[u32], req: &TmuR
         }, None => 0 }
     };
 
-    // the common case, on a path of its own: a 2D RGBA8 texture of one level, sampled with the
-    // same filter whether magnified or minified (so the level of detail does not matter), no
+    // the common case, on a path of its own: a 2D RGBA8 texture (any number of levels), no
     // offsets, depth compare, gather, sRGB or arrays. The same arithmetic as below, in the same
     // order, with what does not change between lanes worked out once.
-    if kind == TmuKind::Tex && !one_d && !is_3d && nlevels(&tex) == 1 && mag_nearest == min_nearest && !gather && !tex.srgb
-        && tex.ts.texture_type == 4 && req.i.is_none() && req.off.is_none() && req.dref.is_none() && (off_s, off_t) == (0, 0) {
-        let border4 = [border(0), border(1), border(2), border(3)];
-        return rgba8_2d(m, &tex, req, lanes, fs, unnorm, mag_nearest, (wrap_s, wrap_t), border4, ret_mask, out32, (width, height));
+    if kind == TmuKind::Tex && !one_d && !is_3d && !gather && !tex.srgb && tex.ts.texture_type == 4
+        && req.i.is_none() && req.off.is_none() && req.dref.is_none() && (off_s, off_t) == (0, 0) {
+        let f = Rgba8 {
+            nearest: (mag_nearest, min_nearest, mip_nearest), wrap: (wrap_s, wrap_t), lod: (min_lod, max_lod, bias), disable_autolod,
+            border: [border(0), border(1), border(2), border(3)], ret_mask, out32, size: (width, height), unnorm,
+        };
+        return rgba8_2d(m, &tex, req, lanes, fs, &f);
     }
     let zero = [0u32; LANES];
     let s = req.s.unwrap_or(zero);
@@ -432,60 +434,121 @@ pub fn texture(m: &mut Gmem, _t: &Thread, kind: TmuKind, cfg: &[u32], req: &TmuR
     out
 }
 
-fn nlevels(t: &Tex) -> usize { t.levels.len() }
-
 /// RGBA8 unorm channel values (`formats::unorm(v, 8)`).
 fn unorm8() -> &'static [f32; 256] {
     static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     T.get_or_init(|| std::array::from_fn(|v| v as f32 / 255.0))
 }
 
-/// `texture` for a 2D RGBA8 texture of one level (see the conditions there): the same results.
-#[allow(clippy::too_many_arguments)]
-fn rgba8_2d(m: &mut Gmem, tex: &Tex, req: &TmuReq, lanes: u16, fs: bool, unnorm: bool, nearest: bool, (wrap_s, wrap_t): (u32, u32),
-            border: [u32; 4], ret_mask: u32, out32: bool, (width, height): (u32, u32)) -> Vec<V> {
-    let lv = tex.levels[0];
-    let base = tex.level_addr(0, 0, 0);
-    let (iw, ih) = (lv.w.max(1) as f32 as i32, lv.h.max(1) as f32 as i32);
+/// What `rgba8_2d` needs of the sampler and the request.
+struct Rgba8 {
+    /// mag, min and mip filters nearest
+    nearest: (bool, bool, bool),
+    wrap: (u32, u32),
+    /// min and max level of detail, fixed bias
+    lod: (f32, f32, f32),
+    disable_autolod: bool,
+    border: [u32; 4],
+    ret_mask: u32,
+    out32: bool,
+    size: (u32, u32),
+    unnorm: bool,
+}
+
+/// `texture` for a 2D RGBA8 texture (see the conditions there): the same results.
+fn rgba8_2d(m: &mut Gmem, tex: &Tex, req: &TmuReq, lanes: u16, fs: bool, f: &Rgba8) -> Vec<V> {
     let un = unorm8();
     let zero = [0u32; LANES];
-    let (s, t) = (req.s.unwrap_or(zero), req.t.unwrap_or(zero));
+    let (s, t, bq) = (req.s.unwrap_or(zero), req.t.unwrap_or(zero), req.b.unwrap_or(zero));
     let sw = [tex.ts.swizzle_r, tex.ts.swizzle_g, tex.ts.swizzle_b, tex.ts.swizzle_a];
-    // texel (x, y) as four channels, or the border colour outside a clamp-to-border texture
-    let mut texel = |x: i32, y: i32| -> [f32; 4] {
-        let (Some(x), Some(y)) = (wrap(x, iw, wrap_s), wrap(y, ih, wrap_t)) else { return border.map(f32::from_bits) };
-        let w = m.r32(base.wrapping_add(tiling::offset(lv.tiling, 4, lv.stride, lv.ph, x as u32, y as u32)));
-        [un[(w & 0xff) as usize], un[(w >> 8 & 0xff) as usize], un[(w >> 16 & 0xff) as usize], un[(w >> 24) as usize]]
+    let (width, height) = f.size;
+    let (mag_nearest, min_nearest, mip_nearest) = f.nearest;
+    let (min_lod, max_lod, bias) = f.lod;
+    let nlev = tex.levels.len();
+    let base_level = tex.ts.base_level as f32;
+    // the lanes' coordinates in texels of level 0
+    let mut uv = [[0f32; 2]; LANES];
+    for l in 0..LANES {
+        let (fs_, ft) = (f32::from_bits(s[l]), f32::from_bits(t[l]));
+        uv[l] = if f.unnorm { [fs_, ft] } else { [fs_ * width as f32, ft * height as f32] };
+    }
+    // texel (x, y) of level `lv` as four channels, or the border colour outside a clamp-to-border
+    // texture
+    let border = f.border.map(f32::from_bits);
+    let sample = |m: &mut Gmem, l: usize, lv: usize, nearest: bool| -> [u32; 4] {
+        let level = tex.levels[lv];
+        let base = tex.level_addr(lv, 0, 0);
+        let (iw, ih) = (level.w.max(1) as f32 as i32, level.h.max(1) as f32 as i32);
+        let scale = 1.0 / (1u32 << lv) as f32;
+        let (u, v) = (uv[l][0] * scale, uv[l][1] * scale);
+        let mut texel = |x: i32, y: i32| -> [f32; 4] {
+            let (Some(x), Some(y)) = (wrap(x, iw, f.wrap.0), wrap(y, ih, f.wrap.1)) else { return border };
+            let w = m.r32(base.wrapping_add(tiling::offset(level.tiling, 4, level.stride, level.ph, x as u32, y as u32)));
+            [un[(w & 0xff) as usize], un[(w >> 8 & 0xff) as usize], un[(w >> 16 & 0xff) as usize], un[(w >> 24) as usize]]
+        };
+        if nearest {
+            return texel(u.floor() as i32, v.floor() as i32).map(f32::to_bits);
+        }
+        let (fu, fv) = (u - 0.5, v - 0.5);
+        let (x0, y0) = (fu.floor() as i32, fv.floor() as i32);
+        let (a, b) = (fu - fu.floor(), fv - fv.floor());
+        let mut acc = [0f32; 4];
+        for (dx, dy, wxy) in [(0, 1, (1.0 - a) * b), (1, 1, a * b), (1, 0, a * (1.0 - b)), (0, 0, (1.0 - a) * (1.0 - b))] {
+            let ch = texel(x0 + dx, y0 + dy);
+            // (the general path's `* wz`, the 2D weight 1.0, changes nothing: channels are finite
+            // or the border's, and x * 1.0 is x)
+            for q in 0..4 { acc[q] += ch[q] * wxy; }
+        }
+        acc.map(f32::to_bits)
     };
+    let fetch_level = |lv: f32| -> usize { ((lv + base_level).max(0.0) as usize).min(nlev - 1) };
     let mut results = [[0u32; 4]; LANES];
     for l in 0..LANES {
         if lanes & (1 << l) == 0 && !fs { continue; }
-        let (fs_, ft) = (f32::from_bits(s[l]), f32::from_bits(t[l]));
-        let (u, v) = if unnorm { (fs_, ft) } else { (fs_ * width as f32, ft * height as f32) };
-        let c: [u32; 4] = if nearest {
-            texel(u.floor() as i32, v.floor() as i32).map(f32::to_bits)
+        // the level of detail, as the general path: from the quad's derivatives
+        let lambda = if f.disable_autolod { f32::from_bits(bq[l]) } else {
+            let mut lod = if fs {
+                let q = l & !3;
+                let d = |a: usize, b: usize, k: usize| uv[a][k] - uv[b][k];
+                let (x0, x1, y1) = (q | (l & 2), q | 1 | (l & 2), q | 2 | (l & 1));
+                let y0 = q | (l & 1);
+                let dx = (d(x1, x0, 0).powi(2) + d(x1, x0, 1).powi(2)).sqrt();
+                let dy = (d(y1, y0, 0).powi(2) + d(y1, y0, 1).powi(2)).sqrt();
+                let rho = dx.max(dy);
+                if rho > 0.0 { rho.log2() } else { -16.0 }
+            } else { 0.0 };
+            if req.b.is_some() { lod += f32::from_bits(bq[l]); }
+            lod
+        } + bias;
+        let c = if lambda <= 0.0 {
+            sample(m, l, fetch_level(0.0), mag_nearest)
         } else {
-            let (fu, fv) = (u - 0.5, v - 0.5);
-            let (x0, y0) = (fu.floor() as i32, fv.floor() as i32);
-            let (a, b) = (fu - fu.floor(), fv - fv.floor());
-            let mut acc = [0f32; 4];
-            for (dx, dy, wxy) in [(0, 1, (1.0 - a) * b), (1, 1, a * b), (1, 0, a * (1.0 - b)), (0, 0, (1.0 - a) * (1.0 - b))] {
-                let ch = texel(x0 + dx, y0 + dy);
-                // (the general path's `* wz`, the 2D weight 1.0, changes nothing: channels are finite)
-                for q in 0..4 { acc[q] += ch[q] * wxy; }
+            let lam = lambda.clamp(min_lod, max_lod.max(min_lod));
+            if mip_nearest || nlev == 1 {
+                sample(m, l, fetch_level((lam + 0.5).floor()), min_nearest)
+            } else {
+                let l0 = fetch_level(lam.floor());
+                let l1 = fetch_level(lam.floor() + 1.0);
+                let fr = lam - lam.floor();
+                let a = sample(m, l, l0, min_nearest);
+                if l1 == l0 || fr == 0.0 { a } else {
+                    let b = sample(m, l, l1, min_nearest);
+                    let mut o = [0u32; 4];
+                    for q in 0..4 { o[q] = (f32::from_bits(a[q]) * (1.0 - fr) + f32::from_bits(b[q]) * fr).to_bits(); }
+                    o
+                }
             }
-            acc.map(f32::to_bits)
         };
         for k in 0..4 {
             results[l][k] = match sw[k] { 0 => 0, 1 => 1f32.to_bits(), s => c[(s - 2) as usize & 3] };
         }
     }
     let mut out = Vec::with_capacity(4);
-    for w in (0..4usize).filter(|k| ret_mask & (1 << k) != 0) {
+    for w in (0..4usize).filter(|k| f.ret_mask & (1 << k) != 0) {
         let mut v = [0u32; LANES];
         for l in 0..LANES {
             let r = &results[l];
-            v[l] = if out32 { r[w] } else if w < 2 {
+            v[l] = if f.out32 { r[w] } else if w < 2 {
                 f32_to_f16(f32::from_bits(r[w * 2])) as u32 | (f32_to_f16(f32::from_bits(r[w * 2 + 1])) as u32) << 16
             } else { 0 };
         }
