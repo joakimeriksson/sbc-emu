@@ -628,7 +628,15 @@ impl Low {
             Fround | Ftrunc | Ffloor | Fceil => {
                 let p = self.unpack(x, add.ua).ok_or(())?;
                 let op = match add.op { Fround => Un::FRound, Ftrunc => Un::FTrunc, Ffloor => Un::FFloor, _ => Un::FCeil };
-                (Some(self.b.un(op, p)), Fk::Fzn, x, y)
+                let mut r = self.b.un(op, p);
+                if add.op == Fround {
+                    // `round_even` goes through `f32::round`, which quiets a NaN everywhere;
+                    // FRound (`round_ties_even`) may not, in software (x86-64 without SSE4.1)
+                    let ok = self.b.bin(Bin::FEq, p, p);
+                    let q = self.b.bin_imm(Bin::Or, p, 0x0040_0000);
+                    r = self.b.sel(ok, r, q);
+                }
+                (Some(r), Fk::Fzn, x, y)
             }
             Ftoin => { let p = self.unpack(x, add.ua).ok_or(())?; let r = self.b.un(Un::FRound, p); (Some(self.b.un(Un::FToI, r)), Fk::Int, x, y) }
             Ftoiz => { let p = self.unpack(x, add.ua).ok_or(())?; (Some(self.b.un(Un::FToI, p)), Fk::Int, x, y) }
