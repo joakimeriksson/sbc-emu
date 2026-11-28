@@ -225,9 +225,10 @@ fn sample_level(t: &Tex, lv: u32, bases: &[(u32, Layout)], face_off: u32, s: f32
     let (fx, fy) = (u - x0, v - y0);
     let (x0, y0) = (x0 as i32, y0 as i32);
     let p00 = fetch(x0, y0, mem);
-    let p10 = fetch(x0 + 1, y0, mem);
-    let p01 = fetch(x0, y0 + 1, mem);
-    let p11 = fetch(x0 + 1, y0 + 1, mem);
+    // (wrapping as a release build does: a huge coordinate saturates to i32::MAX)
+    let p10 = fetch(x0.wrapping_add(1), y0, mem);
+    let p01 = fetch(x0, y0.wrapping_add(1), mem);
+    let p11 = fetch(x0.wrapping_add(1), y0.wrapping_add(1), mem);
     std::array::from_fn(|c| {
         let a = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
         let b = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
