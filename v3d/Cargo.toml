@@ -7,3 +7,7 @@ description = "Broadcom VideoCore VI (V3D 4.2) GPU model: control lists, binner,
 
 [dependencies]
 emu-core = { path = "../emu-core" }
+simd-jit = { path = "../simd-jit" }
+
+[dev-dependencies]
+simd-jit = { path = "../simd-jit" }

@@ -65,5 +65,12 @@ fn main() {
         println!("{name:6} {:4} jobs  {:9.2} ms/round (median of {rounds}; min {:.2})  {:6.2} ms/job  CPU {:9.2} ms/round (min {:.2})  {:12} QPU instructions",
                  count[k], med, t[0] as f64 / 1e6, med / count[k] as f64, cmed, c[0] as f64 / 1e6, insns[k]);
     }
+    let (runs, jinsns, refused) = v3d::jit::runs();
+    let total: u64 = insns.iter().sum::<u64>() * rounds as u64;
+    if runs > 0 {
+        println!("JIT (this thread): {runs} block runs, {:.1} instructions each, {:.0}% of QPU instructions; {refused} refused; {} blocks compiled",
+                 jinsns as f64 / runs as f64, 100.0 * jinsns as f64 / total.max(1) as f64, simd_jit::stats().0);
+    }
+    for (what, n, len) in v3d::jit::stop_stats().into_iter().take(15) { println!("  block runs {n:9} ({:5.1} insns) ended by {what}", len as f64 / n as f64); }
     println!("hash {:016x}", first_hash.unwrap_or(0));
 }

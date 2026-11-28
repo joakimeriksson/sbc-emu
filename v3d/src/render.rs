@@ -704,9 +704,9 @@ impl<'r> Render<'r> {
                     let iw = b[0] * geo.v[0].invw + b[1] * geo.v[1].invw + b[2] * geo.v[2].invw;
                     let w = if geo.kind == 3 && iw != 0.0 { 1.0 / iw } else if geo.v[0].invw != 0.0 { 1.0 / geo.v[0].invw } else { 1.0 };
                     fe.z[l] = zs;
-                    t.rf[0][l] = w.to_bits();
-                    t.rf[1][l] = w.to_bits();
-                    t.rf[2][l] = zs.to_bits();
+                    t.r.rf[0][l] = w.to_bits();
+                    t.r.rf[1][l] = w.to_bits();
+                    t.r.rf[2][l] = zs.to_bits();
                 }
             }
             for l in batch.len() * 4..LANES { t.msf[l] = 0; }

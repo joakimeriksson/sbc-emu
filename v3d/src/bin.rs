@@ -242,7 +242,7 @@ pub fn run_vs(m: &mut Gmem, code: &mut Code, insns: &mut u64, d: &DrawState, coo
         }
         let in_rows = row_len[..chunk.len()].iter().copied().max().unwrap_or(0);
         t.reset(pc, unif, final_sec);
-        *t.rf = [[0; LANES]; 64];
+        t.r.rf = [[0; LANES]; 64];
         t.tidx = tidx;
         t.valid = if chunk.len() == LANES { 0xffff } else { (1u16 << chunk.len()) - 1 };
         for l in chunk.len()..LANES { t.msf[l] = 0; }
