@@ -23,12 +23,19 @@ impl SerialBoard for Machine {
         if let Some(n) = self.soc.net.as_ref() {
             eprintln!("[{tag}] network: {} DHCP acks, {} DNS answers, {} pings answered", n.dhcp_acks, n.dns_answers, n.pings);
         }
+        if let Some(n) = self.soc.wifi_net.as_ref().filter(|n| n.dhcp_acks + n.dns_answers + n.pings > 0) {
+            eprintln!("[{tag}] Wi-Fi network: {} DHCP acks, {} DNS answers, {} pings answered", n.dhcp_acks, n.dns_answers, n.pings);
+        }
+        if let Some(bt) = self.soc.bt.as_ref().filter(|b| b.commands > 0) {
+            eprintln!("[{tag}] Bluetooth: {} HCI commands", bt.commands);
+        }
         if self.soc.sd.reads + self.soc.sd.writes > 0 {
             eprintln!("[{tag}] SD card: {} reads, {} writes", self.soc.sd.reads, self.soc.sd.writes);
         }
         if let Some(v) = self.soc.vc4.as_ref() {
             let mode = v.size().map_or("off".to_string(), |(w, h)| format!("{w}x{h}"));
-            eprintln!("[{tag}] HDMI: {mode}, {} frames on pixel valve 2; {} CEC messages", v.frames, v.cec.log.len());
+            let out = match (v.output(), v.tv_norm()) { (Some(bcm2711::vc4::Output::Composite), n) => format!("composite ({})", n.unwrap_or("?")), _ => "HDMI".into() };
+            eprintln!("[{tag}] {out}: {mode}, {} frames on pixel valve 2; {} CEC messages", v.frames, v.cec.log.len());
             if std::env::var_os("SBC_CEC_LOG").is_some() { for l in &v.cec.log { eprintln!("[{tag}] CEC {l}"); } }
         }
         if !self.soc.mbox.unknown.is_empty() {
@@ -84,8 +91,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 fn execute(args: &[String]) -> Result<(), String> {
-    serial_board::validate_options(args, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--hostfwd",
-                                            "--display", "--hdmi-mode", "--audio-out"])?;
+    // the Pi 3's flags (no value), then the valued options
+    const FLAGS: [&str; 3] = ["--no-bluetooth", "--trace-wifi", "--trace-sdio"];
+    let valued: Vec<String> = args.iter().filter(|a| !FLAGS.contains(&a.as_str())).cloned().collect();
+    serial_board::validate_options(&valued, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--hostfwd",
+                                              "--display", "--hdmi-mode", "--audio-out"])?;
     let model = arg(args, "--model").map_or(Ok(Model::B3Plus), Model::parse)?;
     // the 3B+'s Ethernet on the virtual network: nat (default), local (DHCP and DNS only), none
     let net = arg(args, "--net").unwrap_or("nat");
@@ -137,22 +147,25 @@ fn execute(args: &[String]) -> Result<(), String> {
             None if multi => m.soc.rng.reseed(bcm2711::periph::Rng200::host_seed()),
             None => {}
         }
-        let (k, i, c, asked_kms) = match (&kernel, disk.clone()) {
-            (Some(k), _) => (k.clone(), initrd.clone(), append.clone().unwrap_or_else(|| boot::DEFAULT_CMDLINE.to_string()), false),
+        let (k, i, c, asked_kms, outputs) = match (&kernel, disk.clone()) {
+            (Some(k), _) => (k.clone(), initrd.clone(), append.clone().unwrap_or_else(|| boot::DEFAULT_CMDLINE.to_string()), false, Default::default()),
             (None, Some(mut d)) => {
                 let b = boot::read_sd_boot(&mut d, model)?;
                 if !announced.get() { for n in &b.notes { eprintln!("[pi3] firmware: {n}"); } }
-                (b.kernel, b.initramfs, append.clone().unwrap_or(b.cmdline), b.kms)
+                (b.kernel, b.initramfs, append.clone().unwrap_or(b.cmdline), b.kms, b.outputs)
             }
             (None, None) => return Err("nothing to boot".into()),
         };
         let kms = display && match display_mode { Some(d) => d == "kms", None => asked_kms };
-        if kms { m.enable_kms(hdmi_mode.0, hdmi_mode.1); }
-        if let Some(d) = disk.clone() { m.soc.sd = bcm2711::sdhci::Sdhci::new(Some(Box::new(d))); }
+        if kms { m.enable_kms(hdmi_mode.0, hdmi_mode.1, outputs); }
+        if let Some(d) = disk.clone() { m.soc.sd = bcm2837::sdhost::Sdhost::new(Some(Box::new(d))); }
         // SBC_SD_TRACE=1: the SD host's commands and data on stderr; SBC_USB_TRACE=1: USB transfers
         m.soc.sd.trace = std::env::var("SBC_SD_TRACE").is_ok_and(|v| v == "1");
         m.soc.usb.trace = std::env::var("SBC_USB_TRACE").is_ok_and(|v| v == "1");
-        if net != "none" && m.soc.tree.lan_ref().is_some() { m.connect_network(net == "nat", trace_net); }
+        if net != "none" { m.connect_network(net == "nat", trace_net); }
+        // the CYW43455's Bluetooth on UART0 (3B+, 3A+), unless --no-bluetooth; its Wi-Fi traces
+        if !args.iter().any(|a| a == "--no-bluetooth") { m.enable_bluetooth(); }
+        m.trace_wifi(args.iter().any(|a| a == "--trace-wifi"), args.iter().any(|a| a == "--trace-sdio"));
         for &(host, guest) in &forwards {
             m.forward_tcp(host, guest)?;
             if !announced.get() { eprintln!("[pi3] forwarding {host} -> guest port {guest}"); }
@@ -160,16 +173,24 @@ fn execute(args: &[String]) -> Result<(), String> {
         if !announced.replace(true) {
             eprintln!(
                 "[pi3] {} (BCM2837): {smp} Cortex-A53 core(s) ({}, {}), {} MiB RAM ({} MiB for Linux), per-core and ARM-side interrupt controllers, \
-                 generic timer at 19.2 MHz, mini UART console, PL011, mailbox, SD card on the Arasan SDHCI, RNG, thermal sensor, watchdog, \
+                 generic timer at 19.2 MHz, mini UART console, mailbox, GPIO, SD card on sdhost, {}, RNG, thermal sensor, watchdog, \
                  DWC2 USB host with {}{}",
                 model.name(), crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" },
                 ram >> 20, m.soc.arm_ram() >> 20,
+                match (model.wireless(), m.soc.bt.is_some()) {
+                    (true, true) => "CYW43455 Wi-Fi on the Arasan SDHCI and Bluetooth on the PL011",
+                    (true, false) => "CYW43455 Wi-Fi on the Arasan SDHCI, PL011",
+                    (false, _) => "PL011 (this model's Wi-Fi chip is not modelled)",
+                },
                 match model {
                     Model::B3Plus => format!("the LAN7515 (two hubs, LAN7800 gigabit Ethernet: {}), USB keyboard and tablet", if net == "none" { "no network".into() } else { format!("--net {net}") }),
                     Model::B3 => "a hub (the LAN9514's Ethernet is not modelled), USB keyboard and tablet".into(),
                     _ => "a USB keyboard".to_string(),
                 },
-                if kms { format!(", HDMI through the vc4 KMS pipeline (HVS, pixel valves, HDMI with CEC and audio, a {}x{} monitor)", hdmi_mode.0, hdmi_mode.1) } else if display { ", firmware framebuffer".into() } else { String::new() }
+                if kms {
+                    format!(", {}through the vc4 KMS pipeline (HVS, pixel valves, HDMI with CEC and audio, a {}x{} monitor{})",
+                            if outputs.composite { "HDMI and composite " } else { "HDMI " }, hdmi_mode.0, hdmi_mode.1, if outputs.composite { "; the VEC" } else { "" })
+                } else if display { ", firmware framebuffer".into() } else { String::new() }
             );
         }
         boot::boot_linux(&mut m, &k, i.as_deref(), &c, display)?;

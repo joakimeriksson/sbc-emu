@@ -48,12 +48,12 @@ pub struct Mailbox {
     /// the firmware clocks GET_CLOCKS lists (ids), the ones `clk-raspberrypi` registers
     pub clocks: &'static [u32],
     /// the firmware's GPIO expander (`raspberrypi,firmware-gpio`, lines 128..135): output
-    /// levels as set, and the levels of its input lines (bit per line)
+    /// levels as set, the levels of its input lines, and which lines are outputs (bit per line)
     pub exp_gpio_out: u8,
     pub exp_gpio_in: u8,
-    exp_gpio_dir: u8,
+    pub exp_gpio_dir: u8,
     /// firmware power domains (bit per id) the guest switched off since the machine last took
-    /// them: a block in such a domain loses its state (the Pi 3 resets its V3D, domain 10)
+    /// them: a block in such a domain loses its state (the Pi 3 resets its V3D, firmware domain 11)
     pub domains_off: u32,
 }
 
@@ -198,6 +198,8 @@ impl Mailbox {
                 set(v, &[id, s])
             }
             0x0003_0058 | 0x0003_8058 => set(v, &[0, 0]), // POE / misc: nothing attached
+            // SET_SDHOST_CLOCK: the divider stays the driver's (the answer leaves the request as is)
+            0x0003_8042 => v.len() * 4,
             // ---- framebuffer
             0x0004_0001 => {
                 if fb.size() as u64 > fb.max_size { set(v, &[0, 0]) } else {
@@ -313,6 +315,7 @@ fn clock_rate(id: u32) -> u32 {
         12 => 100_000_000,  // EMMC2
         13 => 200_000_000,  // M2MC
         14 => 75_000_000,   // pixel-BVB
+        15 => 108_000_000,  // VEC (the BCM2837's composite encoder): fixed at what vc4_vec.c asks
         _ => 0,
     }
 }
