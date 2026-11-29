@@ -29,6 +29,19 @@ pub const RESET_UARTA: u32 = 100;
 pub const RESET_GPU: u32 = 19;
 pub const RESET_VIC: u32 = 113;
 pub const GPU: u32 = 35;
+/// The PCIe controllers' core clocks, APB and core resets and power domains are those of
+/// `pcie::C1` and `pcie::C8` (IDs as in the Orin Nano's device tree).
+const PCIE_CONTROLLERS: [&crate::pcie::Instance; 2] = [&crate::pcie::C1, &crate::pcie::C8];
+/// The USB device-mode port's clocks, the pad controller's reset and the XUSB power
+/// partitions (`TEGRA234_CLK_*`, `TEGRA234_RESET_XUSB_PADCTL`, `TEGRA234_POWER_DOMAIN_XUSB*`)
+pub const CLK_USB2_TRK: u32 = 0xa5;
+pub const CLK_XUSB_CORE_DEV: u32 = 0x109;
+pub const CLK_XUSB_CORE_SS: u32 = 0x10c;
+pub const CLK_XUSB_FS: u32 = 0x110;
+pub const CLK_XUSB_SS: u32 = 0x113;
+pub const RESET_XUSB_PADCTL: u32 = 0x72;
+pub const XUSBA: u32 = 10;
+pub const XUSBB: u32 = 11;
 
 const CHANNEL_STRIDE: usize = 256;
 const FRAME: usize = 128;
@@ -50,6 +63,7 @@ const MRQ_THERMAL: u32 = 27;
 const MRQ_PG: u32 = 66;
 const MRQ_CPU_NDIV_LIMITS: u32 = 67;
 const MRQ_QUERY_FW_TAG: u32 = 71;
+const MRQ_UPHY: u32 = 69;
 const MRQ_BWMGR_INT: u32 = 83;
 
 const THERMAL_QUERY_ABI: u32 = 0;
@@ -169,6 +183,27 @@ pub struct Bpmp {
     pub temps: [Result<i32, i32>; THERMAL_ZONES],
     /// the DRAM frequency cap nvpmodel set through the bandwidth manager
     pub emc_cap: u64,
+    /// per PCIe controller (`PCIE_CONTROLLERS`)
+    pcie: [PcieState; 2],
+    /// the USB device-mode port's clocks, and its power partitions (XUSBA, XUSBB)
+    xusb_clocks: [Clock; 5],
+    xusb_power: [bool; 2],
+}
+
+/// A PCIe controller as the BPMP sees it.
+#[derive(Clone, Copy)]
+struct PcieState {
+    apb_reset: bool,
+    core_reset: bool,
+    power: bool,
+    /// its UPHY side (`MRQ_UPHY` controller state)
+    uphy: bool,
+}
+
+impl Default for PcieState {
+    fn default() -> Self {
+        Self { apb_reset: true, core_reset: true, power: false, uphy: false }
+    }
 }
 
 impl Default for Bpmp {
@@ -192,6 +227,8 @@ impl Default for Bpmp {
                 Clock::new(CLK_PWM3, "pwm3", Some(CLK_PLLP_OUT0), 408_000_000)
                     .range(1, 408_000_000),
                 Clock::new(CLK_TACH0, "tach0", None, 1_010_526).range(1, 408_000_000),
+                Clock::new(crate::pcie::C1.clock, "pex1_c1_core", None, 500_000_000),
+                Clock::new(crate::pcie::C8.clock, "pex2_c8_core", None, 500_000_000),
             ],
             uart_reset: false,
             gpu_reset: false,
@@ -200,6 +237,15 @@ impl Default for Bpmp {
             resets: Default::default(),
             temps: [Ok(45_000); THERMAL_ZONES],
             emc_cap: 2_133_000_000,
+            pcie: [PcieState::default(); 2],
+            xusb_clocks: [
+                Clock::new(CLK_USB2_TRK, "usb2_trk", None, 9_600_000),
+                Clock::new(CLK_XUSB_CORE_DEV, "xusb_core_dev", None, 102_000_000),
+                Clock::new(CLK_XUSB_CORE_SS, "xusb_core_ss", None, 120_000_000),
+                Clock::new(CLK_XUSB_FS, "xusb_fs", None, 48_000_000),
+                Clock::new(CLK_XUSB_SS, "xusb_ss", None, 120_000_000),
+            ],
+            xusb_power: [false; 2],
         }
     }
 }
@@ -297,6 +343,7 @@ impl Bpmp {
                 | MRQ_QUERY_ABI
                 | MRQ_PG
                 | MRQ_QUERY_FW_TAG
+                | MRQ_UPHY
                 | MRQ_THERMAL
                 | MRQ_CPU_NDIV_LIMITS
                 | MRQ_BWMGR_INT
@@ -319,6 +366,7 @@ impl Bpmp {
             MRQ_RESET => return self.reset(word(req, 0), word(req, 4), resp),
             MRQ_CLK => return self.clock(req, resp),
             MRQ_PG => return self.power(word(req, 0), word(req, 4), word(req, 8), resp),
+            MRQ_UPHY => return self.uphy(req),
             MRQ_THERMAL => return self.thermal(req, resp),
             MRQ_CPU_NDIV_LIMITS => {
                 if word(req, 0) >= CPU_CLUSTERS {
@@ -336,10 +384,10 @@ impl Bpmp {
 
     fn reset(&mut self, cmd: u32, id: u32, resp: &mut [u8]) -> i32 {
         if cmd == RESET_GET_MAX_ID {
-            put(resp, 0, RESET_VIC);
+            put(resp, 0, crate::pcie::C1.apb_reset);
             return 0;
         }
-        if id > RESET_VIC {
+        if id > crate::pcie::C1.apb_reset {
             return EINVAL;
         }
         let assert = match cmd {
@@ -347,10 +395,13 @@ impl Bpmp {
             RESET_DEASSERT | RESET_MODULE => false,
             _ => return EBADCMD,
         };
-        match id {
-            RESET_UARTA => self.uart_reset = assert,
-            RESET_GPU => self.gpu_reset = assert,
-            RESET_VIC => self.vic_reset = assert,
+        let pcie = PCIE_CONTROLLERS.iter().position(|c| id == c.apb_reset || id == c.core_reset);
+        match (id, pcie) {
+            (RESET_UARTA, _) => self.uart_reset = assert,
+            (RESET_GPU, _) => self.gpu_reset = assert,
+            (RESET_VIC, _) => self.vic_reset = assert,
+            (id, Some(k)) if id == PCIE_CONTROLLERS[k].apb_reset => self.pcie[k].apb_reset = assert,
+            (_, Some(k)) => self.pcie[k].core_reset = assert,
             _ if assert => {
                 self.resets.insert(id);
             }
@@ -419,7 +470,7 @@ impl Bpmp {
             return 0;
         }
         let id = cmd_id & 0x00ff_ffff;
-        let Some(clock) = self.clocks.iter_mut().find(|clock| clock.id == id) else {
+        let Some(clock) = self.clocks.iter_mut().chain(self.xusb_clocks.iter_mut()).find(|clock| clock.id == id) else {
             return EINVAL;
         };
         match cmd {
@@ -471,15 +522,68 @@ impl Bpmp {
     }
 
     fn power(&mut self, cmd: u32, id: u32, arg: u32, resp: &mut [u8]) -> i32 {
+        let pcie = PCIE_CONTROLLERS.iter().position(|c| c.power_domain == id);
+        let (state, name): (&mut bool, &[u8]) = match (cmd, id) {
+            (PG_QUERY_ABI, _) if arg <= PG_GET_MAX_ID => return 0,
+            (PG_QUERY_ABI, _) => return EBADCMD,
+            (PG_GET_MAX_ID, _) => {
+                put(resp, 0, GPU);
+                return 0;
+            }
+            _ if id == XUSBA || id == XUSBB => return self.xusb_power(cmd, id, arg, resp),
+            (_, GPU) => (&mut self.gpu_power, b"gpu"),
+            _ if pcie.is_some() => {
+                let k = pcie.unwrap();
+                (&mut self.pcie[k].power, PCIE_CONTROLLERS[k].power_name.as_bytes())
+            }
+            _ => return EINVAL,
+        };
         match cmd {
-            PG_QUERY_ABI if arg <= PG_GET_MAX_ID => return 0,
-            PG_QUERY_ABI => return EBADCMD,
-            PG_GET_MAX_ID => put(resp, 0, GPU),
-            _ if id != GPU => return EINVAL,
-            PG_SET_STATE if arg <= 1 => self.gpu_power = arg == 1,
+            PG_SET_STATE if arg <= 1 => *state = arg == 1,
             PG_SET_STATE => return EINVAL,
-            PG_GET_STATE => put(resp, 0, u32::from(self.gpu_power)),
-            PG_GET_NAME => resp[..3].copy_from_slice(b"gpu"),
+            PG_GET_STATE => put(resp, 0, u32::from(*state)),
+            PG_GET_NAME => resp[..name.len()].copy_from_slice(name),
+            _ => return EBADCMD,
+        }
+        0
+    }
+
+    /// `MRQ_UPHY`: `CMD_UPHY_PCIE_CONTROLLER_STATE` (4) turns a controller's UPHY side on or
+    /// off (`{ u16 lane; u16 cmd; u8 controller; u8 enable }`); the lane commands succeed.
+    fn uphy(&mut self, req: &[u8]) -> i32 {
+        const CMD_UPHY_PCIE_CONTROLLER_STATE: u16 = 4;
+        let cmd = u16::from_le_bytes([req[2], req[3]]);
+        if cmd == CMD_UPHY_PCIE_CONTROLLER_STATE {
+            if let Some(k) = PCIE_CONTROLLERS.iter().position(|c| c.controller == u32::from(req[4])) {
+                self.pcie[k].uphy = req[5] != 0;
+            }
+        }
+        0
+    }
+
+    /// The PCIe controller with BPMP controller ID `controller` is powered, out of reset and
+    /// its UPHY enabled.
+    pub fn pcie_available(&self, controller: u32) -> bool {
+        PCIE_CONTROLLERS
+            .iter()
+            .position(|c| c.controller == controller)
+            .is_some_and(|k| self.pcie[k].power && self.pcie[k].uphy && !self.pcie[k].apb_reset)
+    }
+}
+
+impl Bpmp {
+    /// The XUSB power partitions: kept, nothing else follows them (the device-mode port
+    /// keeps its registers; its driver reprograms them when it ungates).
+    fn xusb_power(&mut self, cmd: u32, id: u32, arg: u32, resp: &mut [u8]) -> i32 {
+        let on = &mut self.xusb_power[(id - XUSBA) as usize];
+        match cmd {
+            PG_SET_STATE if arg <= 1 => *on = arg == 1,
+            PG_SET_STATE => return EINVAL,
+            PG_GET_STATE => put(resp, 0, u32::from(*on)),
+            PG_GET_NAME => {
+                let name: &[u8] = if id == XUSBA { b"xusba" } else { b"xusbb" };
+                resp[..name.len()].copy_from_slice(name);
+            }
             _ => return EBADCMD,
         }
         0
