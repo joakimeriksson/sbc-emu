@@ -45,8 +45,8 @@ serial port is served between slices of about 10 ms; a slice ends early when the
 drained the rover UART's receive FIFO or written to it, so the link keeps its rate. A
 debugger's breakpoints, watchpoints and single steps run on one thread.
 
-Six CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Max
-(`--threads single` / `multi`):
+CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Max (6 performance
+and 12 efficiency cores) with nothing else running (`--threads single` / `multi`):
 
 | Guest work | single | multi |
 |---|---|---|
@@ -56,7 +56,12 @@ Six CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Ma
 | six of them at once | 15.18 | 5.51 |
 
 The shell loops scale less: they make the kernel shoot down TLB entries about 4,000 times a
-second, and each shootdown waits until every running core has applied it.
+second, and each shootdown waits until every running core has applied it. The gain depends on
+free host cores: on the same Mac with other builds running (load average around 20), six parallel
+jobs ran 2.5 to 3 times faster with `multi`, not 5.7 times. A core spinning in WFE and a core
+waiting for a shootdown keep their host thread busy: six shell loops used 25 s of host CPU in
+5.9 s. An idle guest costs little CPU but not nothing: with `multi`, the devices are served every
+500 µs, about 2,000 host wake-ups a second even while every core sleeps in WFI.
 
 The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GPU probe and
 power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
