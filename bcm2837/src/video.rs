@@ -35,10 +35,13 @@ pub const RGB_FORMATS: &[u32] = &[RGB24, BGR24, RGBA, BGRA, RGB16];
 
 /// Bytes of one picture of `enc` with a luma stride of `stride` pixels and `height` rows (the
 /// MMAL port's `es.video.width` and `height`); None for a format this model does not handle.
+/// 4:2:0 chroma rows are `stride / 2` bytes (planar) or `stride` (NV12/NV21, interleaved) also
+/// for an odd stride, which the guest may set: the writers below stay within that.
 pub fn frame_size(enc: u32, stride: u32, height: u32) -> Option<u32> {
     let (s, h) = (stride as u64, height as u64);
     let n = match enc {
-        I420 | YV12 | NV12 | NV21 => s * h + 2 * (s / 2) * h.div_ceil(2),
+        I420 | YV12 => s * h + 2 * (s / 2) * h.div_ceil(2),
+        NV12 | NV21 => s * h + s * h.div_ceil(2),
         YUYV | YVYU | UYVY | VYUY | RGB16 => s * h * 2,
         RGB24 | BGR24 => s * h * 3,
         RGBA | BGRA => s * h * 4,
@@ -77,7 +80,7 @@ fn yuv_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
 
 impl Image {
     pub fn new(w: u32, h: u32) -> Image {
-        let n = (w * h) as usize;
+        let n = w as usize * h as usize;
         Image { w, h, y: vec![16; n], u: vec![128; n], v: vec![128; n] }
     }
 
@@ -203,8 +206,10 @@ impl Image {
                 for row in 0..h { for col in 0..w { dst[row * s + col] = px(row, col).0; } }
                 let cbase = s * ph;
                 let cplane = (s / 2) * ph.div_ceil(2);
+                // with an odd stride a chroma row has room for `s / 2` samples, one fewer than
+                // a picture as wide as the stride has: that last column is dropped
                 for cr in 0..h.div_ceil(2) {
-                    for cc in 0..w.div_ceil(2) {
+                    for cc in 0..w.div_ceil(2).min(s / 2) {
                         let (u, v) = avg(cr * 2, cc * 2, 2);
                         match enc {
                             I420 => { dst[cbase + cr * (s / 2) + cc] = u; dst[cbase + cplane + cr * (s / 2) + cc] = v; }
@@ -277,7 +282,9 @@ impl Picture {
         let (w, s, ph) = (self.width as usize, stride as usize, height as usize);
         let size = frame_size(enc, stride, height)?;
         if (dst.len() as u64) < size as u64 || s < vw || ph < vh { return None; }
-        let (cw, ch) = (vw.div_ceil(2), vh.div_ceil(2));
+        // chroma columns: what fits a chroma row at an odd stride (the guest's choice) and what
+        // the picture's own rows hold
+        let (cw, ch) = (vw.div_ceil(2).min(s / 2).min(w / 2), vh.div_ceil(2));
         let cplane = (s / 2) * ph.div_ceil(2);
         match enc {
             I420 | YV12 => {
@@ -486,7 +493,7 @@ impl TestPatternDecoder {
         let side = (vh / 4).max(2) & !1;
         let travel = vw.saturating_sub(side).max(1);
         let mx = (self.count as usize * 8) % travel & !1;
-        let my = (vh - side) / 2 & !1;
+        let my = vh.saturating_sub(side) / 2 & !1;
         for row in 0..vh {
             for col in 0..vw {
                 let (by, bu, bv) = if (mx..mx + side).contains(&col) && (my..my + side).contains(&row) { (235, 128, 128) } else { BARS[col * 8 / vw] };
@@ -571,6 +578,33 @@ pub(crate) mod tests {
         // colour bars: the left edge is white-ish, the right edge black
         assert_eq!(p.y[10 * 176 + 1], 180);
         assert_eq!(p.y[10 * 176 + 175], 16);
+    }
+
+    /// Odd strides (the guest sets the ISP's and the decoder's output strides) must stay
+    /// inside the frame.
+    #[test]
+    fn odd_strides_stay_in_the_frame() {
+        for (w, h) in [(5, 2), (5, 4), (7, 3), (1, 1)] {
+            for &f in YUV_FORMATS.iter().chain(RGB_FORMATS) {
+                let size = frame_size(f, w, h).unwrap() as usize;
+                let mut buf = vec![0u8; size];
+                assert_eq!(Image::new(w, h).write(f, w, h, &mut buf), Some(size as u32), "{f:08x} {w}x{h}");
+            }
+            let pic = Picture { width: w, height: h, visible: (w, h), y: vec![16; (w * h) as usize], u: vec![128; ((w / 2) * h.div_ceil(2)) as usize],
+                                v: vec![128; ((w / 2) * h.div_ceil(2)) as usize], pts: None, keyframe: false };
+            for f in [I420, YV12, NV12, NV21, RGB24] {
+                let size = frame_size(f, w, h).unwrap() as usize;
+                assert_eq!(pic.write(f, w, h, &mut vec![0u8; size]), Some(size as u32), "{f:08x} {w}x{h}");
+            }
+        }
+    }
+
+    /// A monochrome SPS cropped to one visible row: a picture, no underflow.
+    #[test]
+    fn test_decoder_tiny_visible_size() {
+        let s = SpsSize { width: 16, height: 16, visible: (16, 1) };
+        let p = TestPatternDecoder::default().picture(s, None, true);
+        assert_eq!(p.visible, (16, 1));
     }
 
     #[test]
