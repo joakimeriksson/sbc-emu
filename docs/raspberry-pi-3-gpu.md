@@ -148,7 +148,7 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 
 ## Tests
 
-`cargo test -p vc4-3d` (62 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
+`cargo test -p vc4-3d` (66 tests, the QPU JIT's in [its section](#qpu-jit)) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
   (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
