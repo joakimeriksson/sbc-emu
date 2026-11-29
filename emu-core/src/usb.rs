@@ -1144,7 +1144,8 @@ pub struct Serial {
     tx: Vec<u8>,
     /// SET_LINE_CODING's 7 bytes: rate (LE u32), stop bits, parity, data bits
     line: [u8; 7],
-    /// SET_CONTROL_LINE_STATE: DTR (bit 0), RTS (bit 1)
+    /// SET_CONTROL_LINE_STATE: DTR (bit 0), RTS (bit 1). `cdc-acm` raises DTR when a program
+    /// opens the tty and drops it on the last close: DTR is the port being open.
     pub lines: u8,
 }
 
@@ -1156,12 +1157,18 @@ impl Serial {
     pub fn new(product: &'static str) -> Self {
         Serial { st: Std::default(), product, rx: VecDeque::new(), tx: Vec::new(), line: [0x00, 0xc2, 0x01, 0x00, 0, 0, 8], lines: 0 }
     }
-    /// Bytes from outside, for the guest; dropped while it has not configured the port.
+    /// The port is configured and open (DTR up): bytes for the guest are kept.
+    fn open(&self) -> bool { self.st.configured && self.lines & 1 != 0 }
+    /// Bytes from outside, for the guest; dropped while no program has the port open (as a real
+    /// line's are while nobody reads it), and beyond `room()`.
     pub fn push_rx(&mut self, bytes: &[u8]) {
-        if !self.st.configured { return; }
+        if !self.open() { return; }
         let room = SERIAL_QUEUE - self.rx.len();
         self.rx.extend(&bytes[..bytes.len().min(room)]);
     }
+    /// How many bytes `push_rx` keeps now: a source that can wait (a TCP peer) sends no more, so
+    /// nothing is dropped. While the port is closed everything is dropped anyway, so any amount.
+    pub fn room(&self) -> usize { if self.open() { SERIAL_QUEUE - self.rx.len() } else { SERIAL_QUEUE } }
     /// The bytes the guest wrote since the last call.
     pub fn take_tx(&mut self) -> Vec<u8> { std::mem::take(&mut self.tx) }
     /// The rate the guest set, in baud.
@@ -1192,7 +1199,8 @@ impl UsbDevice for Serial {
         match (s[0], s[1]) {
             (0x21, 0x20) => Some(Vec::new()), // SET_LINE_CODING: the 7 bytes follow (class_out)
             (0xa1, 0x21) => Some(self.line.to_vec()), // GET_LINE_CODING
-            (0x21, 0x22) => { self.lines = s[2] & 3; Some(Vec::new()) } // SET_CONTROL_LINE_STATE
+            // SET_CONTROL_LINE_STATE: on close (DTR down) what the program did not read is gone
+            (0x21, 0x22) => { self.lines = s[2] & 3; if !self.open() { self.rx.clear(); } Some(Vec::new()) }
             (0x21, 0x23) => Some(Vec::new()), // SEND_BREAK
             _ => None,
         }
@@ -1204,7 +1212,7 @@ impl UsbDevice for Serial {
         Some(self.rx.drain(..n).collect())
     }
     fn data_out(&mut self, ep: u8, data: &[u8]) { if ep == 2 && self.tx.len() < SERIAL_QUEUE { self.tx.extend_from_slice(data); } }
-    fn has_input(&self) -> bool { self.st.configured && !self.rx.is_empty() }
+    fn has_input(&self) -> bool { self.open() && !self.rx.is_empty() }
     fn bus_reset(&mut self) { self.st = Std::default(); self.rx.clear(); self.tx.clear(); self.lines = 0; }
 }
 
@@ -1226,6 +1234,8 @@ mod serial_tests {
         d.push_rx(b"early");
         setup(&mut d, [0x00, 9, 1, 0, 0, 0, 0, 0]);
         assert!(!d.has_input(), "bytes before the port was configured are dropped");
+        d.push_rx(b"closed");
+        assert!(!d.has_input(), "and before a program opened it (DTR)");
         // 230400 baud, 8N1
         assert!(d.setup([0x21, 0x20, 0, 0, 0, 0, 7, 0]));
         d.control_out(&[0x00, 0x84, 0x03, 0x00, 0, 0, 8]);
@@ -1233,6 +1243,7 @@ mod serial_tests {
         assert_eq!(setup(&mut d, [0xa1, 0x21, 0, 0, 0, 0, 7, 0]), [0x00, 0x84, 0x03, 0x00, 0, 0, 8]);
         setup(&mut d, [0x21, 0x22, 3, 0, 0, 0, 0, 0]);
         assert_eq!(d.lines, 3);
+        assert_eq!(d.room(), SERIAL_QUEUE);
         // bytes in, split by the transfer size; bytes out, in order
         d.push_rx(&[0x54; 100]);
         assert_eq!(d.data_in(1, 64).map(|b| b.len()), Some(64));
@@ -1242,6 +1253,27 @@ mod serial_tests {
         d.data_out(2, b"c");
         assert_eq!(d.take_tx(), b"abc");
         assert!(d.take_tx().is_empty());
+    }
+
+    /// Bytes reach the guest only while a program has the port open; a full queue says so, so
+    /// that the source holds back instead of losing bytes.
+    #[test]
+    fn bytes_wait_for_an_open_port_and_a_full_queue_holds_back() {
+        let mut d = Serial::new("Virtual Lidar");
+        setup(&mut d, [0x00, 9, 1, 0, 0, 0, 0, 0]);
+        d.push_rx(b"stale");
+        assert!(!d.has_input(), "configured but closed: dropped, and no polling for it");
+        setup(&mut d, [0x21, 0x22, 3, 0, 0, 0, 0, 0]); // open: DTR and RTS
+        assert!(!d.has_input(), "what came while it was closed is not delivered");
+        d.push_rx(&vec![1; SERIAL_QUEUE - 10]);
+        assert_eq!(d.room(), 10);
+        d.push_rx(&[2; 20]);
+        assert_eq!(d.room(), 0, "only what fits is kept");
+        assert_eq!(d.data_in(1, 512).map(|b| b.len()), Some(512));
+        assert_eq!(d.room(), 512);
+        setup(&mut d, [0x21, 0x22, 0, 0, 0, 0, 0, 0]); // the last close drops DTR
+        assert!(!d.has_input() && d.data_in(1, 512).is_none(), "unread bytes go with the close");
+        assert_eq!(d.room(), SERIAL_QUEUE);
     }
 }
 

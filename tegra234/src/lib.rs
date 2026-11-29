@@ -326,6 +326,10 @@ pub enum CoreState {
 }
 
 pub struct Machine {
+    /// the host threads of `--threads multi`; first, so that they are stopped and joined before
+    /// the cores and the SoC they point into are dropped
+    #[cfg(not(target_arch = "wasm32"))]
+    mt: Option<mt::Mt>,
     pub cpus: Vec<Cpu>,
     pub state: Vec<CoreState>,
     soc: Soc,
@@ -338,8 +342,6 @@ pub struct Machine {
     /// run the cores on their own host threads (`--threads multi`: faster, not repeatable;
     /// `mt.rs`); a debugger's breakpoints, watchpoints and steps run on one thread
     pub multi: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    mt: Option<mt::Mt>,
 }
 
 impl Machine {
@@ -463,15 +465,17 @@ impl Machine {
     }
 
     /// Forward a host TCP address to a guest port (needs `connect_usb_network` with NAT).
-    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+    /// `listener` is bound by the caller, once per run: the serial runner builds a new machine on a
+    /// guest reboot while the old one still exists, so binding the port again would fail.
+    pub fn forward_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let nat = self.soc.net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs the USB network with NAT")?;
-            nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+            nat.add_forward_listener(listener, guest_port).map_err(|e| e.to_string())
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (host, guest_port);
+            let _ = (listener, guest_port);
             Err("port forwarding needs host sockets".into())
         }
     }
@@ -488,6 +492,11 @@ impl Machine {
         if let Some(s) = self.soc.usb.serial.as_mut() {
             s.push_rx(bytes);
         }
+    }
+
+    /// How many bytes `usb_serial_input` keeps now (0 without a USB serial port).
+    pub fn usb_serial_room(&self) -> usize {
+        self.soc.usb.serial.as_ref().map_or(0, |s| s.room())
     }
 
     /// What the guest wrote to the USB serial port since the last call.
