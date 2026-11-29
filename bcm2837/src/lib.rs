@@ -80,7 +80,8 @@ impl Model {
             Model::B3Plus => &["pi3", "pi3+", "board-type=0xd"],
             Model::B3 => &["pi3", "board-type=0x8"],
             Model::A3Plus => &["pi3", "pi3+", "board-type=0xe"],
-            Model::Zero2W => &["pi02", "board-type=0x12"],
+            // [pi02] also sees what [pi0] and [pi0w] say (Raspberry Pi's config.txt documentation)
+            Model::Zero2W => &["pi0", "pi0w", "pi02", "board-type=0x12"],
         }
     }
     /// The ARM cores' clock (MHz) as the firmware reports it.
