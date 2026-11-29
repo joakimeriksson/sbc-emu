@@ -429,6 +429,11 @@ impl Machine {
         }
     }
 
+    /// How many bytes `usb_serial_input` keeps now (0 without a USB serial port).
+    pub fn usb_serial_room(&self) -> usize {
+        self.soc.usb.serial.as_ref().map_or(0, |s| s.room())
+    }
+
     /// What the guest wrote to the USB serial port since the last call.
     pub fn take_usb_serial_output(&mut self) -> Vec<u8> {
         self.soc.usb.serial.as_mut().map(|s| s.take_tx()).unwrap_or_default()
