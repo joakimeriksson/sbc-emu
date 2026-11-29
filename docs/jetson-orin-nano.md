@@ -56,8 +56,9 @@ that image's own kernel (`/boot/Image` on its `APP` partition) with
 `console=ttyAMA0` and `earlycon=pl011,mmio32,0x031d0000` for the console.
 
 Such images are often cut short after their last partition: the GPT describes the original disk,
-which can be larger than the file. Linux rejects a GPT whose backup header lies past the end of
-the disk, so sbc-emu presents the drive at the size the GPT gives. The extra sectors read as zeros.
+which can be larger than the file. Linux rejects a GPT whose usable area (`LastUsableLBA`) runs past
+the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
+backup partition entries and the backup header. The extra sectors read as zeros.
 
 ## Network
 
@@ -68,7 +69,13 @@ driver. It is the same virtual network as on the other boards (sbc-net: DHCP, DN
 isolated. Without `--net` no adapter is plugged in.
 
 `--hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT` (QEMU's syntax, repeatable) forwards a
-host TCP port to the guest. It needs `--net nat`.
+host TCP port to the guest. It needs `--net nat`. The port is bound once for the whole run, so it
+keeps working after the guest reboots.
+
+Once the guest has configured the adapter, the emulator polls the network every millisecond with
+`nat` (every 10 ms with `local`), like the other boards do. An idle guest therefore wakes the
+emulator about 1000 times a second; so does an adapter that `cdc_ether` bound while `eth0` stays
+down, because its pending link notifications keep the USB controller polling it.
 
 The adapter's MAC address is universally administered, so Linux names it `eth0` with
 `net.ifnames=0`, or `enx001de15b0e01` with predictable names. The kernel needs `cdc_ether`; the

@@ -35,18 +35,23 @@ impl CowFile {
         Ok(self)
     }
     /// A drive image cut short after its last partition, as vendors ship them (Waveshare's
-    /// Jetson image is the first 46.8 GB of a 128 GB NVMe): its GPT's backup header (UEFI 2.10,
-    /// 5.3.2: `AlternateLBA` at offset 32 of the primary header at LBA 1) lies past the end of the
-    /// file, and Linux rejects a GPT that does not fit the disk. Such a drive is presented at the
-    /// size its GPT gives; the missing sectors read as zeros (and are kept, like the others). An
-    /// image without a GPT, or whose GPT fits, is unchanged.
+    /// Jetson image is the first 46.8 GB of a 128 GB NVMe): its GPT describes the original disk.
+    /// Linux (`block/partitions/efi.c`, `is_gpt_valid`) rejects a primary header whose
+    /// `LastUsableLBA` (offset 48, UEFI 2.10 5.3.2) lies past the last sector of the disk; a backup
+    /// header (`AlternateLBA`, offset 32) past the end only gets a warning. Such a drive is
+    /// presented at the size its GPT gives: room for the usable area and the 33 sectors of the
+    /// backup entries and header after it, and for the backup header itself. The missing sectors
+    /// read as zeros (and are kept, like the others). An image without a GPT, or whose GPT fits,
+    /// is unchanged.
     pub fn fit_gpt(mut self) -> Self {
         let mut h = [0u8; 92];
         if self.file.read_exact_at(&mut h, 512).is_ok() && &h[..8] == b"EFI PART" {
             let alternate = u64::from_le_bytes(h[32..40].try_into().unwrap());
+            let last_usable = u64::from_le_bytes(h[48..56].try_into().unwrap());
+            let need = alternate.saturating_add(1).max(last_usable.saturating_add(34));
             // at most 2 TiB more than the file, so a corrupt header cannot claim an absurd disk
-            if alternate >= self.sectors && alternate < self.stored + (4u64 << 30) {
-                self.sectors = alternate + 1;
+            if need > self.sectors && need <= self.stored + (4u64 << 30) {
+                self.sectors = need;
             }
         }
         self
@@ -175,15 +180,29 @@ impl Disk for CowFile {
 mod tests {
     use super::*;
 
+    /// A temporary file removed when the test ends, also when an assert fails.
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
     #[test]
     fn a_gpt_image_cut_short_is_presented_at_its_full_size() {
-        let path = std::env::temp_dir().join(format!("sbc-emu-gpt-{}.img", std::process::id()));
-        let mut img = vec![0u8; 64 * 512];
-        img[512..520].copy_from_slice(b"EFI PART");
-        img[512 + 32..512 + 40].copy_from_slice(&1000u64.to_le_bytes());   // backup header at LBA 1000
-        img[40 * 512] = 0xab;
-        std::fs::write(&path, &img).unwrap();
-        let mut d = CowFile::open(path.to_str().unwrap()).unwrap().fit_gpt();
+        let tmp = TempFile(std::env::temp_dir().join(format!("sbc-emu-gpt-{}.img", std::process::id())));
+        let path = tmp.0.to_str().unwrap();
+        // a GPT header at LBA 1 with the given AlternateLBA and LastUsableLBA
+        let image = |alternate: u64, last_usable: u64| {
+            let mut img = vec![0u8; 64 * 512];
+            img[512..520].copy_from_slice(b"EFI PART");
+            img[512 + 32..512 + 40].copy_from_slice(&alternate.to_le_bytes());
+            img[512 + 48..512 + 56].copy_from_slice(&last_usable.to_le_bytes());
+            img[40 * 512] = 0xab;
+            std::fs::write(&tmp.0, &img).unwrap();
+            img
+        };
+        let sectors = || CowFile::open(path).unwrap().fit_gpt().sectors();
+        let mut img = image(1000, 1000 - 33); // backup header at LBA 1000, as a normal GPT has it
+        let mut d = CowFile::open(path).unwrap().fit_gpt();
         assert_eq!(d.sectors(), 1001);
         let mut s = [0u8; 512];
         d.read(40, &mut s);
@@ -193,11 +212,21 @@ mod tests {
         d.write(999, &[7u8; 512]);
         d.read(999, &mut s);
         assert_eq!(s[0], 7, "and keeps what is written there");
-        // no GPT, or a GPT that fits: unchanged
+        // what Linux checks is LastUsableLBA: room for it and the backup entries after it
+        image(100, 2000);
+        assert_eq!(sectors(), 2034);
+        // a GPT that fits: unchanged
+        image(63, 30);
+        assert_eq!(sectors(), 64);
+        // a header claiming more than 2 TiB past the file: ignored
+        image(5u64 << 30, (5u64 << 30) - 33);
+        assert_eq!(sectors(), 64);
+        image(u64::MAX, u64::MAX);
+        assert_eq!(sectors(), 64);
+        // no GPT: unchanged
         img[512..520].copy_from_slice(b"NOT GPT!");
-        std::fs::write(&path, &img).unwrap();
-        assert_eq!(CowFile::open(path.to_str().unwrap()).unwrap().fit_gpt().sectors(), 64);
-        let _ = std::fs::remove_file(&path);
+        std::fs::write(&tmp.0, &img).unwrap();
+        assert_eq!(sectors(), 64);
     }
 
     /// What the Pi 4's `loadvm` goes by.
