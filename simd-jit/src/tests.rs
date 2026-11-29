@@ -106,3 +106,36 @@ fn find_small_failure() {
     }
     if let Some(b) = best { panic!("{}", b.1) }
 }
+
+/// Code memory is given back: compiling many blocks and dropping them keeps the memory mapped
+/// for code within a few chunks (it used to grow by every block's code).
+#[test]
+fn dropped_blocks_free_their_code() {
+    let block = |k: u32| {
+        let mut b = Builder::new();
+        let x = b.reg(0);
+        let mut v = x;
+        for j in 0..200 {
+            let c = b.imm(k.wrapping_mul(31).wrapping_add(j));
+            v = b.bin(Bin::Add, v, c);
+        }
+        b.store_all(1, v);
+        b.finish()
+    };
+    let first = Code::new(block(0));
+    // well over 100 MB of code if none were freed
+    for k in 0..30_000u32 {
+        let c = Code::new(block(k));
+        if k == 0 && !c.compiled() {
+            return; // no native backend
+        }
+        let mut regs = vec![[k; 16]; 2];
+        c.run(&mut regs, &mut [], &[], &[], &mut []);
+        assert_eq!(regs[1][0], (0..200).fold(k, |v, j| v.wrapping_add(k.wrapping_mul(31).wrapping_add(j))));
+        assert!(code_mapped() <= 3 * (4 << 20), "{} bytes mapped after {k} blocks", code_mapped());
+    }
+    // a block kept all along still runs
+    let mut regs = vec![[1; 16]; 2];
+    first.run(&mut regs, &mut [], &[], &[], &mut []);
+    assert_eq!(regs[1][0], (0..200).fold(1u32, |v, j| v.wrapping_add(j)));
+}

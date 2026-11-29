@@ -104,6 +104,15 @@ fn helper_apply(code: u32, x: u32, y: u32) -> u32 {
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of host memory mapped for native code now: the chunks that hold live blocks' code
+/// (0 without a native backend).
+pub fn code_mapped() -> usize {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    return a64::mapped();
+    #[allow(unreachable_code)]
+    0
+}
+
 /// Blocks compiled so far (all front ends), and blocks the backend could not compile (they run
 /// `eval`).
 pub fn stats() -> (u64, u64) {
