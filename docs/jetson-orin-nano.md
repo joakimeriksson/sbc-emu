@@ -89,6 +89,24 @@ target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --uart-driver 
 
 A web server listening on the guest's port 5000 then answers at `http://127.0.0.1:5000/` on the host.
 
+## USB serial
+
+`--usb-serial HOST:PORT` plugs a USB serial port into the board: a CDC-ACM device, which Linux's
+`cdc-acm` driver shows as `/dev/ttyACM0`. USB lidars, GPS receivers and microcontroller boards
+present themselves this way. The emulator connects to HOST:PORT over TCP in the background,
+retrying every second until a peer listens; the board runs on meanwhile. What the peer sends, the
+guest reads from the port; what the guest writes goes to the peer. A peer that goes away leaves the
+port idle, and the emulator reconnects.
+
+The guest's line coding (baud rate, framing) is kept and reported back, but it does not pace the
+bytes: they arrive as the peer sends them. While no program has the port open (`cdc-acm` drops DTR
+on the last close), what the peer sends is lost, as a real device's output is when nobody reads it;
+so are the unread bytes when the port is closed. While the port is open, the emulator holds up to
+64 KiB for the guest and reads no more from the peer until the guest has read some, so TCP holds a
+faster peer back instead of losing its bytes. The other way, what the guest writes waits in the
+emulator (up to 64 KiB in the port and 64 KiB more for the socket) for a slow peer; only beyond that
+are bytes lost, as the emulated port cannot refuse them.
+
 ## Rover UART
 
 The bring-up device tree exposes Tegra UART A at `0x03100000` as `/dev/ttyS1`
