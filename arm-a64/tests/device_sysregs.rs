@@ -41,3 +41,13 @@ fn pi_identity_and_sysreg_feature_remain_unchanged() {
     cpu.step(&mut ram).unwrap();cpu.step(&mut ram).unwrap();
     assert_eq!(cpu.x[0],0x410fd083);assert_eq!(cpu.x[1],0x1112); // EL0: AArch64 and AArch32
 }
+
+#[test]
+fn a78ae_reports_csv3_so_linux_skips_kpti() {
+    for (p,csv3) in [(CpuProfile::CORTEX_A78AE,1),(CpuProfile::CORTEX_A76,0),(CpuProfile::CORTEX_A55,0)] {
+        let mut cpu=Cpu::new();let mut ram=FlatRam::new(0,64);cpu.brk_to_host=true;cpu.profile=p;
+        ram.write32(0,0xd5380400).unwrap(); // MRS X0,ID_AA64PFR0_EL1
+        cpu.step(&mut ram).unwrap();
+        assert_eq!(cpu.x[0]>>60,csv3);assert_eq!(cpu.x[0]&0xffff,0x1112);
+    }
+}

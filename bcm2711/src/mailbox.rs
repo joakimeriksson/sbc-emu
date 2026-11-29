@@ -48,10 +48,13 @@ pub struct Mailbox {
     /// the firmware clocks GET_CLOCKS lists (ids), the ones `clk-raspberrypi` registers
     pub clocks: &'static [u32],
     /// the firmware's GPIO expander (`raspberrypi,firmware-gpio`, lines 128..135): output
-    /// levels as set, and the levels of its input lines (bit per line)
+    /// levels as set, the levels of its input lines, and which lines are outputs (bit per line)
     pub exp_gpio_out: u8,
     pub exp_gpio_in: u8,
-    exp_gpio_dir: u8,
+    pub exp_gpio_dir: u8,
+    /// firmware power domains (bit per id) the guest switched off since the machine last took
+    /// them: a block in such a domain loses its state (the Pi 3 resets its V3D, firmware domain 11)
+    pub domains_off: u32,
     /// the board's firmware runs VCHIQ (the Pi 3 machine models its services): `VCHIQ_INIT`
     /// is answered with success and its slot memory's bus address left in `vchiq_init` for the
     /// machine, which takes the answer back with `vchiq_refuse` if the memory is not a slot
@@ -77,7 +80,7 @@ impl Mailbox {
             rates: std::array::from_fn(|k| clock_rate(k as u32)),
             revision: BOARD_REVISION,
             clocks: PI4_CLOCKS,
-            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0,
+            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0, domains_off: 0,
             vchiq: false, vchiq_init: None, vchiq_answer: None,
             rd: VecDeque::new(),
             cfg: 0,
@@ -208,8 +211,14 @@ impl Mailbox {
             0x0003_0003 => { let id = arg(v, 0); set(v, &[id, 1_200_000]) } // voltage (uV)
             0x0003_0046 => set(v, &[0]), // throttled: none
             0x0003_0030 => { let id = arg(v, 0); set(v, &[id, 1]) } // domain state
-            0x0003_8030 => { let id = arg(v, 0); let s = arg(v, 1); set(v, &[id, s]) }
+            0x0003_8030 => {
+                let (id, s) = (arg(v, 0), arg(v, 1));
+                if s & 1 == 0 && id < 32 { self.domains_off |= 1 << id; }
+                set(v, &[id, s])
+            }
             0x0003_0058 | 0x0003_8058 => set(v, &[0, 0]), // POE / misc: nothing attached
+            // SET_SDHOST_CLOCK: the divider stays the driver's (the answer leaves the request as is)
+            0x0003_8042 => v.len() * 4,
             // ---- framebuffer
             0x0004_0001 => {
                 if fb.size() as u64 > fb.max_size { set(v, &[0, 0]) } else {
@@ -354,6 +363,21 @@ impl Mailbox {
         for v in [&mut f.width, &mut f.height, &mut f.vwidth, &mut f.vheight, &mut f.depth, &mut f.xoff, &mut f.yoff] { *v = r.u32()?; }
         f.rgb = r.bool()?; f.blank = r.bool()?;
         for v in f.palette.iter_mut() { *v = r.u32()?; }
+        Ok(())
+    }
+    /// The state a guest sets through the firmware that `save_state` leaves out: the clock
+    /// rates and the GPIO expander. Boards whose snapshots carry it call these (the Pi 3: the
+    /// pixel valve's rate follows the pixel clock, which the guest sets once); the Pi 4's
+    /// snapshot layout does not include it.
+    pub fn save_firmware_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("mbox-fw-v1");
+        for &r in &self.rates { w.u32(r); }
+        w.u8(self.exp_gpio_out); w.u8(self.exp_gpio_in); w.u8(self.exp_gpio_dir);
+    }
+    pub fn load_firmware_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("mbox-fw-v1")?;
+        for x in self.rates.iter_mut() { *x = r.u32()?; }
+        self.exp_gpio_out = r.u8()?; self.exp_gpio_in = r.u8()?; self.exp_gpio_dir = r.u8()?;
         Ok(())
     }
 }

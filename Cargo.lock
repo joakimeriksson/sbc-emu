@@ -56,6 +56,7 @@ dependencies = [
  "miniz_oxide",
  "peripherals",
  "sbc-net",
+ "vc4-3d",
 ]
 
 [[package]]
@@ -325,10 +326,18 @@ dependencies = [
  "maxwell",
  "maxwell-tex",
  "peripherals",
+ "sbc-net",
 ]
 
 [[package]]
 name = "v3d"
+version = "0.1.0"
+dependencies = [
+ "emu-core",
+]
+
+[[package]]
+name = "vc4-3d"
 version = "0.1.0"
 dependencies = [
  "emu-core",
