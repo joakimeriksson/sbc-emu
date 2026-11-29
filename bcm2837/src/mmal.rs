@@ -172,6 +172,9 @@ const ES_H: usize = 1;
 const ES_CROP_W: usize = 4;
 const ES_CROP_H: usize = 5;
 const ES_COLOUR: usize = 10;
+/// The largest picture side a port takes (`bcm2835-isp`'s `MAX_DIM`, `bcm2835-codec`'s ISP
+/// limit); larger formats are refused, as they would only make the host allocate.
+const MAX_DIM: u32 = 16384;
 
 #[derive(Clone)]
 struct Port {
@@ -304,11 +307,11 @@ impl Mmal {
         match t {
             GET_VERSION => out.data(port, reply(m, &words(&[0, 15, 0, 10]))),
             COMPONENT_CREATE => {
-                let name: String = b[4..132.min(b.len())].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+                let name: String = b.get(4..132.min(b.len())).unwrap_or(&[]).iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
                 match Kind::from_name(&name) {
                     Some(kind) => {
                         let handle = self.next_handle;
-                        self.next_handle += 1;
+                        self.next_handle = self.next_handle.wrapping_add(1).max(1);
                         let (ni, no, fin, fout) = kind.ports();
                         let mut ports = vec![Port::new(PORT_CONTROL, 0, handle << 4, Vec::new())];
                         for k in 0..ni { ports.push(Port::new(PORT_INPUT, k as u32, handle << 4 | (1 + k as u32), fin.clone())); }
@@ -359,7 +362,8 @@ impl Mmal {
                 let p = &mut self.components[k].ports[i];
                 // the port struct at 12, the format at 76, es at 108, extradata at 152
                 let enc = get32(b, 76 + 4);
-                let status = if enc != 0 && !p.supported.is_empty() && !p.supported.contains(&enc) { ST_EINVAL } else {
+                let (es_w, es_h) = (get32(b, 108 + 4 * ES_W), get32(b, 108 + 4 * ES_H));
+                let status = if enc != 0 && !p.supported.is_empty() && !p.supported.contains(&enc) || es_w > MAX_DIM || es_h > MAX_DIM { ST_EINVAL } else {
                     if enc != 0 { p.encoding = enc; }
                     p.buffer_num = get32(b, 12 + 44).max(1);
                     p.buffer_size = get32(b, 12 + 48);
@@ -428,7 +432,7 @@ impl Mmal {
             }
             PORT_PARAMETER_SET => {
                 let (ch, ph, id, size) = (w(0), w(1), w(2), w(3));
-                let value = b.get(16..16 + (size as usize).saturating_sub(8)).unwrap_or(&[]).to_vec();
+                let value = b.get(16..16usize.saturating_add((size as usize).saturating_sub(8))).unwrap_or(&[]).to_vec();
                 let Some(p) = self.components.iter_mut().find(|c| c.handle == ch).and_then(|c| c.port_mut(ph)) else { out.data(port, reply(m, &words(&[ST_EINVAL]))); return };
                 if id == PARAM_ZERO_COPY { p.zero_copy = get32(&value, 0) != 0; }
                 p.params.retain(|e| e.0 != id);
@@ -437,7 +441,8 @@ impl Mmal {
             }
             PORT_PARAMETER_GET => {
                 let (ch, ph, id, size) = (w(0), w(1), w(2), w(3));
-                let room = (size as usize).saturating_sub(8);
+                // no value is larger than the 96 words a reply carries
+                let room = (size as usize).saturating_sub(8).min(96 * 4);
                 let comp = self.components.iter().find(|c| c.handle == ch);
                 let Some((c, p)) = comp.and_then(|c| c.ports.iter().find(|p| p.handle == ph).map(|p| (c, p))) else { out.data(port, reply(m, &words(&[ST_EINVAL, id, 8]))); return };
                 let value: Option<Vec<u8>> = match id {
@@ -467,23 +472,29 @@ impl Mmal {
     }
 
     /// Where a buffer's data lives: (physical address, usable bytes). Buffers pass by vc-sm-cma
-    /// handle when the port is zero-copy (bcm2835-codec and bcm2835-isp always are).
-    fn buffer_mem(&self, k: usize, i: usize, b: &[u8]) -> Option<(u64, usize)> {
+    /// handle when the port is zero-copy (bcm2835-codec and bcm2835-isp always are). The sizes
+    /// are the guest's: what is usable ends where RAM (`ram_len` bytes) does.
+    fn buffer_mem(&self, k: usize, i: usize, b: &[u8], ram_len: usize) -> Option<(u64, usize)> {
         let p = &self.components[k].ports[i];
         let data = get32(b, buf::DATA);
         let (a, size) = self.smem.lookup(data).filter(|_| p.zero_copy || data < 0x1_0000)?;
-        let alloc = get32(b, buf::ALLOC_SIZE).min(size);
-        Some((a, alloc as usize))
+        let alloc = (get32(b, buf::ALLOC_SIZE).min(size) as usize).min((ram_len as u64).saturating_sub(a) as usize);
+        Some((a, alloc))
+    }
+
+    /// The bytes an output buffer takes: its memory (zero copy) or, for a bulk transfer, its
+    /// allocated size, which cannot be more than RAM either.
+    fn room(&self, k: usize, i: usize, b: &[u8], ram_len: usize) -> usize {
+        self.buffer_mem(k, i, b, ram_len).map_or((get32(b, buf::ALLOC_SIZE) as usize).min(ram_len), |m| m.1)
     }
 
     /// Hand a buffer back to Linux with `length` bytes of `flags` data; the data itself is in
     /// the buffer's memory already (zero copy) or follows as a bulk transfer (`bulk`).
     #[allow(clippy::too_many_arguments)]
     fn buffer_to_host(&mut self, k: usize, i: usize, mut b: Vec<u8>, length: u32, flags: u32, pts: Option<i64>, ram: &mut [u8], out: &mut Outbox, bulk: &[u8]) {
-        let _ = ram;
         // a zero-copy port's buffers come back zero-copy even when they carry no handle (the
         // codec's own end-of-stream buffer): Linux must not wait for bulk data
-        let zero_copy = self.components[k].ports[i].zero_copy || self.buffer_mem(k, i, &b).is_some();
+        let zero_copy = self.components[k].ports[i].zero_copy || self.buffer_mem(k, i, &b, ram.len()).is_some();
         put32(&mut b, 4, BUFFER_TO_HOST);
         put32(&mut b, 16, 0);
         put32(&mut b, buf::CMD, 0);
@@ -496,10 +507,12 @@ impl Mmal {
         put32(&mut b, buf::PAYLOAD_IN_MESSAGE, 0);
         let owner = self.components[k].owner;
         out.data(owner, b);
-        if !zero_copy && length > 0 {
-            // Linux follows with a bulk receive of the length rounded up to 4 bytes
+        if !zero_copy && (length > 0 || flags & FLAG_EOS != 0) {
+            // Linux follows with a bulk receive of the length rounded up to 4 bytes; for an
+            // empty end-of-stream buffer an 8-byte dummy one, which keeps the bulk transfers in
+            // order (`buffer_to_host_cb` / `buffer_to_host_work_cb` in `mmal-vchiq.c`)
             let mut d = bulk.to_vec();
-            d.resize((length as usize + 3) & !3, 0);
+            d.resize(if length == 0 { 8 } else { (length as usize + 3) & !3 }, 0);
             out.bulk(owner, d);
         }
         self.buffers += 1;
@@ -508,7 +521,7 @@ impl Mmal {
     /// An input buffer's data.
     fn input_data(&self, k: usize, i: usize, b: &[u8], ram: &[u8]) -> Vec<u8> {
         let (len, off) = (get32(b, buf::LENGTH) as usize, get32(b, buf::OFFSET) as usize);
-        match self.buffer_mem(k, i, b) {
+        match self.buffer_mem(k, i, b, ram.len()) {
             Some((a, size)) => read_bytes(ram, a + off as u64, len.min(size.saturating_sub(off))),
             None => Vec::new(),
         }
@@ -516,9 +529,9 @@ impl Mmal {
 
     /// Write `data` (a picture already laid out) into an output buffer and return it.
     fn emit(&mut self, k: usize, i: usize, b: Vec<u8>, data: &[u8], flags: u32, pts: Option<i64>, ram: &mut [u8], out: &mut Outbox) {
-        let n = match self.buffer_mem(k, i, &b) {
+        let n = match self.buffer_mem(k, i, &b, ram.len()) {
             Some((a, size)) => { let n = data.len().min(size); write_bytes(ram, a, &data[..n]); n }
-            None => data.len().min(get32(&b, buf::ALLOC_SIZE) as usize),
+            None => data.len().min(self.room(k, i, &b, ram.len())),
         };
         self.buffer_to_host(k, i, b, n as u32, flags, pts, ram, out, &data[..n]);
     }
@@ -591,8 +604,7 @@ impl Mmal {
             let Some(front) = po.bufs.front() else { break };
             let Some(size) = video::frame_size(po.encoding, stride, rows) else { break };
             // a buffer too small for the new format waits for Linux to reallocate (after the event)
-            let room = self.buffer_mem(k, outp, front).map_or(get32(front, buf::ALLOC_SIZE) as usize, |m| m.1);
-            if room < size as usize { break; }
+            if self.room(k, outp, front, ram.len()) < size as usize { break; }
             let c = &mut self.components[k];
             let b = c.ports[outp].bufs.pop_front().unwrap();
             let p = c.frames.pop_front().unwrap();
@@ -639,15 +651,19 @@ impl Mmal {
             let data = self.input_data(k, inp, &b, ram);
             let pi = &self.components[k].ports[inp];
             let (stride, rows, vw, vh) = pi.geometry();
-            let img = if data.is_empty() { None } else { Image::read(pi.encoding, stride, rows, vw, vh, &data) };
+            // the working picture takes 3 bytes a pixel: no more pixels than RAM has bytes
+            let fits = vw as u64 * vh as u64 <= ram.len() as u64;
+            let img = if data.is_empty() || !fits { None } else { Image::read(pi.encoding, stride, rows, vw, vh, &data) };
             for o in first_out..self.components[k].ports.len() {
                 let po = &self.components[k].ports[o];
                 if !po.enabled || po.bufs.is_empty() { continue; }
                 let b = self.components[k].ports[o].bufs.pop_front().unwrap();
+                let room = self.room(k, o, &b, ram.len());
                 let po = &self.components[k].ports[o];
                 let (ostride, orows, ow, oh) = po.geometry();
                 let pic = img.as_ref().filter(|_| po.encoding != STATS).and_then(|im| {
-                    let size = video::frame_size(po.encoding, ostride, orows)?;
+                    // a buffer too small for the picture comes back empty
+                    let size = video::frame_size(po.encoding, ostride, orows).filter(|&n| n as usize <= room)?;
                     let mut d = vec![0u8; size as usize];
                     im.scale(ow, oh).write(po.encoding, ostride, orows, &mut d)?;
                     Some(d)
@@ -960,6 +976,100 @@ mod tests {
         let outs = c.buffer(dec, pout, out_h, 1 << 16, 0, 0, TIME_UNKNOWN);
         let ports: Vec<u32> = outs.iter().map(|o| match o { Out::Data(d) => get32(d, buf::DRV_PORT), _ => 0 }).collect();
         assert_eq!(ports, vec![pout, pin]);
+    }
+
+    /// Guest messages that used to panic or allocate what they asked for.
+    #[test]
+    fn hostile_messages() {
+        let mut c = Client::new();
+        // COMPONENT_CREATE with no body at all
+        let r = c.sync(COMPONENT_CREATE, &[]);
+        assert_eq!(get32(&r, 0), ST_ENOENT);
+        let r = c.sync(COMPONENT_CREATE, &[1, 2]);
+        assert_eq!(get32(&r, 0), ST_ENOENT);
+        // CAMERA_INFO asking for 4 GiB: the 96 words a reply carries at most
+        let (ci, _, _) = c.create("camera_info");
+        let ctl = port_handle(&c.port(ci, PORT_CONTROL, 0));
+        let rep = c.sync(PORT_PARAMETER_GET, &words(&[ci, ctl, PARAM_CAMERA_INFO, u32::MAX]));
+        assert_eq!((get32(&rep, 0), get32(&rep, 8)), (ST_SUCCESS, 8 + 96 * 4));
+        // a format larger than any driver asks for is refused
+        let (isp, _, _) = c.create("ril.isp");
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::RGBA, 65536, 65536, 0), ST_EINVAL);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::RGBA, MAX_DIM, 16, 0), ST_SUCCESS);
+        // a PORT_PARAMETER_SET whose size runs past the message
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        assert_eq!(get32(&c.sync(PORT_PARAMETER_SET, &words(&[isp, pin, 0x1234, u32::MAX])), 0), ST_SUCCESS);
+    }
+
+    /// The ISP's output stride is the guest's `es.video.width`: an odd one stays in the frame.
+    #[test]
+    fn isp_odd_output_stride() {
+        for enc in [video::I420, video::YV12, video::NV12, video::NV21] {
+            let mut c = Client::new();
+            let (isp, _, _) = c.create("ril.isp");
+            let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+            let pout = port_handle(&c.port(isp, PORT_OUTPUT, 0));
+            assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, 8, 4, 8 * 4 * 3), ST_SUCCESS);
+            let size = video::frame_size(enc, 5, 4).unwrap();
+            assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, enc, 5, 4, size), ST_SUCCESS);
+            for p in [pin, pout] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+            c.sync(COMPONENT_ENABLE, &words(&[isp]));
+            c.action(isp, pin, ACTION_ENABLE);
+            c.action(isp, pout, ACTION_ENABLE);
+            // the output buffer ends exactly at the end of RAM
+            let end = c.ram.len() as u32 - size;
+            let (hi, ho) = (c.import(0x10_0000, 8 * 4 * 3), c.import(end, size));
+            c.buffer(isp, pout, ho, size, 0, 0, TIME_UNKNOWN);
+            let outs = c.buffer(isp, pin, hi, 8 * 4 * 3, 8 * 4 * 3, 0, 5);
+            let Out::Data(o) = &outs[0] else { panic!() };
+            assert_eq!(get32(o, buf::LENGTH), size, "{enc:08x}");
+        }
+    }
+
+    /// Buffer sizes the guest declares (the SMEM import, `alloc_size`) end where RAM does: an
+    /// output port claiming 4 GiB buffers does not make the host allocate 4 GiB pictures.
+    #[test]
+    fn buffer_sizes_are_bounded_by_ram() {
+        let mut c = Client::new();
+        let (isp, _, _) = c.create("ril.isp");
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(isp, PORT_OUTPUT, 0));
+        assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, 8, 4, 8 * 4 * 3), ST_SUCCESS);
+        // 16 MiB of RAM; this format takes 1 GiB
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::RGBA, MAX_DIM, MAX_DIM, u32::MAX), ST_SUCCESS);
+        for p in [pin, pout] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[isp]));
+        c.action(isp, pin, ACTION_ENABLE);
+        c.action(isp, pout, ACTION_ENABLE);
+        let (hi, ho) = (c.import(0x10_0000, 8 * 4 * 3), c.import(0x20_0000, u32::MAX));
+        c.buffer(isp, pout, ho, u32::MAX, 0, 0, TIME_UNKNOWN);
+        let outs = c.buffer(isp, pin, hi, 8 * 4 * 3, 8 * 4 * 3, 0, 5);
+        let Out::Data(o) = &outs[0] else { panic!() };
+        assert_eq!((get32(o, buf::DRV_PORT), get32(o, buf::LENGTH)), (pout, 0), "too small (RAM ends first): back empty");
+    }
+
+    /// A non-zero-copy output port: an empty end-of-stream buffer is followed by the 8-byte
+    /// dummy bulk transfer Linux waits for; an empty buffer without EOS by none.
+    #[test]
+    fn non_zero_copy_eos_sends_a_dummy_bulk() {
+        let mut c = Client::new();
+        let (enc, _, _) = c.create("ril.video_encode");
+        let pin = port_handle(&c.port(enc, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(enc, PORT_OUTPUT, 0));
+        c.sync(COMPONENT_ENABLE, &words(&[enc]));
+        c.action(enc, pin, ACTION_ENABLE);
+        c.action(enc, pout, ACTION_ENABLE);
+        c.buffer(enc, pout, 0, 4096, 0, 0, TIME_UNKNOWN);
+        let outs = c.buffer(enc, pin, 0, 4096, 0, FLAG_EOS, TIME_UNKNOWN);
+        assert!(matches!(&outs[0], Out::Data(d) if get32(d, buf::DRV_PORT) == pout && get32(d, buf::FLAGS) & FLAG_EOS != 0 && get32(d, buf::IS_ZERO_COPY) == 0));
+        assert_eq!(outs[1], Out::Bulk(vec![0; 8]));
+        assert!(matches!(&outs[2], Out::Data(d) if get32(d, buf::DRV_PORT) == pin));
+        // the input's EOS buffer comes back too: an input port's buffer is dummy-bulked the same way
+        assert_eq!(outs[3], Out::Bulk(vec![0; 8]));
+        assert_eq!(outs.len(), 4);
+        c.buffer(enc, pout, 0, 4096, 0, 0, TIME_UNKNOWN);
+        let outs = c.buffer(enc, pin, 0, 4096, 0, 0, TIME_UNKNOWN);
+        assert_eq!(outs.len(), 2, "no EOS: no bulk");
     }
 
     #[test]
