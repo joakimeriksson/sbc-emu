@@ -88,7 +88,7 @@ pub fn tree(b: &BootInfo) -> Vec<u8> {
         f.empty("ranges");
         f.begin("linux,cma");
         f.str("compatible", "shared-dma-pool");
-        // (CMA areas are whole 4 MiB page blocks)
+        // (at most a quarter of Linux's RAM, in whole 4 MiB page blocks: 236 MiB on a 3B+)
         f.cells("size", &[(256u32 << 20).min((b.ram / 4) as u32 & !0x3f_ffff)]);
         f.empty("reusable");
         f.empty("linux,cma-default");

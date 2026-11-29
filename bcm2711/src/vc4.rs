@@ -117,7 +117,7 @@ const FRAME_NS: u64 = 16_666_667;
 /// how far behind an audio FIFO's consumer may fall before it counts as an underrun (ns)
 pub const MAX_CATCHUP_NS: u64 = 20_000_000;
 /// the BCM2835's HVS channel each pixel valve reads (PV0: 0, PV1: 2, PV2: 1)
-const PV_CHANNEL_2835: [usize; 3] = [0, 2, 1];
+const PV_CHANNEL_2835: [[usize; 1]; 3] = [[0], [2], [1]];
 /// a CEC message takes this long on the bus before its reply (ns)
 const CEC_REPLY_NS: u64 = 2_000_000;
 
@@ -369,12 +369,13 @@ impl Vc4 {
         (0..3).filter(|ch| c & (1 << (7 + step * ch)) != 0).fold(0, |m, ch| m | 1 << (8 + 8 * ch))
     }
 
-    /// The pixel valves that run, with the HVS channels they start frames on.
-    fn valves(&self) -> Vec<(usize, Vec<usize>)> {
+    /// The HVS channels pixel valve `n` starts frames on, if it runs.
+    fn valve_channels(&self, n: usize) -> Option<&'static [usize]> {
+        if !self.pv_running(n) { return None; }
         match self.gen {
             // PV2 starts a frame on every channel (one display, as before)
-            Gen::Bcm2711 => if self.pv_running(2) { vec![(2, vec![0, 1, 2])] } else { vec![] },
-            Gen::Bcm2835 => (0..3).filter(|&n| self.pv_running(n)).map(|n| (n, vec![PV_CHANNEL_2835[n]])).collect(),
+            Gen::Bcm2711 => (n == 2).then_some(&[0, 1, 2][..]),
+            Gen::Bcm2835 => Some(&PV_CHANNEL_2835[n][..]),
         }
     }
 
@@ -396,14 +397,15 @@ impl Vc4 {
         for n in 0..3 {
             if !self.pv_running(n) { self.next_vblank[n] = now + self.frame_ns(n); }
         }
-        for (n, chans) in self.valves() {
+        for n in 0..3 {
+            let Some(chans) = self.valve_channels(n) else { continue };
             if now < self.next_vblank[n] { continue; }
             let frame = self.frame_ns(n);
             let k = (now - self.next_vblank[n]) / frame + 1;
             self.next_vblank[n] += k * frame;
             if n == 2 { self.frames += k; }
             // a new frame starts: each channel takes the display list it was given
-            for ch in chans {
+            for &ch in chans {
                 if self.chan_on(ch) {
                     self.hvs[(DISPLACT0 + 4 * ch) / 4] = self.hvs[(DISPLIST0 + 4 * ch) / 4];
                     self.frcnt[ch] = self.frcnt[ch].wrapping_add(k as u32);
@@ -417,7 +419,7 @@ impl Vc4 {
     /// The next vblank the driver waits for, and CEC traffic due.
     pub fn next_event(&self) -> Option<u64> {
         let eof = self.eof_enabled() != 0;
-        let vb = self.valves().into_iter().filter(|(n, _)| self.pv[*n][PV_INTEN / 4] & PV_INT_VFP_START != 0 || eof).map(|(n, _)| self.next_vblank[n]).min();
+        let vb = (0..3).filter(|&n| self.valve_channels(n).is_some() && (self.pv[n][PV_INTEN / 4] & PV_INT_VFP_START != 0 || eof)).map(|n| self.next_vblank[n]).min();
         // a message waiting for a busy receiver is no deadline: the driver's register writes
         // that free it make the machine look again
         let cec = (self.gen == Gen::Bcm2835 && !self.cec.rx.is_empty() && !self.cec_rx_blocked()).then_some(self.cec.rx_at.max(self.now + 1));
@@ -824,14 +826,22 @@ impl Vc4 {
         }
     }
 
-    /// A plane in two (Y, CbCr) or three (Y, Cb, Cr) planes, 4:2:0 or 4:2:2, converted with the
-    /// display list's colour-space words.
+    /// A plane in two (Y, CbCr) or three (Y, Cb, Cr) planes, 4:2:0, 4:2:2 or 4:4:4, converted
+    /// with the display list's colour-space words.
     fn draw_yuv(&self, ram: &[u8], p: &Plane, out: &mut [u8], w: usize, h: usize) {
         let vsub = if matches!(p.fmt, 8 | 9) { 2 } else { 1 };
         let pitch: [usize; 3] = std::array::from_fn(|j| (p.pitch[j] & 0xffff) as usize);
         let csc = Csc::from_words(p.csc);
         let swap = p.order & 1 != 0; // XYCRCB: Cr first
-        let (x0, y0, dw, dh, pw, ph) = (p.x0, p.y0, p.dw.max(1), p.dh.max(1), p.sw, p.sh);
+        // YUV444/YVU444 use the 4:2:2 three-plane format with full-width chroma planes (their
+        // pitch is the luma's) and twice the source width in the list (vc4_plane.c: "for
+        // YUV444 the hardware wants double the width")
+        let yuv444 = p.fmt == 10 && pitch[0] != 0 && pitch[1] >= pitch[0] && pitch[2] >= pitch[0];
+        let (mut sw, mut dw) = (p.sw, p.dw);
+        if yuv444 { sw /= 2; if p.unity { dw /= 2; } }
+        let hsub = if yuv444 { 1 } else { 2 };
+        let (x0, y0, dw, dh, pw, ph) = (p.x0, p.y0, dw.max(1), p.dh.max(1), sw, p.sh);
+        if pw == 0 { return; }
         for dy in 0..dh {
             let y = y0 + dy;
             if y >= h { break; }
@@ -841,7 +851,7 @@ impl Vc4 {
                 let x = x0 + dx;
                 if x >= w { break; }
                 let sx = dx * pw / dw;
-                let cx = sx / 2;
+                let cx = sx / hsub;
                 let get = |a: usize| ram.get(a).copied();
                 let Some(yv) = get(p.ptr[0] + ly * pitch[0] + sx) else { continue };
                 let (c1, c2) = if p.planes == 2 {
@@ -1253,6 +1263,29 @@ mod tests {
         assert_eq!(px(1, 3), vec![130, 130, 130]);
         let r = px(7, 0);
         assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
+    }
+
+    #[test]
+    fn bcm2835_yuv444_plane() {
+        // YUV444 (format 10, three full-size planes, as vc4_plane.c lists it): a 4x2 frame at 1:1,
+        // the list's source width doubled; Y = 128 everywhere, Cr = 255 only at column 3
+        let ctl0 = 1 << 30 | 10 | 1 << 4 | 16 << 24;
+        let dl = [ctl0, 0xff << 24, 1 << 30 | 2 << 16 | 8, 0, 0xc000_1000, 0xc000_1100, 0xc000_1200, 0, 0, 0, 4, 4, 4,
+                  0x00f0_0000, 0xe733_04a8, 0x0006_6604, 1 << 31];
+        let v = bcm2835_with(&dl, 8, 2);
+        let mut ram = vec![0u8; 0x2000];
+        ram[0x1000..0x1008].fill(128);
+        ram[0x1100..0x1108].fill(128);
+        ram[0x1200..0x1208].fill(128);
+        ram[0x1203] = 255;
+        ram[0x1207] = 255;
+        let mut out = Vec::new();
+        assert_eq!(v.render(&ram, &mut out), Some((8, 2)));
+        let px = |x: usize, y: usize| out[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        assert_eq!(px(2, 0), vec![130, 130, 130], "grey next to the red column");
+        let r = px(3, 1);
+        assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
+        assert_eq!(px(4, 0), vec![0, 0, 0], "the plane is 4 pixels wide");
     }
 
     #[test]
