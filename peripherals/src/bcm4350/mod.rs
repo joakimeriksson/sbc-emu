@@ -546,12 +546,6 @@ impl Bcm4350 {
         }
     }
 
-    /// The legacy INTA line (when the host did not enable MSI).
-    pub fn intx(&self) -> bool {
-        pci::msi_target(&self.cfg, CAP_MSI).is_none()
-            && self.pcie2[PCIE2_MAILBOXINT as usize / 4] & self.pcie2[PCIE2_MAILBOXMASK as usize / 4] != 0
-    }
-
     fn raise(&mut self, bits: u32, master: &mut dyn Master) {
         self.pcie2[PCIE2_MAILBOXINT as usize / 4] |= bits;
         self.signal(master);
@@ -591,7 +585,8 @@ impl Bcm4350 {
             let mut r = self.tcm16(H2D_R + 4 * id) % items;
             while r != w {
                 let mut item = vec![0u8; len as usize];
-                master.read(addr + r as u64 * len as u64, &mut item);
+                // the host chose the base: a sum past the top wraps (and misses RAM)
+                master.read(addr.wrapping_add(r as u64 * len as u64), &mut item);
                 self.message(id, &item, master);
                 r = (r + 1) % items;
                 // a flow ring deleted by its own message
@@ -732,7 +727,7 @@ impl Bcm4350 {
             while (w + 1) % items != r {
                 let Some(mut c) = fw.completions[d as usize].pop_front() else { break };
                 c.resize(len as usize, 0);
-                master.write(addr + w as u64 * len as u64, &c);
+                master.write(addr.wrapping_add(w as u64 * len as u64), &c);
                 w = (w + 1) % items;
                 wrote = true;
             }
@@ -796,6 +791,13 @@ fn completion(kind: u8, ifidx: u8, request: u32, status: u16, ring: u16, len: us
 }
 
 impl Function for Bcm4350 {
+    /// The legacy INTA line (when the host did not enable MSI, e.g. with `pci=nomsi`).
+    fn intx(&self) -> bool {
+        pci::msi_target(&self.cfg, CAP_MSI).is_none()
+            && self.cfg.command() & pci::CMD_INTX_DISABLE == 0
+            && self.pcie2[PCIE2_MAILBOXINT as usize / 4] & self.pcie2[PCIE2_MAILBOXMASK as usize / 4] != 0
+    }
+
     fn config(&mut self) -> &mut Config {
         &mut self.cfg
     }

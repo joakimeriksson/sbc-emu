@@ -5,7 +5,9 @@
 //!
 //! Modelled:
 //! - APPL (the application layer): pin mux (PERST#), LTSSM enable, the link status and LTSSM
-//!   state the driver reads back, the interrupt registers (nothing raises them here).
+//!   state the driver reads back, the interrupt registers (nothing raises them here). The
+//!   card's legacy INTA drives the "intr" SPI directly, as the device tree's `interrupt-map`
+//!   says.
 //! - DBI: the root port's configuration space (NVIDIA 10de:229e, a PCI bridge with the PM,
 //!   MSI and PCIe capabilities and the extended capabilities the driver looks up), the port
 //!   logic registers, and the integrated MSI controller (eight banks of 32 vectors; an MSI is
@@ -54,6 +56,11 @@ const APPL_CTRL: u32 = 0x4;
 const APPL_CTRL_LTSSM_EN: u32 = 1 << 7;
 const APPL_LINK_STATUS: u32 = 0xcc;
 const APPL_DEBUG: u32 = 0xd0;
+/// The interrupt status registers (`APPL_INTR_STATUS_L0`, `_L1_0_0` and the other L1
+/// banks): write-one-to-clear, and nothing here raises their causes, so they read as zero.
+/// (Stored as written, the driver's clearing writes of all ones would read back as every
+/// cause pending on each "intr" interrupt, which the card's INTA shares.)
+const APPL_INTR_STATUS: [u32; 15] = [0x0c, 0x20, 0x2c, 0x30, 0x34, 0x3c, 0x40, 0x4c, 0x54, 0x58, 0x64, 0x74, 0x78, 0x7c, 0x88];
 const LTSSM_L0: u32 = 0x11;
 
 const PCIE_CAP: usize = 0x70;
@@ -281,6 +288,12 @@ impl Pcie {
         (0..MSI_CTRLS).any(|k| self.msi.status[k] & !self.msi.mask[k] != 0)
     }
 
+    /// The card's legacy INTA, which the device tree's `interrupt-map` routes to the "intr"
+    /// SPI: for a host without MSI (`pci=nomsi`, or a driver that falls back to INTx).
+    pub fn intx_irq(&self) -> bool {
+        self.link_up() && self.card.as_ref().is_some_and(|c| c.intx())
+    }
+
     pub fn read(&mut self, addr: u64, len: usize, ram: &mut [u8]) -> u64 {
         let v = if (APPL..APPL + APPL_SIZE).contains(&addr) {
             self.appl_read((addr - APPL) as u32 & !3) as u64
@@ -302,6 +315,9 @@ impl Pcie {
     pub fn write(&mut self, addr: u64, value: u64, len: usize, ram: &mut [u8]) {
         if (APPL..APPL + APPL_SIZE).contains(&addr) {
             let o = (addr - APPL) as u32 & !3;
+            if APPL_INTR_STATUS.contains(&o) {
+                return; // write-one-to-clear, and nothing is pending
+            }
             let v = merge(self.appl_read(o), addr, value, len);
             self.appl[(o / 4) as usize] = v;
         } else if (DBI..DBI + DBI_SIZE).contains(&addr) {
@@ -325,6 +341,7 @@ impl Pcie {
         match o {
             APPL_LINK_STATUS => u32::from(up),
             APPL_DEBUG if up => LTSSM_L0 << 3,
+            o if APPL_INTR_STATUS.contains(&o) => 0,
             _ => self.appl.get((o / 4) as usize).copied().unwrap_or(0),
         }
     }
@@ -395,7 +412,7 @@ impl Pcie {
             let upper_limit = if r(ATU_UPPER_LIMIT) != 0 { r(ATU_UPPER_LIMIT) } else { r(ATU_UPPER_BASE) };
             let limit = upper_limit << 32 | r(ATU_LOWER_LIMIT);
             let target = r(ATU_UPPER_TARGET) << 32 | r(ATU_LOWER_TARGET);
-            (base..=limit).contains(&addr).then(|| (r(ATU_CTRL1) as u32 & 0x1f, target + (addr - base)))
+            (base..=limit).contains(&addr).then(|| (r(ATU_CTRL1) as u32 & 0x1f, target.wrapping_add(addr - base)))
         })
     }
 
@@ -545,5 +562,69 @@ mod tests {
         p.write(DBI + MSI_CTRL0 as u64 + 4, 0, 4, &mut ram);
         p.write(DBI + MSI_CTRL0 as u64 + 8, 1 << 3, 4, &mut ram);
         assert!(!p.msi_irq(), "acknowledged");
+    }
+
+    /// An outbound region whose target sits near the top of the bus address space: the sum
+    /// wraps (the card decodes nothing there) instead of overflowing.
+    #[test]
+    fn iatu_target_near_the_top_does_not_overflow() {
+        let (mut p, mut ram) = rc();
+        p.write(APPL + APPL_CTRL as u64, APPL_CTRL_LTSSM_EN as u64, 4, &mut ram);
+        p.write(APPL + APPL_PINMUX as u64, APPL_PINMUX_PEX_RST as u64, 4, &mut ram);
+        atu(&mut p, &mut ram, 1, ATU_TYPE_MEM, MEM, MEM_SIZE, u64::MAX - 0xfff);
+        assert_eq!(p.read(MEM + 0x2000, 4, &mut ram), u32::MAX as u64);
+        p.write(MEM + 0x2000, 0, 4, &mut ram);
+    }
+
+    /// A card with its INTA asserted, for the legacy interrupt path.
+    struct IntxCard {
+        cfg: Config,
+        pending: bool,
+    }
+
+    impl Function for IntxCard {
+        fn config(&mut self) -> &mut Config {
+            &mut self.cfg
+        }
+        fn bar_size(&self, _bar: usize) -> u64 {
+            0
+        }
+        fn bar_read(&mut self, _bar: usize, _offset: u64, _len: usize, _master: &mut dyn Master) -> u64 {
+            0
+        }
+        fn bar_write(&mut self, _bar: usize, _offset: u64, _value: u64, _len: usize, _master: &mut dyn Master) {}
+        fn intx(&self) -> bool {
+            self.pending
+        }
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Without MSI the card's INTA reaches the "intr" line, once the link is up.
+    #[test]
+    fn legacy_intx_reaches_the_intr_line() {
+        let card = IntxCard { cfg: Config::endpoint(0x14e4, 0x43a3, 0x028000, 8), pending: true };
+        let (mut p, mut ram) = (Pcie::new(Some(Box::new(card))), vec![0u8; 1 << 20]);
+        assert!(!p.intx_irq(), "link down");
+        p.write(APPL + APPL_CTRL as u64, APPL_CTRL_LTSSM_EN as u64, 4, &mut ram);
+        p.write(APPL + APPL_PINMUX as u64, APPL_PINMUX_PEX_RST as u64, 4, &mut ram);
+        assert!(p.intx_irq());
+        p.with_card(&mut ram, |c: &mut IntxCard, _| c.pending = false);
+        assert!(!p.intx_irq());
+    }
+
+    /// The APPL interrupt status registers clear on a write of ones (pcie-tegra194 clears
+    /// them all at start-up): they must not read back as every cause pending.
+    #[test]
+    fn appl_interrupt_status_is_write_one_to_clear() {
+        let (mut p, mut ram) = rc();
+        for o in APPL_INTR_STATUS {
+            p.write(APPL + o as u64, 0xffff_ffff, 4, &mut ram);
+            assert_eq!(p.read(APPL + o as u64, 4, &mut ram), 0, "{o:#x}");
+        }
+        // an enable register keeps what is written
+        p.write(APPL + 0x8, 0xc000_0111, 4, &mut ram);
+        assert_eq!(p.read(APPL + 0x8, 4, &mut ram), 0xc000_0111);
     }
 }

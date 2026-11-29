@@ -20,6 +20,8 @@ impl Default for Config {
 /// Command register bits.
 pub const CMD_MEMORY: u16 = 1 << 1;
 pub const CMD_MASTER: u16 = 1 << 2;
+/// Command register: the function may not assert INTx (Linux sets it once MSI is on).
+pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 
 impl Config {
     pub fn new() -> Self {
@@ -151,8 +153,9 @@ pub trait Function: Send {
             let bits64 = lo & 0b111 == 0b100;
             let size = self.bar_size(bar);
             let base = self.config().bar_address(o);
-            if size != 0 && base != 0 && (base..base + size).contains(&addr) {
-                return Some((bar, addr - base));
+            // the host programs the base: one near the top of the space must not overflow
+            if let Some(offset) = addr.checked_sub(base).filter(|&o| size != 0 && base != 0 && o < size) {
+                return Some((bar, offset));
             }
             bar += if bits64 { 2 } else { 1 };
         }
@@ -165,6 +168,11 @@ pub trait Function: Send {
     fn tick(&mut self, _now: u64, _master: &mut dyn Master) {}
     fn next_event(&self) -> Option<u64> {
         None
+    }
+    /// The legacy INTx line (INTA): asserted while an interrupt is pending and neither MSI
+    /// nor the command register's INTx disable says otherwise.
+    fn intx(&self) -> bool {
+        false
     }
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
@@ -203,5 +211,39 @@ mod tests {
         c.write(0x04, 0x8000_0006, 4);
         assert_eq!(c.get16(0x06), 0x0010);
         assert_eq!(c.command(), 6);
+    }
+
+    struct Card(Config);
+
+    impl Function for Card {
+        fn config(&mut self) -> &mut Config {
+            &mut self.0
+        }
+        fn bar_size(&self, bar: usize) -> u64 {
+            if bar == 0 { 0x8000 } else { 0 }
+        }
+        fn bar_read(&mut self, _bar: usize, _offset: u64, _len: usize, _master: &mut dyn Master) -> u64 {
+            0
+        }
+        fn bar_write(&mut self, _bar: usize, _offset: u64, _value: u64, _len: usize, _master: &mut dyn Master) {}
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A 64-bit BAR the host set to all ones, memory decoding on: nothing decodes, and the
+    /// end of the BAR (past the top of the space) does not overflow.
+    #[test]
+    fn bar_at_the_top_of_the_space_decodes_without_overflow() {
+        let mut c = Config::endpoint(0x14e4, 0x43a3, 0x028000, 8);
+        c.memory_bar(0x10, 0x8000, true, false);
+        let mut card = Card(c);
+        card.0.write(0x10, 0xffff_ffff, 4);
+        card.0.write(0x14, 0xffff_ffff, 4);
+        card.0.write(0x04, CMD_MEMORY as u32, 2);
+        let base = card.0.bar_address(0x10);
+        assert_eq!(card.decode(base + 0x10), Some((0, 0x10)));
+        assert_eq!(card.decode(0x1000), None);
+        assert_eq!(card.decode(base - 1), None);
     }
 }

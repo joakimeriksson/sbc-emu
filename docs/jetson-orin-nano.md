@@ -131,7 +131,8 @@ The card's firmware is not executed. When the driver releases the card's Cortex-
 FullMAC dongle takes its place (`peripherals/src/bcm4350/`, sharing the ioctl, event, scan, join
 and WPA2 logic of `peripherals/src/bcm43455/dongle.rs`): it publishes the msgbuf shared area,
 serves the control, receive-post and flow rings in guest memory, and interrupts with MSIs through
-the DesignWare core's MSI controller. It sees one access point, SSID, on channel 6: WPA2-PSK
+the DesignWare core's MSI controller (or, with MSI off, as with `pci=nomsi`, on the legacy INTA
+line, the controller's "intr" SPI). It sees one access point, SSID, on channel 6: WPA2-PSK
 with a passphrase (8 to 63 characters), open without one. Behind it is the same virtual network
 as `--net` (sbc-net: DHCP, DNS, ICMP, with NAT unless `--net local`), a network of its own,
 separate from the USB Ethernet adapter's. `--hostfwd` goes to the USB network when `--net` is
