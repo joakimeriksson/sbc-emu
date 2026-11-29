@@ -197,3 +197,62 @@ fn attach_download_and_an_iovar() {
     b.read_block(2, 0x8000, false, &mut first);
     assert_eq!(&first[..4], &[0, 0, 0, 0]);
 }
+
+/// The control channel's answer to the ioctl just sent: (status, data).
+fn answer(b: &mut Bcm43455) -> (u32, Vec<u8>) {
+    let frames = drain(b);
+    let (_, p) = frames.iter().find(|(c, _)| *c == 0).expect("a control frame");
+    (u32::from_le_bytes(p[12..16].try_into().unwrap()), p[16..].to_vec())
+}
+
+/// What the msgbuf front end added to the shared dongle, over SDIO (SDPCM/BCDC): `ap` in
+/// `cap`, the soft AP (SET_AP, then SET_SSID starts its BSS instead of a join), the ARP
+/// offload's host IP table, and the iovars brcmfmac reads after a connect.
+#[test]
+fn soft_ap_and_new_iovars_over_sdio() {
+    let mut b = started();
+    let mut mask = b"event_msgs\0".to_vec();
+    mask.extend_from_slice(&[0xff; 24]);
+    ioctl(&mut b, 0, 263, true, &mask);
+    drain(&mut b);
+    let mut cap = b"cap\0".to_vec();
+    cap.resize(64, 0);
+    ioctl(&mut b, 1, 262, false, &cap);
+    let (status, data) = answer(&mut b);
+    assert_eq!(status, 0);
+    assert!(data.starts_with(b"ap sta "), "{:?}", String::from_utf8_lossy(&data));
+    // ARP offload: two addresses in the table, then cleared
+    for (seq, ip) in [(2u8, [10, 0, 2, 15]), (3, [192, 168, 50, 5])] {
+        ioctl(&mut b, seq, 263, true, &[b"arp_hostip\0".as_slice(), &ip].concat());
+        assert_eq!(answer(&mut b).0, 0);
+    }
+    let mut get = b"arp_hostip\0".to_vec();
+    get.resize(32, 0);
+    ioctl(&mut b, 4, 262, false, &get);
+    let (_, table) = answer(&mut b);
+    assert_eq!(&table[..8], &[10, 0, 2, 15, 192, 168, 50, 5]);
+    assert_eq!(&table[8..32], &[0; 24]);
+    ioctl(&mut b, 5, 263, true, b"arp_hostip_clear\0");
+    answer(&mut b);
+    ioctl(&mut b, 6, 262, false, &get);
+    assert_eq!(&answer(&mut b).1[..32], &[0; 32]);
+    let mut btc = b"btc_params\0".to_vec();
+    btc.extend_from_slice(&27u32.to_le_bytes());
+    ioctl(&mut b, 7, 262, false, &btc);
+    let (status, data) = answer(&mut b);
+    assert_eq!((status, &data[..4]), (0, &[0u8; 4][..]), "no coexistence parameters");
+    // soft AP: SET_AP 1, up, SET_SSID brings the BSS up (an SET_SSID event) and joins nothing
+    ioctl(&mut b, 8, 118, true, &1u32.to_le_bytes());
+    assert_eq!(answer(&mut b).0, 0);
+    ioctl(&mut b, 9, 117, false, &[0; 4]);
+    assert_eq!(answer(&mut b).1[..4], 1u32.to_le_bytes());
+    ioctl(&mut b, 10, 2, true, &[0; 4]);
+    drain(&mut b);
+    let mut ssid = 11u32.to_le_bytes().to_vec();
+    ssid.extend_from_slice(b"AccessPopup");
+    ssid.resize(36, 0);
+    ioctl(&mut b, 11, 26, true, &ssid);
+    let frames = drain(&mut b);
+    assert_eq!(events(&frames), vec![(0, 0)], "SET_SSID event, success");
+    assert_eq!(b.joined(), None);
+}

@@ -132,13 +132,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         for (i, a) in args.iter().enumerate() {
             if a != "--hostfwd" { continue; }
             let spec = args.get(i + 1).map(String::as_str).unwrap_or("");
-            let parsed = spec.strip_prefix("tcp:").and_then(|r| r.split_once('-')).and_then(|(h, g)| {
-                let (ha, hp) = h.rsplit_once(':')?;
-                let gp = g.rsplit_once(':').map_or(g, |(_, p)| p).parse::<u16>().ok()?;
-                let host: std::net::SocketAddr = format!("{}:{}", if ha.is_empty() { "127.0.0.1" } else { ha }, hp).parse().ok()?;
-                Some((host, gp))
-            });
-            match parsed {
+            match crate::parse_hostfwd(spec) {
                 Some((host, gp)) => { m.forward_tcp(host, gp)?; eprintln!("[sbc-emu] forwarding {host} -> guest port {gp}"); }
                 None => return Err(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT")),
             }
