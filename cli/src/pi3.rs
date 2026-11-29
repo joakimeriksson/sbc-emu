@@ -103,7 +103,8 @@ fn execute(args: &[String]) -> Result<(), String> {
     serial_board::validate_options(&valued, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--hostfwd",
                                               "--display", "--hdmi-mode", "--audio-out"])?;
     let model = arg(args, "--model").map_or(Ok(Model::B3Plus), Model::parse)?;
-    // the 3B+'s Ethernet on the virtual network: nat (default), local (DHCP and DNS only), none
+    // the Ethernet (3B+: LAN7800, 3B: LAN9500) on the virtual network: nat (default), local
+    // (DHCP and DNS only), none
     let net = arg(args, "--net").unwrap_or("nat");
     if !["nat", "local", "none"].contains(&net) { return Err("--net nat|local|none".into()); }
     let forwards = host_forwards(args)?;

@@ -225,9 +225,10 @@ fn sample_level(t: &Tex, lv: u32, bases: &[(u32, Layout)], face_off: u32, s: f32
     let (fx, fy) = (u - x0, v - y0);
     let (x0, y0) = (x0 as i32, y0 as i32);
     let p00 = fetch(x0, y0, mem);
-    let p10 = fetch(x0 + 1, y0, mem);
-    let p01 = fetch(x0, y0 + 1, mem);
-    let p11 = fetch(x0 + 1, y0 + 1, mem);
+    // (wrapping as a release build does: a huge coordinate saturates to i32::MAX)
+    let p10 = fetch(x0.wrapping_add(1), y0, mem);
+    let p01 = fetch(x0, y0.wrapping_add(1), mem);
+    let p11 = fetch(x0.wrapping_add(1), y0.wrapping_add(1), mem);
     std::array::from_fn(|c| {
         let a = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
         let b = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
@@ -397,6 +398,24 @@ mod tests {
         assert_eq!(r[0], 0);
         let r = lookup(&coords(7.0, 0.5), &c, ALL_LANES, false, &mut m);
         assert_eq!(r[0], 0xffff_ffff);
+    }
+
+    /// A bilinear lookup at a coordinate far outside the texture (1e30, -1e30, infinities,
+    /// NaN): its texel neighbours wrap rather than overflow in a debug build.
+    #[test]
+    fn bilinear_at_huge_coordinates() {
+        let mut ram = vec![0u8; 1 << 20];
+        let base = 0x1_0000;
+        let lay = Layout::new(tiling::LT, 4, 4);
+        put_image(&mut ram, base, &lay, 4, 4, |_, _| 0xff12_3456);
+        let mut m = Mem::new(&mut ram);
+        for wrap in [WRAP_REPEAT, WRAP_CLAMP] {
+            let c = cfg(base, RGBA8888, 4, 4, 0, 0, false, wrap);
+            for v in [1e30f32, -1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 3e9, -3e9] {
+                lookup(&coords(v, v), &c, ALL_LANES, false, &mut m);
+                lookup(&coords(0.5, v), &c, ALL_LANES, false, &mut m);
+            }
+        }
     }
 
     #[test]

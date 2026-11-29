@@ -615,6 +615,41 @@ fn points_and_lines() {
     assert!(green.iter().all(|&(_, y)| y == 40));
 }
 
+/// Guest sizes beyond any frame (point size and line width 1e30, NaN) and a fragment shader
+/// that reads more than 32 varyings: no overflow in debug builds; a huge point covers the
+/// frame, a huge line the frame's height along its length.
+#[test]
+fn huge_sizes_and_many_varyings_do_not_overflow() {
+    let (w, h) = (64, 64);
+    let f = |v: f32| v.to_le_bytes();
+    for (packet, size, mode) in [(cl::POINT_SIZE, 1e30f32, cl::PRIM_POINTS), (cl::LINE_WIDTH, 1e30, cl::PRIM_LINES), (cl::POINT_SIZE, f32::NAN, cl::PRIM_POINTS),
+                                 (cl::LINE_WIDTH, f32::NAN, cl::PRIM_LINES), (cl::POINT_SIZE, -1e30, cl::PRIM_POINTS), (cl::POINT_SIZE, f32::INFINITY, cl::PRIM_POINTS)] {
+        let mut s = Scene::new(w, h);
+        s.begin(ALL_FACES);
+        let b = f(size);
+        s.state(&[packet, b[0], b[1], b[2], b[3]]);
+        let verts = [vx(px(w, h, 20.0, 20.5, 0.0)), vx(px(w, h, 40.0, 20.5, 0.0))];
+        s.draw(&verts[..if mode == cl::PRIM_POINTS { 1 } else { 2 }], 0, &flat_fs(false), &[RED], mode, None);
+        s.run();
+        if size > 1e29 {
+            // a point covers everything; a horizontal line widens vertically, over its length
+            let lit = |x: u32| mode == cl::PRIM_POINTS || (20..40).contains(&x);
+            for y in 0..h { for x in 0..w {
+                assert_eq!(s.pixel(x, y), if lit(x) { RED } else { s.clear }, "size {size}: pixel {x},{y}\n{}", s.dump());
+            } }
+        }
+    }
+    // a fragment shader reading 40 varyings from a record that has none
+    let mut fs: Vec<I> = (0..40).map(|_| mov(waddr::R0, A).ra(raddr::VARY)).collect();
+    fs.push(mov(waddr::TLB_COLOR_ALL, A).ra(raddr::UNIF));
+    let mut s = Scene::new(w, h);
+    s.begin(ALL_FACES);
+    s.state(&[cl::FLAT_SHADE_FLAGS, 0xff, 0xff, 0xff, 0xff]);
+    s.draw(&rect(w, h, 0.0, 0.0, 64.0, 64.0, 0.5), 0, &fs_end(fs), &[GREEN], cl::PRIM_TRIANGLES, None);
+    s.run();
+    assert_eq!(s.pixel(10, 10), GREEN);
+}
+
 #[test]
 fn multisample_resolve() {
     let (w, h) = (64, 64);
@@ -672,6 +707,52 @@ fn out_of_memory_waits_for_overflow_memory() {
     assert_ne!(v.read(INTCTL as u64) & INT_FRDONE, 0);
     assert_eq!(s.pixel(100, 100), RED + 19);
     assert_eq!(s.pixel(2, 100), s.clear);
+}
+
+/// A job that bins more than the tile memory plus all the overflow memory a kernel has: the
+/// lists kept on the host stop at the budget, and the binner keeps waiting for memory (taking
+/// what it is given) instead of finishing, until a thread reset.
+#[test]
+fn binning_past_all_overflow_memory_stops_at_the_budget() {
+    let (w, h) = (1024, 1024);
+    let mut s = Scene::new(w, h);
+    s.begin(ALL_FACES);
+    // 9000 triangles over all 256 tiles: 8 bytes per tile each, 18 MB of lists
+    let tri = [vx(px(w, h, 0.0, 0.0, 0.5)), vx(px(w, h, 2040.0, 0.0, 0.5)), vx(px(w, h, 0.0, 2040.0, 0.5))];
+    let ix: Vec<u16> = (0..9000 * 3).map(|k| (k % 3) as u16).collect();
+    s.draw(&tri, 0, &flat_fs(false), &[RED], cl::PRIM_TRIANGLES, Some(&ix));
+    s.bcl.u8(cl::INCREMENT_SEMAPHORE).u8(cl::FLUSH);
+    let bcl = std::mem::take(&mut s.bcl).0;
+    put(&mut s.ram, BCL, &bcl);
+    let budget = s.tile_alloc_size as u64 + crate::bin::MAX_OVERFLOW;
+    {
+        let mut m = crate::mem::Mem::new(&mut s.ram);
+        let out = crate::bin::run(BCL | BUS, (BCL + bcl.len() as u32) | BUS, &mut m, &mut crate::qpu::Code::default(), &mut crate::par::Par::default(), &mut 0);
+        let held: u64 = out.lists.iter().map(|l| l.len() as u64).sum();
+        assert!(out.overflow);
+        assert!(held > budget - (1 << 20) && held <= budget + 256 * 64, "{held} bytes held, budget {budget}");
+    }
+    let mut v = V3d::new();
+    v.time_scale = 0.0;
+    let ram = &mut s.ram;
+    v.write(INTENA as u64, INT_FLDONE | INT_OUTOMEM, ram);
+    v.write(BPOA as u64, OVERFLOW | BUS, ram);
+    v.write(BPOS as u64, 0x8_0000, ram);
+    v.write(CT0CA as u64, BCL | BUS, ram);
+    v.write(CT0EA as u64, (BCL + bcl.len() as u32) | BUS, ram);
+    // more than the lists the budget keeps: still out of memory, every chunk taken
+    for k in 0..6u32 {
+        assert_eq!(v.read(INTCTL as u64) & INT_FLDONE, 0, "chunk {k}");
+        assert_ne!(v.read(INTCTL as u64) & INT_OUTOMEM, 0, "chunk {k}");
+        v.write(BPOA as u64, (0x110_0000 + (4 << 20) * k) | BUS, ram);
+        v.write(BPOS as u64, 4 << 20, ram);
+    }
+    assert_eq!(v.read(INTCTL as u64) & INT_FLDONE, 0);
+    assert_ne!(v.read(INTCTL as u64) & INT_OUTOMEM, 0);
+    assert!(v.busy());
+    // the kernel's reset of the binning thread drops the job
+    v.write(crate::CT0CS as u64, 1 << 15, ram);
+    assert!(!v.busy());
 }
 
 #[test]
@@ -846,6 +927,17 @@ fn gpu_thread_jobs() {
     assert!(!v.busy());
     assert_eq!(s.pixel(50, 50), BLUE);
     assert_eq!(s.pixel(5, 50), s.clear);
+    // stop: the frame of a job still on the GPU thread is in RAM when it returns (its owner
+    // calls it before freeing the RAM)
+    s.clear = 0xff00_ff00;
+    let rcl = s.rcl(true);
+    put(&mut s.ram, RCL, &rcl);
+    v.write(CT1CA as u64, RCL | BUS, &mut s.ram);
+    v.write(CT1EA as u64, (RCL + rcl.len() as u32) | BUS, &mut s.ram);
+    v.stop();
+    assert!(!v.busy());
+    assert_eq!(s.pixel(5, 5), 0xff00_ff00);
+    assert_eq!(s.pixel(50, 50), BLUE);
 }
 
 /// Mip level selection from the quads' derivatives: a 64x64 texture drawn into 32x32 pixels

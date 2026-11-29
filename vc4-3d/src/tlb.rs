@@ -31,7 +31,7 @@ impl Frame {
         Frame {
             addr: le32(&p[1..]), width: le16(&p[5..]) as u32, height: le16(&p[7..]) as u32,
             ms: f & 1 != 0, hdr: f & 2 != 0, format: f >> 2 & 3, decimate: f >> 4 & 3, tiling: (f >> 6 & 3) as u8,
-            vg_mask: f >> 8 & 1 != 0, early_z_ge: f >> 10 & 1 != 0, early_z_off: f >> 11 & 1 != 0,
+            vg_mask: f >> 8 & 1 != 0, early_z_ge: f >> 11 & 1 != 0, early_z_off: f >> 12 & 1 != 0,
         }
     }
     pub fn tile_size(&self) -> u32 { if self.ms || self.hdr { 32 } else { 64 } }

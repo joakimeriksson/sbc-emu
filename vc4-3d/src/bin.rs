@@ -53,7 +53,15 @@ impl TileCfg {
     }
     pub fn tile_size(&self) -> u32 { if self.ms || self.hdr { 32 } else { 64 } }
     pub fn ntiles(&self) -> usize { (self.tiles_x * self.tiles_y) as usize }
+    /// The most list bytes a job may bin: the tile allocation memory and all the overflow
+    /// memory a kernel ever has (Linux's vc4 gives out 512 KiB slots of one 16 MiB buffer).
+    /// The lists are kept on the host until the job ends, so this bounds the host memory a
+    /// guest job can take.
+    pub fn budget(&self) -> u64 { self.alloc_size as u64 + MAX_OVERFLOW }
 }
+
+/// See [`TileCfg::budget`].
+pub const MAX_OVERFLOW: u64 = 16 << 20;
 
 /// What a binning job produced: the tile lists (records, each written whole), and how the
 /// control list ended.
@@ -68,6 +76,10 @@ pub struct BinOutput {
     pub sem: u32,
     pub error: bool,
     pub prims: u64,
+    /// bytes in the lists, and whether the binner stopped at [`TileCfg::budget`]: it then
+    /// waits for overflow memory for ever, as the hardware does once the kernel has none left
+    pub bytes: u64,
+    pub overflow: bool,
 }
 
 /// The state packets rendering needs, as they stand.
@@ -167,6 +179,7 @@ impl Binner<'_> {
                     let n = cl::size(self.cur[k][0]).unwrap_or(1) as usize;
                     self.out.starts[t].push(self.out.lists[t].len() as u32);
                     self.out.lists[t].extend_from_slice(&self.cur[k][..n]);
+                    self.out.bytes += n as u64;
                     self.tile_state[t][k] = self.cur[k];
                 }
             }
@@ -174,10 +187,12 @@ impl Binner<'_> {
         }
         self.out.starts[t].push(self.out.lists[t].len() as u32);
         self.out.lists[t].extend_from_slice(rec);
+        self.out.bytes += rec.len() as u64;
     }
 
     /// Put a record into the tiles a pixel rectangle (inclusive, screen pixels) touches.
     fn bin(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, rec: &[u8]) {
+        if self.out.overflow { return; }
         let c = self.st.clip;
         let (cx0, cy0, cx1, cy1) = (c[0] as i32, c[1] as i32, c[0] as i32 + c[2] as i32 - 1, c[1] as i32 + c[3] as i32 - 1);
         let (x0, y0, x1, y1) = (x0.max(cx0).max(0), y0.max(cy0).max(0), x1.min(cx1), y1.min(cy1));
@@ -190,6 +205,7 @@ impl Binner<'_> {
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 { self.emit((ty * self.cfg.tiles_x as i32 + tx) as usize, rec); }
         }
+        if self.out.bytes > self.cfg.budget() { self.out.overflow = true; }
     }
 
     fn set_state(&mut self, st: GlState) {
@@ -201,11 +217,13 @@ impl Binner<'_> {
 
 /// Screen-pixel bounding box (inclusive) of positions in 1/16 pixel, grown by `pad` pixels.
 fn bbox(pts: &[(i32, i32)], pad: f32) -> (i32, i32, i32, i32) {
-    let p16 = (pad * 16.0).ceil() as i32 + 16;
-    let x0 = pts.iter().map(|p| p.0).min().unwrap() - p16;
-    let x1 = pts.iter().map(|p| p.0).max().unwrap() + p16;
-    let y0 = pts.iter().map(|p| p.1).min().unwrap() - p16;
-    let y1 = pts.iter().map(|p| p.1).max().unwrap() + p16;
+    // (a guest's point size or line width can be anything: limit it to a size that covers
+    // any frame, so the sums stay within i32)
+    let p16 = ((pad * 16.0).ceil() as i32).clamp(-(1 << 20), 1 << 20) + 16;
+    let x0 = pts.iter().map(|p| p.0).min().unwrap().saturating_sub(p16);
+    let x1 = pts.iter().map(|p| p.0).max().unwrap().saturating_add(p16);
+    let y0 = pts.iter().map(|p| p.1).min().unwrap().saturating_sub(p16);
+    let y1 = pts.iter().map(|p| p.1).max().unwrap().saturating_add(p16);
     (x0.div_euclid(16), y0.div_euclid(16), x1.div_euclid(16), y1.div_euclid(16))
 }
 
@@ -315,6 +333,10 @@ pub fn run(start: u32, end: u32, mem: &mut Mem, code: &mut Code, par: &mut crate
                 ver = b.ver;
                 tile_ver = std::mem::take(&mut b.tile_ver);
                 tile_state = std::mem::take(&mut b.tile_state);
+                if out.overflow {
+                    crate::log_first("vc4: binning list needs more tile memory than a kernel can give: the binner waits for memory for ever");
+                    break;
+                }
             }
             _ => {
                 if !st.apply(&p[..n as usize]) {
@@ -554,6 +576,16 @@ impl Writer {
             self.rec = 0;
             self.cur = cfg.alloc.wrapping_add(self.tile as u32 * cfg.init_block);
             self.room = cfg.init_block;
+        }
+        if out.overflow {
+            // the binner went on past the lists kept: it takes whatever overflow memory it is
+            // given and never finishes (until the kernel's hang check resets the GPU)
+            if bpo.1 > 0 {
+                bpo.0 = bpo.0.wrapping_add(bpo.1);
+                bpo.1 = 0;
+                self.spilled = true;
+            }
+            return Written::OutOfMemory;
         }
         Written::Done
     }

@@ -217,6 +217,15 @@ impl Smsc95xx {
     }
 
     pub fn write_reg(&mut self, r: u32, v: u32) {
+        self.write_reg_inner(r, v);
+        // Once the interrupt line is low (INT_STS cleared, the PHY's flags read, a mask
+        // changed) the next event is a new one and is reported, even if its word equals the
+        // last one sent. Only `data_in` used to notice, and the held interrupt IN never calls it
+        // while the word equals the last one, so a second event was lost for good.
+        if self.int_word() == 0 { self.int_sent = 0; }
+    }
+
+    fn write_reg_inner(&mut self, r: u32, v: u32) {
         match r {
             ID_REV | RX_FIFO_INF | TX_FIFO_INF => {}
             INT_STS => { let old = self.get(INT_STS); self.set(INT_STS, old & !v); }
@@ -278,8 +287,12 @@ impl Smsc95xx {
         let mut out = Vec::new();
         while let Some(f) = self.rx_queue.front() {
             let size = f.len() + 4 + if coe { 2 } else { 0 }; // with the FCS and the checksum
-            if out.len() + 4 + offset + size > max && !out.is_empty() { break; }
+            // the previous frame's padding to 4 bytes (the driver's align_count), only when this
+            // frame follows it: a transfer ends with its last frame
+            let pad = (4 - out.len() % 4) % 4;
+            if !out.is_empty() && out.len() + pad + 4 + offset + size > max { break; }
             let f = self.rx_queue.pop_front().unwrap();
+            out.resize(out.len() + pad, 0);
             let mut sts = (size as u32) << 16;
             if f[0] & 1 != 0 { sts |= if f[..6] == [0xff; 6] { RX_STS_BF } else { RX_STS_MF }; }
             if u16::from_be_bytes([f[12], f[13]]) >= 0x0600 { sts |= RX_STS_FT; }
@@ -295,9 +308,6 @@ impl Smsc95xx {
             }
             self.rx_frames += 1;
             if !several { break; }
-            let pad = (4 - (size + offset) % 4) % 4;
-            if self.rx_queue.is_empty() { break; }
-            out.resize(out.len() + pad, 0);
         }
         (!out.is_empty()).then_some(out)
     }
@@ -320,9 +330,9 @@ impl Smsc95xx {
     }
 
     /// The interrupt endpoint's word: INT_STS bits that INT_EP_CTL lets through.
-    fn int_word(&mut self) -> u32 {
+    fn int_word(&self) -> u32 {
         let en = self.get(INT_EP_CTL) & 0x000f_ffff;
-        self.read_reg(INT_STS) & en
+        (self.get(INT_STS) | if self.phy.irq() { INT_STS_PHY_INT } else { 0 }) & en
     }
 }
 
@@ -392,11 +402,7 @@ impl UsbDevice for Smsc95xx {
     fn has_input_ep(&self, ep: u8) -> bool {
         match ep {
             1 => self.has_input(),
-            3 => self.st.configured && {
-                let en = self.get(INT_EP_CTL) & 0x000f_ffff;
-                let w = (self.get(INT_STS) | if self.phy.irq() { INT_STS_PHY_INT } else { 0 }) & en;
-                w != 0 && w != self.int_sent
-            },
+            3 => self.st.configured && { let w = self.int_word(); w != 0 && w != self.int_sent },
             _ => false,
         }
     }
@@ -524,6 +530,38 @@ mod tests {
         l.phy.set_cable(false);
         assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
         assert_eq!(mdio(&mut l, 1) & BMSR_LINK, 0);
+    }
+
+    /// A second PHY event after the first was read is reported too, though its word is the same.
+    #[test]
+    fn second_phy_event_is_reported() {
+        let mut l = Smsc95xx::new();
+        l.st.configured = true;
+        wr(&mut l, INT_EP_CTL, INT_STS_PHY_INT);
+        mdio_wr(&mut l, IM as u32, ISF_LINK_DOWN | ISF_ANEG_COMPLETE);
+        mdio_wr(&mut l, 0, BMCR_ANENABLE | BMCR_ANRESTART);
+        assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
+        // the URB is resubmitted at once and held: the line is still high
+        assert!(!l.has_input_ep(3));
+        assert_ne!(mdio(&mut l, ISF as u32), 0);
+        mdio_wr(&mut l, 0, BMCR_ANENABLE | BMCR_ANRESTART);
+        assert!(l.has_input_ep(3), "second negotiation not reported");
+        assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
+    }
+
+    /// A full transfer ends with the last frame, not with padding for a frame that does not fit.
+    #[test]
+    fn full_rx_transfer_ends_without_padding() {
+        let mut l = Smsc95xx::new();
+        up(&mut l);
+        wr(&mut l, COE_CR, 0);
+        for _ in 0..3 { l.receive(&[0x02; 61]); }
+        // each frame: 4 status + 2 offset + 61 + 4 FCS = 71 bytes, padded to 72
+        let t = l.data_in(1, 143).unwrap();
+        assert_eq!(t.len(), 72 + 71, "two frames, no trailing pad");
+        assert_eq!(l.rx_queue.len(), 1);
+        let t = l.data_in(1, 143).unwrap();
+        assert_eq!(t.len(), 71);
     }
 
     #[test]

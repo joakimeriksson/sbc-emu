@@ -37,7 +37,17 @@ host time the job took, scaled by `SBC_GPU_TIME` (default 1) and capped at 50 ms
 kernel's hang check), or as soon as the GPU thread has finished. While a job runs on the GPU
 thread, CTnCA reads move, so the kernel's hang check sees progress. Snapshots keep the registers,
 pending interrupts, the clear values and a binning job waiting for memory (or finished on the GPU
-thread but not collected yet).
+thread but not collected yet). When the firmware switches the V3D's power domain off (vc4
+runtime-suspends the block 40 ms after its last job, and its GPU reset power-cycles it), the
+block is reset as on the hardware: the overflow memory is forgotten and OUTOMEM is pending again
+for the next client.
+
+The binner keeps a job's tile lists on the host until the job ends, so one job may bin at most
+the tile allocation memory plus 16 MiB (all the overflow memory Linux's vc4 has to give). A job
+that needs more stops binning there and waits with OUTOMEM up for ever, taking any overflow memory
+it is given, as the hardware does once the kernel has none left; the kernel's hang check then
+resets the GPU. Dropping the machine waits for a job still on the GPU thread (it writes guest
+RAM).
 
 ### Parallel rendering
 
@@ -95,17 +105,18 @@ with a multiplicative hash instead of SipHash, and the T and LT addressing uses 
 
 ## Tests
 
-`cargo test -p vc4-3d` (62 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
+`cargo test -p vc4-3d` and `cargo test -p bcm2837` (`v3d_on_the_bus`,
+`v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
   (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
   bytes, saturation, colour packs), small immediates and rotations, load immediates, the uniform
   stream and its reset, the SFU, r5 replication, branches (delay slots, link, all/any), program end,
-  the TMU (direct reads and a texture), VPM generic access, two user programs that hand data over
+  the TMU (direct reads and a texture, a bounded result FIFO), VPM generic access, two user programs that hand data over
   with a semaphore and VPM DMA, the disassembler.
 - Layouts: T, LT and raster addressing against Mesa's `t_utile_address`, bijectivity for all
   sizes, tile-buffer stores and loads in every layout, BGR565.
-- TMU: T-tiled nearest with repeat, bilinear with clamp, 565/4444/alpha expansion, mip level
+- TMU: T-tiled nearest with repeat, bilinear with clamp, bilinear at huge coordinates, 565/4444/alpha expansion, mip level
   placement, ETC1, cube faces.
 - End to end, through the registers as Linux drives them, with hand-assembled coordinate, vertex
   and fragment shaders, shader records and binning lists as Mesa writes them and rendering lists
@@ -114,13 +125,15 @@ with a multiplicative hash instead of SipHash, and the T and LT addressing uses 
   varyings; nearest texture mapping (each texel exactly); depth test in both draw orders with the
   stored Z; additive blending through the colour load; stencil marking and masking; a triangle far
   outside the guard band covering a 2x3-tile frame, near-plane clipping, w < 0; points and wide
-  lines; 4x multisampling resolved; the out-of-memory wait with the kernel's overflow chunks; done
-  interrupts after host time; jobs on the GPU thread (`--threads multi`); a snapshot while waiting
-  for memory; identification as Mesa reads it;
-  capture and replay; the same memory, byte for byte, with 1, 2, 5 and 16 render threads
-  (`threads_render_the_same`), also with tile lists that change the clear colours and wait on
-  the semaphore (`tile_lists_with_job_state`); NV shader state without varyings; the QPU fast
-  path against the general path.
+  lines; 4x multisampling resolved; the out-of-memory wait with the kernel's overflow chunks; a job
+  binning past all the overflow memory (it stops at the budget and keeps waiting); NV shader state
+  (pre-shaded vertices without varyings); point sizes and line widths of 1e30, infinity and NaN,
+  and a fragment shader reading 40 varyings (no overflow in debug builds); done interrupts after
+  host time; jobs on the GPU thread (`--threads multi`) and stopping them; a snapshot while waiting
+  for memory; identification as Mesa reads it; capture and replay; the same memory, byte for byte,
+  with 1, 2, 5 and 16 render threads (`threads_render_the_same`), also with tile lists that change
+  the clear colours and wait on the semaphore (`tile_lists_with_job_state`); the QPU fast path
+  against the general path.
 - The binning pre-pass: thousands of large draws of the same vertices, and more distinct
   vertices than its bound (`draws_hold_a_bounded_index_list`).
 - The machine: the registers at 0x3fc0_0000, a job writing RAM through the 0xc000_0000 alias, the
@@ -212,7 +225,10 @@ Raspberry Pi OS Lite (trixie, kernel 6.18.50, Mesa 26.2.6) with Mesa, kmscube, g
 **Bring-up and kmscube** (`scripts/rpi3-v3d.txt`, from the first boot, saves `out/rpi3-v3d.snap`):
 `vc4-drm soc:gpu: bound 3fc00000.v3d (ops vc4_v3d_ops [vc4])`; `eglinfo` on GBM: `OpenGL ES
 profile renderer: VC4 V3D 2.1`, `OpenGL ES 2.0 Mesa 26.2.6`; kmscube's lit cube on HDMI,
-600 frames at 58.8 fps (guest time; each 1080p frame takes about 14 ms of host time).
+600 frames at 58.8 fps. That is a guest-time rate that follows the host's speed: each frame's
+done interrupt waits for the host time its jobs took (about 14 ms per 1080p frame on an otherwise
+idle M-series Mac; 32 fps on the same Mac with other builds running). With `SBC_GPU_TIME=0` the
+interrupts come at once and the rate no longer depends on the host.
 
 ![kmscube on the emulated VideoCore IV](img/rpi3-kmscube.png)
 

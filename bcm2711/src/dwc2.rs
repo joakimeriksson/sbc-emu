@@ -299,6 +299,12 @@ impl Dwc2 {
     /// Run a channel's transfer now (buffer DMA), hold it, or do its part of a split transaction.
     fn start(&mut self, n: usize, ram: &mut [u8], bus: &mut dyn UsbBus) {
         self.transfers += 1;
+        // Every transfer (or retry) starts with no hold timer; the interrupt-IN arm below sets
+        // it again. A timer left from an interrupt IN that completed through `poll` would
+        // otherwise halt the next transfer on this channel (a held bulk IN, which Linux never
+        // retries after a NAK: on the Pi 3B the Ethernet receive would stop). This model is
+        // shared by the Pi 4's USB-C port and the Pi 3's USB host.
+        self.held_since[n] = None;
         let c = self.chan[n];
         let addr = ((c.hcchar >> 22) & 0x7f) as u8;
         let ep = ((c.hcchar >> 11) & 0xf) as u8;
@@ -421,5 +427,103 @@ impl Dwc2 {
             self.held_since[n] = held.then_some(self.ms);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usbdev::{Std, UsbDevice};
+
+    /// A high-speed device at address 0 with an interrupt IN (ep 1) and a bulk IN (ep 2) that
+    /// answer only when data is queued for them.
+    #[derive(Default)]
+    struct Dev { std: Std, ep1: Option<Vec<u8>>, ep2: Option<Vec<u8>> }
+    impl UsbDevice for Dev {
+        fn std(&mut self) -> &mut Std { &mut self.std }
+        fn device_desc(&self) -> Vec<u8> { Vec::new() }
+        fn config_desc(&self) -> Vec<u8> { Vec::new() }
+        fn string(&self, _i: u8) -> Option<&'static str> { None }
+        fn speed(&self) -> Speed { Speed::High }
+        fn data_in(&mut self, ep: u8, _max: usize) -> Option<Vec<u8>> {
+            match ep { 1 => self.ep1.take(), 2 => self.ep2.take(), _ => None }
+        }
+        fn has_input_ep(&self, ep: u8) -> bool { match ep { 1 => self.ep1.is_some(), 2 => self.ep2.is_some(), _ => false } }
+    }
+    struct Bus(Dev);
+    impl UsbBus for Bus {
+        fn root_speed(&mut self) -> Option<Speed> { Some(Speed::High) }
+        fn root_reset(&mut self) {}
+        fn device(&mut self, addr: u8) -> Option<&mut dyn UsbDevice> { (addr == 0).then_some(&mut self.0 as &mut dyn UsbDevice) }
+    }
+
+    struct T { d: Dwc2, bus: Bus, ram: Vec<u8>, now: u64 }
+    impl T {
+        fn new() -> Self {
+            let mut t = T { d: Dwc2::new(), bus: Bus(Dev::default()), ram: vec![0; 0x1000], now: 0 };
+            t.w(HPRT0 as u64, PRT_PWR);
+            t.w(HPRT0 as u64, PRT_PWR | PRT_RST);
+            t.w(HPRT0 as u64, PRT_PWR);
+            assert!(t.d.hprt & PRT_ENA != 0);
+            t.d.tick(0);
+            t
+        }
+        fn w(&mut self, off: u64, v: u32) { self.d.write_bus(off, v, &mut self.ram, &mut self.bus); }
+        /// Start an IN on channel 0 of endpoint `ep` and type `eptype`.
+        fn start_in(&mut self, ep: u32, eptype: u32) {
+            self.w(HC_BASE as u64 + 0x08, !0);
+            self.w(HC_BASE as u64 + 0x10, 64);
+            self.w(HC_BASE as u64 + 0x14, 0x100);
+            self.w(HC_BASE as u64, CH_ENA | (eptype << 18) | (1 << 15) | (ep << 11) | 64);
+        }
+        fn ms(&mut self, k: u64) {
+            for _ in 0..k { self.now += 1_000_000; self.d.tick(self.now); self.d.poll(&mut self.ram, &mut self.bus); }
+        }
+        fn hcint(&self) -> u32 { self.d.chan[0].hcint }
+        fn held(&self) -> bool { self.d.held() & 1 != 0 }
+    }
+
+    #[test]
+    fn interrupt_in_is_held_up_to_the_limit_then_naked() {
+        let mut t = T::new();
+        t.start_in(1, EP_INTR);
+        assert!(t.held());
+        t.ms(MAX_INTR_HOLD_MS - 1);
+        assert!(t.held(), "released before the limit");
+        assert_eq!(t.hcint(), 0);
+        t.ms(2);
+        assert!(!t.held());
+        assert_eq!(t.hcint(), HC_NAK | HC_CHHLTD);
+    }
+
+    #[test]
+    fn bulk_in_is_held_without_limit() {
+        let mut t = T::new();
+        t.start_in(2, EP_BULK);
+        t.ms(3 * MAX_INTR_HOLD_MS);
+        assert!(t.held());
+        assert_eq!(t.hcint(), 0);
+        t.bus.0.ep2 = Some(vec![1, 2, 3]);
+        t.ms(1);
+        assert!(!t.held());
+        assert_eq!(t.hcint(), HC_XFERCOMPL | HC_ACK | HC_CHHLTD);
+    }
+
+    /// An interrupt IN that completes through `poll` leaves no hold timer behind: the bulk IN
+    /// started next on the same channel stays held (it used to be NAKed and halted 1 ms later).
+    #[test]
+    fn hold_timer_does_not_outlive_its_transfer() {
+        let mut t = T::new();
+        t.start_in(1, EP_INTR);
+        t.ms(MAX_INTR_HOLD_MS - 2);
+        t.bus.0.ep1 = Some(vec![0x80]);
+        t.ms(1);
+        assert!(!t.held());
+        assert_eq!(t.hcint() & HC_XFERCOMPL, HC_XFERCOMPL);
+        t.start_in(2, EP_BULK);
+        assert!(t.held());
+        t.ms(5);
+        assert!(t.held(), "bulk IN halted by the interrupt IN's hold timer");
+        assert_eq!(t.hcint(), 0);
     }
 }

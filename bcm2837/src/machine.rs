@@ -72,6 +72,11 @@ pub const HD: u64 = 0x3f80_8000;
 pub const HDMI: u64 = 0x3f90_2000;
 /// the VideoCore IV 3D block (`brcm,vc4-v3d`): its model is the `vc4-3d` crate's
 pub const V3D: u64 = 0x3fc0_0000;
+/// the V3D's power domain in the device tree (`RPI_POWER_DOMAIN_V3D`)
+pub const POWER_DOMAIN_V3D: u32 = 10;
+/// ... and the firmware's number for it in SET_DOMAIN_STATE (raspberrypi-power: the
+/// device-tree index + 1)
+pub const FW_DOMAIN_V3D: u32 = POWER_DOMAIN_V3D + 1;
 /// the ARM-local block: the per-core interrupt controller and mailboxes
 pub const LOCAL: u64 = 0x4000_0000;
 /// ARM-side interrupt numbers (bank 0)
@@ -112,8 +117,8 @@ pub const EXP_PWR_LED: u8 = 2;
 pub const EXP_LAN_RUN: u8 = 3;
 
 /// What hangs off the root port, by model: the 3B+'s LAN7515 (a 4-port hub, behind its port 1
-/// a 3-port hub with the LAN7800 on its port 1), the 3B's LAN9514 hub (its Ethernet is not
-/// modelled), or nothing but the keyboard (3A+, Zero 2 W). The keyboard and the tablet sit on
+/// a 3-port hub with the LAN7800 on its port 1), the 3B's LAN9514 (a 5-port hub with the
+/// LAN9500 Ethernet on its port 1), or nothing but the keyboard (3A+, Zero 2 W). The keyboard and the tablet sit on
 /// USB-A ports, full speed, so they are reached through the hub's transaction translator.
 pub fn usb_tree(model: Model, devs: &mut Devices) -> UsbTree {
     let mut t = UsbTree::new();
@@ -145,7 +150,7 @@ pub struct Soc {
     pub cur: usize,
     pub local: LocalIntc,
     pub armctrl: ArmCtrl,
-    /// UART0 (PL011): Bluetooth's (3B+, 3A+), else a spare serial port
+    /// UART0 (PL011): Bluetooth's (3B+, 3A+), else a spare serial port (ttyAMA1, by its `serial1` alias)
     pub uart: Pl011,
     /// the mini UART: the serial console (ttyS0)
     pub aux: AuxUart,
@@ -257,7 +262,14 @@ impl Soc {
             AUX..=0x3f21_50ff => self.aux.write(a - AUX, v),
             MBOX..=0x3f00_b8bf => {
                 self.mbox.write(a - MBOX, v, &mut self.ram);
-                if let Some(base) = self.mbox.vchiq_init.take() { self.vchiq.init(&mut self.ram, base); }
+                if let Some(base) = self.mbox.vchiq_init.take() {
+                    // the property's answer: an error if the memory is not a slot zero
+                    if !self.vchiq.init(&mut self.ram, base) { self.mbox.vchiq_refuse(&mut self.ram, base); }
+                }
+                // the V3D's power domain off resets the block, as on the hardware: the overflow
+                // memory (BPOA/BPOS) is gone, OUTOMEM pending again for the next client, a job in
+                // flight dropped (vc4's runtime suspend and its GPU reset both switch it off)
+                if std::mem::take(&mut self.mbox.domains_off) & 1 << FW_DOMAIN_V3D != 0 { self.v3d.reset(); }
                 self.power_lines();
             }
             VCHIQ..=0x3f00_b87f => self.vchiq.write(a - VCHIQ, v, &mut self.ram, self.now),
@@ -345,7 +357,7 @@ impl Soc {
     pub(crate) fn next_event(&self) -> Option<u64> {
         let vc4 = self.vc4.as_ref().and_then(|v| v.next_event());
         let bt = self.bt.as_ref().and_then(|b| b.next_event());
-        [self.pm.next_event(), self.usb.next_event(), self.pace_next, vc4, bt, self.vchiq.next_event(), self.v3d.next_event()].into_iter().flatten().min()
+        [self.pm.next_event(), self.usb.next_event(), self.pace_next, vc4, bt, self.v3d.next_event(), self.vchiq.next_event()].into_iter().flatten().min()
     }
 
     /// Feed DREQ-paced DMA channels what their peripherals asked for up to `now` (ns): the HDMI
@@ -1130,7 +1142,7 @@ impl Machine {
         self.soc.mbox.save_state(&mut w);
         self.soc.sd.save_state(&mut w);
         // the expander's lines (the Wi-Fi chip's power), the Wi-Fi's host and chip, Bluetooth
-        w.u8(self.soc.mbox.exp_gpio_out); w.u8(self.soc.mbox.exp_gpio_in);
+        w.u8(self.soc.mbox.exp_gpio_out); w.u8(self.soc.mbox.exp_gpio_in); w.u8(self.soc.mbox.exp_gpio_dir);
         w.bool(self.soc.sdhci.sdio.is_some());
         self.soc.sdhci.save_state(&mut w);
         w.bool(self.soc.bt.is_some());
@@ -1140,9 +1152,10 @@ impl Machine {
         self.soc.usb.save_state(&mut w);
         { use emu_core::snap::Snap; self.soc.devs.save(&mut w); self.soc.tree.save(&mut w); }
         for r in self.soc.asb { w.u32(r); }
-        // GPIO, DMA, the display pipeline
+        // GPIO, DMA, the firmware's clock rates and GPIO expander, the display pipeline
         self.soc.gpio.save_state(&mut w);
         self.soc.dma.save_state(&mut w);
+        self.soc.mbox.save_firmware_state(&mut w);
         w.bool(self.soc.vc4.is_some());
         if let Some(v) = self.soc.vc4.as_ref() { v.save_state(&mut w); }
         // VCHIQ and the VideoCore's services, the 3D GPU
@@ -1189,6 +1202,7 @@ impl Machine {
         self.soc.mbox.load_state(&mut r).map_err(e)?;
         self.soc.sd.load_state(&mut r).map_err(e)?;
         self.soc.mbox.exp_gpio_out = r.u8().map_err(e)?; self.soc.mbox.exp_gpio_in = r.u8().map_err(e)?;
+        self.soc.mbox.exp_gpio_dir = r.u8().map_err(e)?;
         let wifi_on = r.bool().map_err(e)?;
         if wifi_on && !self.soc.wireless { return Err("the snapshot has a Wi-Fi chip this machine lacks".into()); }
         // the chip as the snapshot has it: powered (its state follows) or not
@@ -1209,6 +1223,7 @@ impl Machine {
         for x in self.soc.asb.iter_mut() { *x = r.u32().map_err(e)?; }
         self.soc.gpio.load_state(&mut r).map_err(e)?;
         self.soc.dma.load_state(&mut r).map_err(e)?;
+        self.soc.mbox.load_firmware_state(&mut r).map_err(e)?;
         let kms = r.bool().map_err(e)?;
         if kms != self.soc.vc4.is_some() {
             return Err(format!("the snapshot was taken with --display {} (this machine: --display {})", if kms { "kms" } else { "fb" }, if kms { "fb" } else { "kms" }));
@@ -1232,6 +1247,33 @@ impl Machine {
 mod tests {
     use super::*;
     use emu_core::disk::{Disk, Overlay};
+
+    /// One firmware property request through the mailbox: `tag` with `vals`, the answer back.
+    fn prop(m: &mut Machine, tag: u32, vals: &[u32]) -> Vec<u32> {
+        let at = 0x1000usize;
+        let words: Vec<u32> = [&[(6 + vals.len() as u32) * 4, 0, tag, vals.len() as u32 * 4, 0][..], vals, &[0]].concat();
+        for (k, w) in words.iter().enumerate() { m.soc.ram[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes()); }
+        m.soc.mbox.write(0x20, at as u32 | 8, &mut m.soc.ram);
+        (0..vals.len()).map(|k| u32::from_le_bytes(m.soc.ram[at + 20 + 4 * k..at + 24 + 4 * k].try_into().unwrap())).collect()
+    }
+
+    /// `hci_bcm` drives BT_ON (expander line 128) high as an output; after a snapshot round trip
+    /// the line still reads back as a high output, not as an input at its input level.
+    #[test]
+    fn expander_directions_survive_a_snapshot() {
+        const GET_GPIO_STATE: u32 = 0x0003_0041;
+        const GET_GPIO_CONFIG: u32 = 0x0003_0043;
+        const SET_GPIO_CONFIG: u32 = 0x0003_8043;
+        let bt_on = 128 + EXP_BT_ON as u32;
+        let mut m = Machine::new(Model::B3Plus, 64 << 20, 1);
+        prop(&mut m, SET_GPIO_CONFIG, &[bt_on, 1, 0, 0, 0, 1]);
+        assert_eq!(prop(&mut m, GET_GPIO_STATE, &[bt_on, 0]), [0, 1]);
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(Model::B3Plus, 64 << 20, 1);
+        n.restore(&snap).unwrap();
+        assert_eq!(prop(&mut n, GET_GPIO_CONFIG, &[bt_on, 0, 0, 0, 0])[1], 1, "BT_ON is an output");
+        assert_eq!(prop(&mut n, GET_GPIO_STATE, &[bt_on, 0]), [0, 1], "BT_ON reads high");
+    }
 
     /// An image that stays unchanged under a copy-on-write overlay, as `--sd` without
     /// `--sd-persist` opens it; the overlay is shared with the test so it can look at it.

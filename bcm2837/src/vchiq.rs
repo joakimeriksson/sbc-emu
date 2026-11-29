@@ -54,7 +54,8 @@ pub const fn msg_type(id: u32) -> u32 { id >> 24 }
 pub const fn msg_src(id: u32) -> u32 { id >> 12 & 0xfff }
 pub const fn msg_dst(id: u32) -> u32 { id & 0xfff }
 /// A message's footprint in a slot: header plus payload, rounded up to the header size.
-pub const fn stride(size: u32) -> u32 { (size + 8 + 7) & !7 }
+/// Saturates for sizes no slot can hold (a guest's header may say anything).
+pub const fn stride(size: u32) -> u32 { size.saturating_add(8 + 7) & !7 }
 
 /// Offsets in `struct vchiq_shared_state` (one per side in slot zero).
 pub mod ss {
@@ -78,20 +79,25 @@ pub mod ss {
 /// 0xc000_0000) map to the same physical RAM.
 pub fn phys(bus: u32) -> u64 { (bus & 0x3fff_ffff) as u64 }
 
+/// A RAM offset as `usize`; past the end of RAM if it does not fit (wasm32's `usize` is 32-bit),
+/// so the accessors below treat it as out of range.
+fn at(a: u64) -> usize { usize::try_from(a).unwrap_or(usize::MAX) }
+
 pub fn r32(ram: &[u8], a: u64) -> u32 {
-    let a = a as usize;
-    ram.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    let a = at(a);
+    ram.get(a..a.saturating_add(4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 pub fn w32(ram: &mut [u8], a: u64, v: u32) {
-    let a = a as usize;
-    if let Some(b) = ram.get_mut(a..a + 4) { b.copy_from_slice(&v.to_le_bytes()); }
+    let a = at(a);
+    if let Some(b) = ram.get_mut(a..a.saturating_add(4)) { b.copy_from_slice(&v.to_le_bytes()); }
 }
+/// Up to `n` bytes at `a`, fewer where RAM ends.
 pub fn read_bytes(ram: &[u8], a: u64, n: usize) -> Vec<u8> {
-    let a = (a as usize).min(ram.len());
-    ram[a..(a + n).min(ram.len())].to_vec()
+    let a = at(a).min(ram.len());
+    ram[a..a.saturating_add(n).min(ram.len())].to_vec()
 }
 pub fn write_bytes(ram: &mut [u8], a: u64, d: &[u8]) {
-    let a = (a as usize).min(ram.len());
+    let a = at(a).min(ram.len());
     let n = d.len().min(ram.len() - a);
     ram[a..a + n].copy_from_slice(&d[..n]);
 }
@@ -185,11 +191,13 @@ impl Vchiq {
         let slot_size = r32(ram, base + 12);
         let max_slots = r32(ram, base + 16);
         let per_side = r32(ram, base + 20);
-        if r32(ram, base) != MAGIC || slot_size != SLOT || per_side != MAX_SLOTS_PER_SIDE || max_slots == 0 || size < 32 + 4 * max_slots {
+        // all of these are the guest's: u64 arithmetic, so no value overflows
+        let queues = 32 + 4 * max_slots as u64;
+        if r32(ram, base) != MAGIC || slot_size != SLOT || per_side != MAX_SLOTS_PER_SIDE || max_slots == 0 || (size as u64) < queues {
             eprintln!("[vchiq] VCHIQ_INIT at {bus:#x}: not a slot zero (magic {:#x}, slot size {slot_size})", r32(ram, base));
             return false;
         }
-        let shared = (size - 32 - 4 * max_slots) as u64 / 2;
+        let shared = (size as u64 - queues) / 2;
         // the shared state must hold at least the fields up to the slot queue
         if shared < ss::SLOT_QUEUE + 4 * MAX_SLOTS_PER_SIDE as u64 { return false; }
         *self = Vchiq { trace: self.trace, ..Vchiq::new() };
@@ -199,7 +207,7 @@ impl Vchiq {
         self.frag_base = r32(ram, base + 24);
         let m = self.master();
         let (first, last, sync) = (r32(ram, m + ss::SLOT_FIRST), r32(ram, m + ss::SLOT_LAST), r32(ram, m + ss::SLOT_SYNC));
-        let n = last.saturating_sub(first) + 1;
+        let n = last.saturating_sub(first).saturating_add(1);
         for k in 0..n.min(MAX_SLOTS_PER_SIDE) { w32(ram, m + ss::SLOT_QUEUE + 4 * k as u64, first + k); }
         w32(ram, m + ss::TX_POS, 0);
         w32(ram, m + ss::SLOT_QUEUE_RECYCLE, n.min(MAX_SLOTS_PER_SIDE));
@@ -279,7 +287,7 @@ impl Vchiq {
             if slot >= self.max_slots { eprintln!("[vchiq] bad slot {slot} in Linux's queue"); self.rx_pos = tx; break; }
             let hdr = self.slot_addr(slot) + (self.rx_pos % SLOT) as u64;
             let (msgid, size) = (r32(ram, hdr), r32(ram, hdr + 4));
-            if (self.rx_pos % SLOT) + stride(size) > SLOT {
+            if size > SLOT - 8 || (self.rx_pos % SLOT) + stride(size) > SLOT {
                 eprintln!("[vchiq] message {msgid:#x} of {size} bytes overruns its slot");
                 self.rx_pos = tx;
                 break;
@@ -389,6 +397,8 @@ impl Vchiq {
         let tw = r32(ram, l + 4);
         let (kind, offset) = (tw & 0xffff, tw >> 16);
         let mut runs = Vec::new();
+        // Linux's offset is within the first page; any other is a corrupt list: no data
+        if offset >= SLOT { return (runs, kind, offset); }
         let mut left = length as usize;
         let mut k = 0;
         while left > 0 && k < 1 << 16 {
@@ -404,11 +414,15 @@ impl Vchiq {
     }
 
     /// Gather a bulk transmit's data.
+    /// `size` is the guest's: no more than RAM is gathered, whatever the list repeats.
     fn pagelist_read(&self, ram: &[u8], list: u32, size: u32) -> Vec<u8> {
         let (runs, _, _) = self.pagelist_runs(ram, list);
-        let mut v = Vec::with_capacity(size as usize);
-        for (a, n) in runs { v.extend_from_slice(&read_bytes(ram, a, n)); }
-        v.truncate(size as usize);
+        let size = (size as usize).min(ram.len());
+        let mut v = Vec::new();
+        for (a, n) in runs {
+            if v.len() >= size { break; }
+            v.extend_from_slice(&read_bytes(ram, a, n.min(size - v.len())));
+        }
         v
     }
 
@@ -469,9 +483,11 @@ impl Vchiq {
             self.tx_pos = pos;
         }
         if pos % SLOT == 0 {
-            // a new slot: only one Linux has handed back (or one never used)
+            // a new slot: only one Linux has handed back (or one never used). Compared in
+            // bytes as Linux does (`tx_pos == slot_queue_available * VCHIQ_SLOT_SIZE`): both
+            // wrap at 2^32 together, where `pos / SLOT` would wrap at 2^20 and the count not
             let avail = r32(ram, m + ss::SLOT_QUEUE_RECYCLE);
-            if ((pos / SLOT).wrapping_sub(avail) as i32) >= 0 { return false; }
+            if pos.wrapping_sub(avail.wrapping_mul(SLOT)) as i32 >= 0 { return false; }
         }
         let slot = r32(ram, m + ss::SLOT_QUEUE + 4 * ((pos / SLOT) % MAX_SLOTS_PER_SIDE) as u64);
         let a = self.slot_addr(slot) + (pos % SLOT) as u64;
@@ -738,6 +754,75 @@ pub(crate) mod tests {
         a.send(make_msg(MSG_DATA, 3, port), &imp);
         let (id, p) = a.received.pop().unwrap();
         assert_eq!((msg_type(id), u32::from_le_bytes(p[4..8].try_into().unwrap())), (MSG_DATA, 2), "the next handle, on the same connection");
+    }
+
+    /// Guest-written values that used to overflow: each is refused or ignored, no panic.
+    #[test]
+    fn hostile_headers_and_page_lists_do_not_panic() {
+        // a message header claiming nearly 4 GiB: dropped as overrunning its slot
+        let mut a = Arm::new();
+        a.open(SMEM, 3, 2).unwrap();
+        let s = a.slave();
+        let slot = r32(&a.ram, s + ss::SLOT_QUEUE + 4 * ((a.tx_pos / SLOT) % 64) as u64);
+        let hdr = a.base + slot as u64 * 4096 + (a.tx_pos % SLOT) as u64;
+        w32(&mut a.ram, hdr, make_msg(MSG_DATA, 3, 1));
+        w32(&mut a.ram, hdr + 4, 0xffff_fff9);
+        w32(&mut a.ram, s + ss::TX_POS, a.tx_pos + 16);
+        a.vc.write(BELL2, 0, &mut a.ram, 0);
+        assert_eq!(a.vc.rx_pos, a.tx_pos + 16, "skipped up to Linux's tx_pos");
+
+        // a page list whose offset is beyond its first page: no data, no panic
+        let mut a = Arm::new();
+        let port = a.open(AUDS, 2, 2).unwrap();
+        let list = 0xc030_0000u32;
+        w32(&mut a.ram, phys(list), 6000);
+        w32(&mut a.ram, phys(list) + 4, 0xffff << 16);
+        w32(&mut a.ram, phys(list) + 8, 0xc050_0000 | 1);
+        a.send(make_msg(MSG_BULK_TX, 2, port), &[list.to_le_bytes(), 6000u32.to_le_bytes()].concat());
+        let (id, p) = a.received.pop().unwrap();
+        assert_eq!((msg_type(id), u32::from_le_bytes(p[..4].try_into().unwrap())), (MSG_BULK_TX_DONE, 0));
+        // and one that repeats 4096-page runs and claims 4 GiB: no more than RAM is gathered
+        w32(&mut a.ram, phys(list), u32::MAX);
+        w32(&mut a.ram, phys(list) + 4, 0);
+        for k in 0..300 { w32(&mut a.ram, phys(list) + 8 + 4 * k, 0xc000_0000 | 0xfff); }
+        let n = a.ram.len();
+        assert_eq!(a.vc.pagelist_read(&a.ram, list, u32::MAX).len(), n);
+        // a receive with the bad offset writes nothing
+        w32(&mut a.ram, phys(list) + 4, 2 | 0xffff << 16);
+        assert_eq!(a.vc.pagelist_write(&mut a.ram, list, &[1, 2, 3]), 0);
+
+        // VCHIQ_INIT with max_slots so large that the queue size overflows 32 bits
+        let mut a = Arm::new();
+        let b = a.base;
+        w32(&mut a.ram, b + 16, 0x4000_0000);
+        assert!(!Vchiq::new().init(&mut a.ram, BASE_BUS));
+        // and a slot range that would overflow its count
+        let mut a = Arm::new();
+        let m = a.master();
+        w32(&mut a.ram, m + ss::SLOT_LAST, u32::MAX);
+        w32(&mut a.ram, m + ss::SLOT_FIRST, 0);
+        assert!(Vchiq::new().init(&mut a.ram, BASE_BUS));
+    }
+
+    /// The VideoCore's tx_pos wraps at 4 GiB, Linux's count of slots handed back does not:
+    /// a full queue after the wrap is still full.
+    #[test]
+    fn transmit_slots_after_four_gib() {
+        let mut a = Arm::new();
+        let m = a.master();
+        // 2^20 slots written (tx_pos has wrapped to 0) and Linux has handed back exactly that
+        // many: all 31 slots are in Linux's hands
+        a.vc.tx_pos = 0;
+        w32(&mut a.ram, m + ss::SLOT_QUEUE_RECYCLE, 1 << 20);
+        a.vc.queue(make_msg(MSG_CONNECT, 0, 0), Vec::new());
+        a.vc.flush(&mut a.ram);
+        assert_eq!(a.vc.pending.len(), 1, "no slot free: the message waits");
+        assert_eq!(a.vc.tx_pos, 0);
+        // Linux hands one back: it goes out
+        w32(&mut a.ram, m + ss::SLOT_QUEUE_RECYCLE, (1 << 20) + 1);
+        a.vc.flush(&mut a.ram);
+        assert!(a.vc.pending.is_empty());
+        assert_eq!(a.vc.tx_pos, 8);
     }
 
     #[test]
