@@ -261,7 +261,13 @@ impl Nat {
 
     /// Accept connections on `host` and relay them to the guest's TCP `guest_port`.
     pub fn add_forward(&mut self, host: SocketAddr, guest_port: u16) -> io::Result<()> {
-        let listener = TcpListener::bind(host)?;
+        self.add_forward_listener(TcpListener::bind(host)?, guest_port)
+    }
+
+    /// Relay connections accepted on an already bound `listener` to the guest's TCP `guest_port`.
+    /// A board whose machine is rebuilt on a guest reboot binds the port once and hands each new
+    /// NAT a `try_clone` of it: binding again would fail while the old machine still holds it.
+    pub fn add_forward_listener(&mut self, listener: TcpListener, guest_port: u16) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         self.forwards.push(Forward { listener, guest_port });
         Ok(())

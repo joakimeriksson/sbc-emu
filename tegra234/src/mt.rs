@@ -81,6 +81,10 @@ pub(crate) struct Shared {
     dev_next: AtomicU64,
     /// a core thread panicked: the payload, raised again on the machine's thread
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// a test's stand-in for a device model's assertion: `service` panics on the machine's
+    /// thread while the cores run
+    #[cfg(test)]
+    fail_service: AtomicBool,
 }
 
 // SAFETY: the raw pointers are only dereferenced while the machine is in `run` (it outlives the
@@ -108,10 +112,24 @@ impl Shared {
         if woke { self.cv.notify_all(); }
     }
 
+    /// Tell the power model which cores are executing (lock held): on every change of a core's
+    /// state, so that it accounts each core's executing time, and at each service.
+    fn note_states(&self, soc: &mut Soc) {
+        if let Some(power) = soc.power.as_mut() {
+            let busy = self.state.iter().enumerate().filter(|(_, s)| s.load(Relaxed) == RUN);
+            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core), self.now());
+        }
+    }
+
     /// The devices at the wall clock, their interrupts to the GIC and the cores (lock held).
     fn service(&self, soc: &mut Soc) {
+        #[cfg(test)]
+        if self.fail_service.load(SeqCst) && !self.stop.load(SeqCst) && !std::thread::current().name().is_some_and(|n| n.starts_with("cpu")) {
+            panic!("a device model failed");
+        }
         let now = self.now();
         soc.now = soc.now.max(now);
+        self.note_states(soc);
         soc.service(now);
         soc.interrupts_changed = false;
         self.publish(soc);
@@ -251,6 +269,8 @@ impl Drop for Mt {
     fn drop(&mut self) {
         {
             let _g = self.sh.guard();
+            // a core still running (its machine thread unwound) leaves `run_core` on `stop`
+            self.sh.stop.store(true, SeqCst);
             self.sh.quit.store(true, SeqCst);
             self.sh.cv.notify_all();
         }
@@ -269,6 +289,8 @@ impl Mt {
             ncpu, t0: Instant::now(), offset: AtomicI64::new(0), irqs: AtomicU64::new(0),
             kick: (0..ncpu).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), active: (0..ncpu).map(|_| AtomicBool::new(false)).collect(),
             dev_next: AtomicU64::new(u64::MAX), panic: Mutex::new(None),
+            #[cfg(test)]
+            fail_service: AtomicBool::new(false),
         });
         let threads = (0..ncpu).map(|k| {
             let sh = sh.clone();
@@ -293,7 +315,11 @@ fn worker(sh: &Shared, k: usize) {
             let due = sh.lines[k].load(SeqCst) == 0 && dl.is_some_and(|d| d <= sh.now() && woke_for != Some(d));
             if due { woke_for = dl; }
             if st == RUN || st == WFE || (st == WFI && (sh.lines[k].load(SeqCst) != 0 || due)) {
-                sh.state[k].store(RUN, SeqCst);
+                if st != RUN {
+                    sh.state[k].store(RUN, SeqCst);
+                    // SAFETY: lock held, run phase
+                    sh.note_states(unsafe { sh.soc() });
+                }
                 sh.running.fetch_add(1, SeqCst);
                 drop(g);
                 // a panic (a device model's assertion, say) stops the machine and is raised
@@ -353,6 +379,21 @@ fn sync_time(sh: &Shared, cpu: &mut Cpu, k: usize, last: &mut Option<(bool, bool
         soc.gic.set_ppi(k, PPI_VTIMER, lv.0);
         soc.gic.set_ppi(k, PPI_PTIMER, lv.1);
         sh.publish(soc);
+    }
+}
+
+/// Parks the cores when `run_threaded` ends, also when the machine's thread unwinds from a panic
+/// (a device model's assertion in `service`, say): the cores must not run on while the machine
+/// goes away, and `Mt::drop` joins their threads.
+struct Park<'a>(&'a Shared);
+impl Drop for Park<'_> {
+    fn drop(&mut self) {
+        {
+            let _g = self.0.guard();
+            self.0.stop.store(true, SeqCst);
+            self.0.cv.notify_all();
+        }
+        while self.0.running.load(SeqCst) != 0 { std::thread::yield_now(); }
     }
 }
 
@@ -424,7 +465,12 @@ fn run_core(sh: &Shared, k: usize) {
                 // may end early)
                 if cpu.last_wfe { std::thread::yield_now(); continue; }
                 let _g = sh.guard();
-                if sh.lines[k].load(SeqCst) & 1 == 0 { sh.state[k].store(WFI, SeqCst); return; }
+                if sh.lines[k].load(SeqCst) & 1 == 0 {
+                    sh.state[k].store(WFI, SeqCst);
+                    // SAFETY: lock held, run phase
+                    sh.note_states(unsafe { sh.soc() });
+                    return;
+                }
             }
             Err(Trap::HostCall(_)) => {
                 if let Some(stop) = psci(sh, k) { sh.report(stop); return; }
@@ -449,6 +495,8 @@ fn psci(sh: &Shared, k: usize) -> Option<Stop> {
     let r = match id as u32 {
         0x8400_0002 => {
             sh.state[k].store(OFF, SeqCst);
+            // SAFETY: lock held, run phase
+            sh.note_states(unsafe { sh.soc() });
             cpu.set_irq(false, false);
             cpu.clear_exclusive();
             return None;
@@ -468,6 +516,7 @@ fn psci(sh: &Shared, k: usize) -> Option<Stop> {
                 let soc = unsafe { sh.soc() };
                 sh.publish(soc);
                 sh.state[t].store(RUN, SeqCst);
+                sh.note_states(soc);
                 sh.cv.notify_all();
                 0
             }
@@ -509,12 +558,16 @@ impl Machine {
             sh.stop.store(false, SeqCst);
             sh.cv.notify_all();
         }
+        // from here the cores run: they are parked again however this ends
+        let park = Park(&sh);
         let insns0 = self.instret();
         // the I/O side: device time (USB, network, the rover UART's timeout)
         let start = Instant::now();
         let end = start + wall;
         let mut early = false;
         let stop = loop {
+            // (every 500 us even while every core sleeps in WFI: an idle guest costs about 2,000
+            // host wake-ups a second, as on the Nano; sleeping until `dev_next` would save them)
             std::thread::sleep(Duration::from_micros(500));
             let _g = sh.guard();
             // SAFETY: lock held; the cores only reach the SoC under it
@@ -530,13 +583,7 @@ impl Machine {
                 break Stop::Budget;
             }
         };
-        // park the cores
-        {
-            let _g = sh.guard();
-            sh.stop.store(true, SeqCst);
-            sh.cv.notify_all();
-        }
-        while sh.running.load(SeqCst) != 0 { std::thread::yield_now(); }
+        drop(park);
         if let Some(p) = sh.panic.lock().unwrap_or_else(|e| e.into_inner()).take() { std::panic::resume_unwind(p); }
         let _g = sh.guard();
         self.now = self.now.max(sh.now());
@@ -568,5 +615,36 @@ impl Machine {
             sh.has_inval[k].store(false, SeqCst);
         }
         stop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CoreState, RAM_BASE};
+
+    /// A panic on the machine's thread while the cores run in parallel (a device model's
+    /// assertion in `service`) unwinds: the cores are parked and their threads joined. It used to
+    /// leave them running, and dropping the machine then waited for them forever.
+    #[test]
+    fn a_panic_on_the_machine_thread_parks_the_cores() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(|| {
+                let mut m = Machine::new(256 << 20, 6).unwrap();
+                m.multi = true;
+                m.soc.ram[..4].copy_from_slice(&0x1400_0000u32.to_le_bytes()); // b .
+                for k in 0..6 {
+                    m.cpus[k].pc = RAM_BASE;
+                    m.cpus[k].el = 1;
+                    m.state[k] = CoreState::Running;
+                }
+                m.run(1_000_000); // the threads exist and the cores spin
+                m.mt.as_ref().unwrap().sh.fail_service.store(true, SeqCst);
+                m.run(1_000_000);
+            });
+            let _ = done.send(unwound.is_err());
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(30)), Ok(true), "the machine's thread never finished unwinding");
     }
 }

@@ -27,6 +27,14 @@ impl SerialBoard for Machine {
         Some(self)
     }
 
+    fn capture_audio(&mut self) -> bool {
+        self.capture_usb_audio()
+    }
+
+    fn take_audio(&mut self) -> (u32, Vec<i16>) {
+        self.take_usb_audio()
+    }
+
     fn report(&self, tag: &str) {
         eprintln!(
             "[{tag}] pc={:#x} el={} insns={} virtual={:.3}s irqs={}",
@@ -74,8 +82,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 fn execute(args: &[String]) -> Result<(), String> {
-    // (--camera takes no value)
-    let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
+    // (--camera and --usb-audio take no value)
+    let valued: Vec<String> = args.iter().filter(|a| *a != "--camera" && *a != "--usb-audio").cloned().collect();
     serial_board::validate_options(
         &valued,
         &[
@@ -85,6 +93,8 @@ fn execute(args: &[String]) -> Result<(), String> {
             "--usb-net",
             "--hostfwd",
             "--usb-serial",
+            "--audio-in",
+            "--audio-out",
             "--smp",
             "--rover-uart",
             "--uart-driver",
@@ -150,7 +160,7 @@ fn execute(args: &[String]) -> Result<(), String> {
         .filter(|(_, a)| *a == "--hostfwd")
         .map(|(i, _)| {
             let spec = args.get(i + 1).map_or("", String::as_str);
-            parse_hostfwd(spec).ok_or(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))
+            crate::parse_hostfwd(spec).ok_or(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     // --wifi SSID[:PASSPHRASE]: a Wi-Fi card (BCM4350 on PCIe C1, the M.2 Key E slot) whose
@@ -169,6 +179,16 @@ fn execute(args: &[String]) -> Result<(), String> {
     if !forwards.is_empty() && !forward_nat {
         return Err("--hostfwd needs --net nat (or --usb-net nat, or --wifi without --net)".into());
     }
+    // The ports are bound once for the whole run and each machine gets a clone: on a guest reboot
+    // the serial runner builds the new machine while the old one still holds them.
+    let forwards = forwards
+        .into_iter()
+        .map(|(host, guest)| {
+            let listener = std::net::TcpListener::bind(host).map_err(|e| format!("--hostfwd {host}: {e}"))?;
+            eprintln!("[{TAG}] forwarding {host} -> guest port {guest}");
+            Ok((listener, guest))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let ram = serial_board::ram_bytes(args, 4096)?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
     let kernel = read(crate::arg(args, "--kernel").ok_or("expected --kernel IMAGE")?)?;
@@ -182,6 +202,13 @@ fn execute(args: &[String]) -> Result<(), String> {
         .map(|a| a.parse().map_err(|_| "--usb-serial expects a numeric HOST:PORT"))
         .transpose()?;
     let mut serial = UsbSerialLink::new(usb_serial);
+    // --usb-audio: a USB sound card; --audio-out FILE.wav keeps what it plays, --audio-in FILE.wav
+    // is what its microphone hears (from its start in each recording; silence after it, and without it)
+    let audio_in = crate::arg(args, "--audio-in").map(crate::wav::read_mono).transpose()?;
+    let usb_audio = args.iter().any(|a| a == "--usb-audio");
+    if !usb_audio && (audio_in.is_some() || crate::arg(args, "--audio-out").is_some()) {
+        return Err("--audio-in and --audio-out need --usb-audio (the board's own audio is not modelled)".into());
+    }
     serial_board::run_with_io(
         config,
         || {
@@ -216,24 +243,26 @@ fn execute(args: &[String]) -> Result<(), String> {
             if let Some(network) = &wifi {
                 machine.connect_wifi(vec![network.clone()], wifi_nat, std::env::var_os("SBC_NET_LOG").is_some());
             }
-            for &(host, guest) in &forwards {
-                match machine.forward_tcp(host, guest) {
-                    Ok(()) if !announced.get() => eprintln!("[{TAG}] forwarding {host} -> guest port {guest}"),
-                    Ok(()) => {}
-                    // after a reboot the old machine still holds the port while the new one starts
-                    Err(e) if announced.get() => eprintln!("[{TAG}] --hostfwd after the reboot: {e}"),
-                    Err(e) => return Err(format!("--hostfwd: {e}")),
-                }
+            for (listener, guest) in &forwards {
+                let listener = listener.try_clone().map_err(|e| format!("--hostfwd: {e}"))?;
+                machine.forward_tcp(listener, *guest).map_err(|e| format!("--hostfwd: {e}"))?;
             }
             // --usb-serial HOST:PORT: a USB serial port (/dev/ttyACM0) whose bytes a TCP peer sends and reads
             if usb_serial.is_some() {
                 machine.attach_usb_serial(emu_core::usb::Serial::new("Virtual USB Serial"));
             }
+            if usb_audio {
+                let mut audio = emu_core::usb::Audio::new();
+                if let Some((rate, samples)) = audio_in.clone() {
+                    audio.set_input(rate, samples);
+                }
+                machine.attach_usb_audio(audio);
+            }
             machine.multi = multi;
             let jit = machine.set_jit(!no_jit);
             if !announced.replace(true) {
                 eprintln!(
-                "[{TAG}] experimental Tegra234: {cores} Cortex-A78AE cores ({}, {}), GICv3, ARM timer and SBSA UART",
+                "[{TAG}] experimental Tegra234: {cores} Cortex-A78AE cores ({}, {}), GICv3, ARM timer, SBSA UART and TCU",
                 crate::cpu_backend(jit),
                 if multi { "a host thread each" } else { "one host thread" },
             );
@@ -351,64 +380,140 @@ impl RoverLink {
     }
 }
 
-/// The TCP peer of `--usb-serial`: connected (and reconnected) in the background while it is
-/// not listening, so the board does not wait for it; a peer that goes away only leaves the port idle.
+/// The guest's side of `--usb-serial`: the board's USB serial port (a test drives the link with
+/// the bare device).
+trait SerialPort {
+    /// what the guest wrote since the last call
+    fn take_output(&mut self) -> Vec<u8>;
+    /// how many bytes `input` keeps now
+    fn room(&self) -> usize;
+    fn input(&mut self, bytes: &[u8]);
+}
+
+impl SerialPort for Machine {
+    fn take_output(&mut self) -> Vec<u8> { self.take_usb_serial_output() }
+    fn room(&self) -> usize { self.usb_serial_room() }
+    fn input(&mut self, bytes: &[u8]) { self.usb_serial_input(bytes) }
+}
+
+/// What the guest wrote and the peer has not taken yet, at most (the port holds as much again).
+const USB_SERIAL_UNSENT: usize = 64 * 1024;
+
+/// The TCP peer of `--usb-serial`. The connect runs on a helper thread, retried every second while
+/// no peer listens, so a peer that is down or drops SYNs never holds up the board; a peer that goes
+/// away only leaves the port idle.
 struct UsbSerialLink {
     addr: Option<std::net::SocketAddr>,
+    connect: fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>,
     stream: Option<std::net::TcpStream>,
+    /// the helper thread's result, while it connects
+    connecting: Option<std::sync::mpsc::Receiver<std::io::Result<std::net::TcpStream>>>,
     next_try: std::time::Instant,
     said: bool,
+    /// what the guest wrote and the peer has not taken yet: sent first, before more is taken
+    unsent: std::collections::VecDeque<u8>,
 }
 
 impl UsbSerialLink {
     fn new(addr: Option<std::net::SocketAddr>) -> Self {
-        Self { addr, stream: None, next_try: std::time::Instant::now(), said: false }
+        Self::with_connect(addr, |a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)))
     }
 
-    fn poll(&mut self, machine: &mut Machine) {
-        use std::io::{Read, Write};
-        let Some(addr) = self.addr else { return };
-        let output = machine.take_usb_serial_output();
+    fn with_connect(
+        addr: Option<std::net::SocketAddr>,
+        connect: fn(std::net::SocketAddr) -> std::io::Result<std::net::TcpStream>,
+    ) -> Self {
+        Self {
+            addr,
+            connect,
+            stream: None,
+            connecting: None,
+            next_try: std::time::Instant::now(),
+            said: false,
+            unsent: Default::default(),
+        }
+    }
+
+    /// The peer, once connected. Until then each call only starts a connect on a helper thread
+    /// (one at a time, at most one a second) or picks up its result: it never waits.
+    fn stream(&mut self) -> Option<&mut std::net::TcpStream> {
+        use std::sync::mpsc::TryRecvError;
+        let addr = self.addr?;
         if self.stream.is_none() {
-            if std::time::Instant::now() < self.next_try {
-                return;
-            }
-            self.next_try = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)) {
-                Ok(s) if s.set_nonblocking(true).is_ok() => {
-                    let _ = s.set_nodelay(true);
-                    eprintln!("[{TAG}] USB serial connected to {addr}");
-                    self.stream = Some(s);
-                    self.said = false;
-                }
-                _ => {
-                    if !self.said {
-                        eprintln!("[{TAG}] USB serial: waiting for {addr}");
-                        self.said = true;
+            if let Some(result) = &self.connecting {
+                let result = match result.try_recv() {
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => Err(std::io::ErrorKind::ConnectionAborted.into()),
+                    Ok(result) => result,
+                };
+                self.connecting = None;
+                match result.and_then(|s| s.set_nonblocking(true).map(|()| s)) {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        eprintln!("[{TAG}] USB serial connected to {addr}");
+                        self.stream = Some(s);
+                        self.said = false;
                     }
-                    return;
+                    Err(_) if !std::mem::replace(&mut self.said, true) => {
+                        eprintln!("[{TAG}] USB serial: waiting for {addr}");
+                    }
+                    Err(_) => {}
+                }
+            } else if std::time::Instant::now() >= self.next_try {
+                self.next_try = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let connect = self.connect;
+                let spawned = std::thread::Builder::new()
+                    .name("usb-serial-connect".into())
+                    .spawn(move || { let _ = tx.send(connect(addr)); });
+                if spawned.is_ok() {
+                    self.connecting = Some(rx);
                 }
             }
+        }
+        self.stream.as_mut()
+    }
+
+    fn poll(&mut self, port: &mut impl SerialPort) {
+        use std::io::{Read, Write};
+        if self.addr.is_none() {
+            return;
+        }
+        if self.stream().is_none() {
+            // nobody on the line: what the guest writes meanwhile is lost
+            port.take_output();
+            return;
+        }
+        if self.unsent.is_empty() {
+            self.unsent.extend(port.take_output());
         }
         let Some(stream) = self.stream.as_mut() else { return };
         let busy = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
         let mut closed = false;
-        // what the guest wrote; what a peer too slow to take it leaves is lost, as on a real line
-        if !output.is_empty() {
-            match stream.write(&output) {
+        // what the guest wrote, as far as the peer takes it; the rest waits for the next poll, and
+        // meanwhile the port holds what the guest writes next (up to its own 64 KiB)
+        while !self.unsent.is_empty() && !closed {
+            match stream.write(self.unsent.as_slices().0) {
                 Ok(0) => closed = true,
-                Ok(_) => {}
-                Err(e) => closed = !busy(&e),
+                Ok(n) => { self.unsent.drain(..n); }
+                Err(e) if busy(&e) => break,
+                Err(_) => closed = true,
             }
         }
-        // everything the peer has sent (up to 64 KiB a poll): polls are far apart while the guest is busy
+        debug_assert!(self.unsent.len() <= USB_SERIAL_UNSENT);
+        // what the peer sent, as much as the port has room for (up to 64 KiB a poll: polls are far
+        // apart while the guest is busy); the rest stays in the socket, which holds the peer back
         let mut buffer = [0; 4096];
         for _ in 0..16 {
-            match stream.read(&mut buffer) {
+            let room = port.room().min(buffer.len());
+            if room == 0 || closed {
+                break;
+            }
+            match stream.read(&mut buffer[..room]) {
                 Ok(0) => closed = true,
                 Ok(n) => {
-                    machine.usb_serial_input(&buffer[..n]);
-                    if n == buffer.len() {
+                    port.input(&buffer[..n]);
+                    if n == room {
                         continue;
                     }
                 }
@@ -417,8 +522,9 @@ impl UsbSerialLink {
             break;
         }
         if closed {
-            eprintln!("[{TAG}] USB serial: {addr} went away");
+            eprintln!("[{TAG}] USB serial: {} went away", self.addr.unwrap());
             self.stream = None;
+            self.unsent.clear();
         }
     }
 }
@@ -443,24 +549,100 @@ fn parse_wifi(spec: &str) -> Result<tegra234::WifiNetwork, String> {
     })
 }
 
-/// QEMU's `--hostfwd` syntax, `tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT` (the host address
-/// defaults to 127.0.0.1; the guest address is ignored: there is one guest).
-fn parse_hostfwd(spec: &str) -> Option<(std::net::SocketAddr, u16)> {
-    let (h, g) = spec.strip_prefix("tcp:")?.split_once('-')?;
-    let (ha, hp) = h.rsplit_once(':')?;
-    let gp = g.rsplit_once(':').map_or(g, |(_, p)| p).parse::<u16>().ok()?;
-    let host = format!("{}:{hp}", if ha.is_empty() { "127.0.0.1" } else { ha }).parse().ok()?;
-    Some((host, gp))
-}
-
 #[cfg(test)]
-mod hostfwd_tests {
+mod usb_serial_tests {
+    use super::{SerialPort, UsbSerialLink};
+    use emu_core::usb::{Serial, UsbDevice};
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    impl SerialPort for Serial {
+        fn take_output(&mut self) -> Vec<u8> { self.take_tx() }
+        fn room(&self) -> usize { Serial::room(self) }
+        fn input(&mut self, bytes: &[u8]) { self.push_rx(bytes) }
+    }
+
+    /// A port that cdc-acm configured and a program opened.
+    fn open_port() -> Serial {
+        let mut d = Serial::new("test");
+        assert!(d.setup([0x00, 9, 1, 0, 0, 0, 0, 0]));
+        assert!(d.setup([0x21, 0x22, 3, 0, 0, 0, 0, 0]));
+        d
+    }
+
+    /// A peer that is slow to answer (down, or dropping SYNs) must not hold up the run loop: the
+    /// connect used to run on it, 200 ms out of every second.
     #[test]
-    fn hostfwd_specs() {
-        let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        assert_eq!(super::parse_hostfwd("tcp::5000-:5000"), Some((local, 5000)));
-        assert_eq!(super::parse_hostfwd("tcp:127.0.0.1:5000-:80"), Some((local, 80)));
-        assert_eq!(super::parse_hostfwd("udp::5000-:5000"), None);
-        assert_eq!(super::parse_hostfwd("tcp::x-:5000"), None);
+    fn a_slow_connect_does_not_hold_up_the_board() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut link = UsbSerialLink::with_connect(Some(listener.local_addr().unwrap()), |a| {
+            std::thread::sleep(Duration::from_millis(400));
+            std::net::TcpStream::connect(a)
+        });
+        let mut port = open_port();
+        let start = Instant::now();
+        for _ in 0..20 {
+            link.poll(&mut port);
+        }
+        assert!(start.elapsed() < Duration::from_millis(100), "polls waited {:?} for the connect", start.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while link.stream().is_none() {
+            assert!(Instant::now() < deadline, "the background connect never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Bytes both ways are held back, not lost, when the other side is slower.
+    #[test]
+    fn a_fast_peer_is_held_back_and_a_slow_one_gets_everything() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut link = UsbSerialLink::new(Some(listener.local_addr().unwrap()));
+        let mut port = open_port();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while link.stream().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut peer, _) = listener.accept().unwrap();
+        // peer to guest: 200 KiB, three times what the port holds; the guest reads it all
+        let sent: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+        let writer = {
+            let mut peer = peer.try_clone().unwrap();
+            let sent = sent.clone();
+            std::thread::spawn(move || peer.write_all(&sent).unwrap())
+        };
+        let mut got = Vec::new();
+        while got.len() < sent.len() {
+            assert!(Instant::now() < deadline, "got {} of {} bytes", got.len(), sent.len());
+            link.poll(&mut port);
+            while let Some(b) = port.data_in(1, 512) {
+                got.extend(b);
+            }
+        }
+        writer.join().unwrap();
+        assert!(got == sent, "the guest read every byte, in order");
+        // guest to peer: the guest writes until the socket is full and the link keeps a remainder;
+        // the peer, reading only then, gets every byte
+        let mut out = Vec::new();
+        while link.unsent.is_empty() {
+            assert!(out.len() < 64 << 20, "the socket never filled");
+            let chunk: Vec<u8> = (out.len()..out.len() + 32 * 1024).map(|i| (i % 241) as u8).collect();
+            for packet in chunk.chunks(512) {
+                port.data_out(2, packet);
+            }
+            out.extend(chunk);
+            link.poll(&mut port);
+        }
+        let mut received = Vec::new();
+        peer.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        while received.len() < out.len() {
+            assert!(Instant::now() < deadline, "the peer got {} of {} bytes", received.len(), out.len());
+            let mut b = [0; 65536];
+            if let Ok(n) = peer.read(&mut b) {
+                received.extend_from_slice(&b[..n]);
+            }
+            link.poll(&mut port);
+        }
+        assert!(received == out, "the peer got every byte, in order");
     }
 }

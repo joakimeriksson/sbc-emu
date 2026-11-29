@@ -1,7 +1,9 @@
 //! Tegra234 direct-boot machine for early Linux bring-up.
 pub mod boot;
 mod bpmp;
+mod ccplex;
 mod eth;
+mod fan;
 pub mod gpu;
 mod host1x;
 mod hsp;
@@ -10,6 +12,9 @@ mod mss_nvlink;
 mod pcie;
 #[cfg(not(target_arch = "wasm32"))]
 mod mt;
+mod power;
+mod pmc;
+mod tcu;
 mod uart;
 
 use arm_a64::{Cpu, CpuProfile};
@@ -64,6 +69,13 @@ struct Soc {
     mss_nvlink: mss_nvlink::MssNvlink,
     gpu_node: bool,
     firmware: Option<Firmware>,
+    /// thermal sensors, power monitor, fan and CPU clocks (with the BPMP; `power.rs`)
+    power: Option<power::Power>,
+    /// the Tegra Combined UART (ttyTCU0): AON HSP, TOP0's shared mailboxes, the SPE's side
+    tcu: tcu::Tcu,
+    /// console input goes to the TCU (the kernel command line names ttyTCU0), else the PL011
+    console_tcu: bool,
+    pmc_scratch: pmc::Scratch,
     xhci: Option<peripherals::xhci::Xhci>,
     usb: emu_core::usb::Devices,
     /// the network behind the USB Ethernet adapter, and when it is next polled
@@ -107,6 +119,11 @@ impl Soc {
             value
         } else if let Some(value) = self.mss_nvlink.read(addr) {
             value
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            // only the I²C controller has an interrupt (the CPU clocks' activity counters, read
+            // in a loop by cpufreq, do not need the devices serviced)
+            self.interrupts_changed |= power::Power::i2c_contains(addr);
+            power.read(addr, self.now)
         } else if let Some(xhci) = self.xhci.as_mut().filter(|_| (XHCI..XHCI + XHCI_SIZE).contains(&addr)) {
             self.interrupts_changed = true;
             xhci.read(addr - XHCI)
@@ -121,12 +138,18 @@ impl Soc {
                 .reset_asserted()
                 .map(u32::from)
                 .ok_or(Fault::Unmapped)?
+        } else if (tcu::AON_BASE..tcu::AON_BASE + tcu::AON_SIZE).contains(&addr) {
+            self.tcu.aon_read(addr - tcu::AON_BASE)
+        } else if pmc::Scratch::contains(addr) {
+            self.pmc_scratch.read(addr)
         } else if (hsp::BASE..hsp::BASE + hsp::SIZE).contains(&addr) {
-            self.firmware
-                .as_ref()
-                .ok_or(Fault::Unmapped)?
-                .hsp
-                .read(addr - hsp::BASE)
+            let offset = addr - hsp::BASE;
+            match (self.tcu.top0_read(offset), &self.firmware) {
+                (Some(value), _) => value,
+                (None, Some(firmware)) => firmware.hsp.read(offset),
+                // without the BPMP the doorbells have no peer: they read as reset
+                (None, None) => hsp::Hsp::default().read(offset),
+            }
         } else if self.gpu_node && host1x::contains(addr) {
             self.host1x.read(addr)
         } else if self.gpu_bar_accessible(addr, gpu::BAR0) {
@@ -154,12 +177,30 @@ impl Soc {
         } else if addr == uart::FIXTURE_RESET && self.uarta.high_speed() && self.firmware.is_none()
         {
             self.uarta.set_reset(value & 1 != 0);
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            power.write(addr, value, self.now);
+        } else if (tcu::AON_BASE..tcu::AON_BASE + tcu::AON_SIZE).contains(&addr) {
+            // the console's output buffer is the PL011's: both consoles feed the one host console
+            let bytes = self.tcu.aon_write(addr - tcu::AON_BASE, value);
+            self.uart.out.extend_from_slice(&bytes);
+        } else if pmc::Scratch::contains(addr) {
+            self.pmc_scratch.write(addr, value);
         } else if (hsp::BASE..hsp::BASE + hsp::SIZE).contains(&addr) {
-            let firmware = self.firmware.as_mut().ok_or(Fault::Unmapped)?;
-            if firmware.hsp.write(addr - hsp::BASE, value)
-                && firmware.bpmp.service(&mut self.uarta, &mut self.gpu)
-            {
-                firmware.hsp.ring_ccplex();
+            let offset = addr - hsp::BASE;
+            // TOP0's shared mailboxes are the TCU's; the doorbells reach the BPMP, if any
+            if !self.tcu.top0_write(offset, value) {
+                if let Some(firmware) = self.firmware.as_mut() {
+                    if let Some(power) = self.power.as_mut() {
+                        // the firmware reads its sensors
+                        power.advance(self.now);
+                        firmware.bpmp.temps = power.temps();
+                    }
+                    if firmware.hsp.write(offset, value)
+                        && firmware.bpmp.service(&mut self.uarta, &mut self.gpu)
+                    {
+                        firmware.hsp.ring_ccplex();
+                    }
+                }
             }
         } else if self.mss_nvlink.write(addr, value) {
             return Ok(());
@@ -196,6 +237,9 @@ impl Soc {
         if let Some(firmware) = &self.firmware {
             self.gic.set_line((hsp::SPI + 32) as usize, firmware.hsp.irq());
         }
+        for (spi, level) in self.tcu.lines() {
+            self.gic.set_line((spi + 32) as usize, level);
+        }
         self.pump_network(now);
         self.pump_wifi(now);
         self.pump_ethernet(now);
@@ -203,6 +247,10 @@ impl Soc {
             pcie.tick(now, &mut self.ram);
             self.gic.set_line((pcie::C1.msi_spi + 32) as usize, pcie.msi_irq());
             self.gic.set_line((pcie::C1.intr_spi + 32) as usize, pcie.intx_irq());
+        }
+        if let Some(power) = self.power.as_mut() {
+            power.advance(now);
+            self.gic.set_line((power::I2C2_SPI + 32) as usize, power.i2c_irq());
         }
         if let Some(xhci) = self.xhci.as_mut() {
             let mut dma = peripherals::dma::Dma { ram: &mut self.ram, base: RAM_BASE };
@@ -408,6 +456,10 @@ pub enum CoreState {
 }
 
 pub struct Machine {
+    /// the host threads of `--threads multi`; first, so that they are stopped and joined before
+    /// the cores and the SoC they point into are dropped
+    #[cfg(not(target_arch = "wasm32"))]
+    mt: Option<mt::Mt>,
     pub cpus: Vec<Cpu>,
     pub state: Vec<CoreState>,
     soc: Soc,
@@ -420,8 +472,6 @@ pub struct Machine {
     /// run the cores on their own host threads (`--threads multi`: faster, not repeatable;
     /// `mt.rs`); a debugger's breakpoints, watchpoints and steps run on one thread
     pub multi: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    mt: Option<mt::Mt>,
 }
 
 impl Machine {
@@ -450,6 +500,10 @@ impl Machine {
             mss_nvlink: Default::default(),
             gpu_node: false,
             firmware: None,
+            power: None,
+            tcu: Default::default(),
+            console_tcu: false,
+            pmc_scratch: Default::default(),
             xhci: None,
             usb: Default::default(),
             net: None,
@@ -498,6 +552,8 @@ impl Machine {
 
     pub fn enable_bpmp(&mut self) {
         self.soc.firmware.get_or_insert_with(Firmware::default);
+        let cores = self.cpus.len();
+        self.soc.power.get_or_insert_with(|| power::Power::new(cores));
     }
 
     pub fn enable_gpu(&mut self) {
@@ -506,9 +562,10 @@ impl Machine {
     }
 
     /// An xHCI host with nothing plugged in; `attach_usb_drive` and `attach_camera` add devices.
+    /// Five USB 2.0 root ports (one device each, no hub model) and four USB 3.0 ones (empty).
     pub fn enable_usb(&mut self) {
         if self.soc.xhci.is_none() {
-            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..4, usb3: 4..8 }));
+            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..5, usb3: 5..9 }));
             self.plug_usb();
         }
     }
@@ -573,8 +630,10 @@ impl Machine {
     }
 
     /// Forward a host TCP address to a guest port (needs a network with NAT: the onboard
-    /// Ethernet's, else the USB adapter's, else the Wi-Fi's).
-    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+    /// Ethernet's, else the USB adapter's, else the Wi-Fi's). `listener` is bound by the caller,
+    /// once per run: the serial runner builds a new machine on a guest reboot while the old one
+    /// still exists, so binding the port again would fail.
+    pub fn forward_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let net = if self.soc.eth.is_some() {
@@ -585,11 +644,11 @@ impl Machine {
                 self.soc.wifi_net.as_mut()
             };
             let nat = net.and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs a network with NAT")?;
-            nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+            nat.add_forward_listener(listener, guest_port).map_err(|e| e.to_string())
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (host, guest_port);
+            let _ = (listener, guest_port);
             Err("port forwarding needs host sockets".into())
         }
     }
@@ -608,9 +667,31 @@ impl Machine {
         }
     }
 
+    /// How many bytes `usb_serial_input` keeps now (0 without a USB serial port).
+    pub fn usb_serial_room(&self) -> usize {
+        self.soc.usb.serial.as_ref().map_or(0, |s| s.room())
+    }
+
     /// What the guest wrote to the USB serial port since the last call.
     pub fn take_usb_serial_output(&mut self) -> Vec<u8> {
         self.soc.usb.serial.as_mut().map(|s| s.take_tx()).unwrap_or_default()
+    }
+
+    /// Plug a USB sound card in (UAC1 speaker and microphone, port 5).
+    pub fn attach_usb_audio(&mut self, audio: emu_core::usb::Audio) {
+        self.soc.usb.audio = Some(audio);
+        self.enable_usb();
+        self.plug_usb();
+    }
+
+    /// Keep what the guest plays on the USB sound card (for `take_usb_audio`); false: none plugged in.
+    pub fn capture_usb_audio(&mut self) -> bool {
+        self.soc.usb.audio.as_mut().map(|a| a.keep_output = true).is_some()
+    }
+
+    /// The USB sound card's playback rate and the stereo samples played since the last call.
+    pub fn take_usb_audio(&mut self) -> (u32, Vec<i16>) {
+        self.soc.usb.audio.as_mut().map(|a| a.take_output()).unwrap_or_default()
     }
 
     fn plug_usb(&mut self) {
@@ -620,6 +701,7 @@ impl Machine {
             self.soc.usb.camera.is_some().then_some(DevId::Camera),
             self.soc.usb.net.is_some().then_some(DevId::Net),
             self.soc.usb.serial.is_some().then_some(DevId::Serial),
+            self.soc.usb.audio.is_some().then_some(DevId::Audio),
         ];
         if let Some(xhci) = self.soc.xhci.as_mut() {
             xhci.attach(&devs);
@@ -672,14 +754,28 @@ impl Machine {
     }
 
     pub fn serial_room(&self) -> bool {
-        self.soc.uart.rx_room()
+        if self.soc.console_tcu {
+            self.soc.tcu.rx_room()
+        } else {
+            self.soc.uart.rx_room()
+        }
+    }
+
+    /// Route console input to the TCU (ttyTCU0) instead of the PL011; output from both always
+    /// reaches the console. `boot::boot_linux` sets it from the command line.
+    pub fn set_console_tcu(&mut self, tcu: bool) {
+        self.soc.console_tcu = tcu;
     }
 
     pub fn serial_input(&mut self, byte: u8) -> bool {
         if !self.serial_room() {
             return false;
         }
-        self.soc.uart.push_rx(byte);
+        if self.soc.console_tcu {
+            self.soc.tcu.push_rx(byte);
+        } else {
+            self.soc.uart.push_rx(byte);
+        }
         self.soc.interrupts_changed = true;
         true
     }
@@ -720,7 +816,18 @@ impl Machine {
             .min()
     }
 
+    /// Tell the power model which cores are executing from now on (it accounts each core's
+    /// executing time between the changes).
+    fn note_states(&mut self) {
+        if let Some(power) = self.soc.power.as_mut() {
+            let busy = self.state.iter().enumerate().filter(|(_, s)| **s == CoreState::Running);
+            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core), self.now);
+        }
+    }
+
     fn update_interrupts(&mut self) {
+        // (a core that went to sleep since the last call did so in the meantime, at the latest now)
+        self.note_states();
         self.soc.service(self.now);
         for (core, (cpu, state)) in self.cpus.iter_mut().zip(&mut self.state).enumerate() {
             if *state == CoreState::Off {
@@ -742,6 +849,7 @@ impl Machine {
                 *state = CoreState::Running;
             }
         }
+        self.note_states();
         self.soc.interrupts_changed = false;
     }
 
@@ -1390,6 +1498,26 @@ mod tests {
 
     /// Six cores add 100,000 each to one counter with LDXR/STXR (interpreted and compiled), then
     /// sleep; no increment is lost. With `--threads multi` they run on their own host threads.
+    #[test]
+    fn only_the_power_blocks_i2c_asks_for_a_service() {
+        let mut machine = Machine::new(256 << 20, 6).unwrap();
+        machine.enable_bpmp();
+        let soc = &mut machine.soc;
+        // cpufreq polls a core's activity counters in a loop; the fan has no interrupt
+        for addr in [ccplex::BASE + 0x3_9000, fan::PWM_BASE, fan::TACH_BASE] {
+            soc.interrupts_changed = false;
+            soc.device_read(addr).unwrap();
+            assert!(!soc.interrupts_changed, "read {addr:#x}");
+        }
+        // the I²C controller's interrupt changes with its register reads (clearing its status)
+        // and writes (a packet completes on its last TX FIFO write; every write asks for one)
+        soc.device_read(power::I2C2 + 0x68).unwrap();
+        assert!(soc.interrupts_changed);
+        soc.interrupts_changed = false;
+        soc.device_write(power::I2C2 + 0x50, 0).unwrap();
+        assert!(soc.interrupts_changed);
+    }
+
     #[test]
     fn six_cores_count_with_exclusives() {
         for multi in [false, true] {
