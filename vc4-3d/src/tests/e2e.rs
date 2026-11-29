@@ -254,6 +254,30 @@ impl Scene {
 
     fn state(&mut self, p: &[u8]) { self.bcl.0.extend_from_slice(p); }
 
+    /// A draw from an NV shader state: vertices already in screen space (pixels, y down), in
+    /// the vertex shader's output format `Xs|Ys, Zs, 1/Wc`, no varyings, no point size.
+    fn draw_nv(&mut self, verts: &[(f32, f32)], fs: &[I], fs_unif: &[u32], mode: u8) {
+        let k = self.nrec;
+        self.nrec += 1;
+        let fs_at = FS + 0x400 * k;
+        put(&mut self.ram, fs_at, &bytes(fs));
+        let vbase = self.vat;
+        let stride = 12u32;
+        self.vat += (stride * verts.len() as u32 + 0xfff) & !0xfff;
+        for (i, &(x, y)) in verts.iter().enumerate() {
+            let xs = ((x - self.w as f32 / 2.0) * 16.0) as i16 as u16 as u32;
+            let ys = ((y - self.h as f32 / 2.0) * 16.0) as i16 as u16 as u32;
+            put32(&mut self.ram, vbase + stride * i as u32, &[xs | ys << 16, 0.5f32.to_bits(), 1.0f32.to_bits()]);
+        }
+        let fs_u = self.uniforms(fs_unif);
+        let rec = REC + 0x100 * k;
+        let mut r = Cl::default();
+        r.u8(cl::FLAG_FS_SINGLE_THREAD as u8).u8(stride as u8).u8(0).u8(0).u32(fs_at | BUS).u32(fs_u | BUS).u32(vbase | BUS);
+        put(&mut self.ram, rec, &r.0);
+        self.bcl.u8(cl::NV_SHADER_STATE).u32(rec | BUS);
+        self.bcl.u8(cl::GL_ARRAY_PRIMITIVE).u8(mode).u32(verts.len() as u32).u32(0);
+    }
+
     /// The rendering list as `vc4_create_rcl_bo` writes it: config, clear, one dummy store, then
     /// per tile: tile coordinates, (semaphore wait), branch into its list, Z store, colour store.
     fn rcl(&self, has_bin: bool) -> Vec<u8> {
@@ -377,6 +401,23 @@ fn rectangle_covers_exactly_its_pixels() {
     for y in 0..h { for x in 0..w {
         let inside = (10..100).contains(&x) && (20..70).contains(&y);
         assert_eq!(s.pixel(x, y), if inside { RED } else { s.clear }, "pixel {x},{y}\n{}", s.dump());
+    } }
+}
+
+/// An NV shader state (pre-shaded vertices) without varyings: its vertices are 3 words,
+/// `Xs|Ys, Zs, 1/Wc`. Triangles and lines from it are not clipped, and must not read the 4
+/// clip-space words a coordinate shader writes (that indexed past the vertex and panicked).
+#[test]
+fn nv_shader_state_without_varyings() {
+    let (w, h) = (128, 96);
+    let mut s = Scene::new(w, h);
+    s.begin(ALL_FACES);
+    s.draw_nv(&[(10.0, 20.0), (100.0, 20.0), (100.0, 70.0), (10.0, 20.0), (100.0, 70.0), (10.0, 70.0)], &flat_fs(false), &[RED], cl::PRIM_TRIANGLES);
+    s.draw_nv(&[(20.0, 80.5), (50.0, 80.5)], &flat_fs(false), &[GREEN], cl::PRIM_LINES);
+    s.run();
+    for y in 0..h { for x in 0..w {
+        let want = if (10..100).contains(&x) && (20..70).contains(&y) { RED } else if (20..50).contains(&x) && y == 80 { GREEN } else { s.clear };
+        assert_eq!(s.pixel(x, y), want, "pixel {x},{y}\n{}", s.dump());
     } }
 }
 

@@ -406,12 +406,14 @@ fn draw(b: &mut Binner, rec: &ShaderRec, mode: u8, idx: &[u32], cache: &mut shad
                 b.bin(x0, y0, x1, y1, &idx_record(&pidx));
             }
             n => {
-                let cv: Vec<Cv> = (0..n).map(|k| {
+                // clip-space positions: only a coordinate shader writes them (an NV vertex is
+                // `Xs|Ys, Zs, 1/Wc` and has no clip-space words)
+                let cv: Vec<Cv> = if !clipping { Vec::new() } else { (0..n).map(|k| {
                     let o = vs[k];
                     let mut bw = [0.0; 3];
                     bw[k] = 1.0;
                     Cv { c: [f32::from_bits(o[0]), f32::from_bits(o[1]), f32::from_bits(o[2]), f32::from_bits(o[3])], b: bw }
-                }).collect();
+                }).collect() };
                 let (mut any_out, mut all_out) = (0u32, 0x7fu32);
                 if clipping {
                     for v in &cv {
