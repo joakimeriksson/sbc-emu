@@ -327,10 +327,16 @@ pub fn run(start: u32, end: u32, mem: &mut Mem, code: &mut Code, par: &mut crate
     out
 }
 
+/// Vertex indices [`draws`] collects at most (16 MiB of them). Past that, after dropping the
+/// repeats, it stops: binning shades the rest of the list's vertices as it goes.
+const PRESHADE_MAX: usize = 1 << 22;
+
 /// The vertices the draws of a binning list use, by shader record (what [`run`] will shade, so
-/// it can be shaded ahead in parallel). Records with pre-shaded vertices are left out.
-fn draws(start: u32, end: u32, mem: &mut Mem) -> Vec<(ShaderRec, Vec<u32>)> {
+/// it can be shaded ahead in parallel). Records with pre-shaded vertices are left out. At most
+/// [`PRESHADE_MAX`] indices: a list can draw far more (a million per draw), from a few vertices.
+pub(crate) fn draws(start: u32, end: u32, mem: &mut Mem) -> Vec<(ShaderRec, Vec<u32>)> {
     let mut want: Vec<(ShaderRec, Vec<u32>)> = Vec::new();
+    let mut held = 0usize;
     let mut st = GlState::default();
     let mut pc = start;
     let mut stack: Vec<u32> = Vec::new();
@@ -355,6 +361,7 @@ fn draws(start: u32, end: u32, mem: &mut Mem) -> Vec<(ShaderRec, Vec<u32>)> {
                 };
                 if want[k].0.nv.is_some() { pc = next; continue; }
                 let idx = &mut want[k].1;
+                let before = idx.len();
                 if op == cl::GL_INDEXED_PRIMITIVE {
                     let (len, addr) = (cl::le32(&p[2..]), cl::le32(&p[6..]));
                     let wide = p[1] >> 4 != 0;
@@ -362,6 +369,13 @@ fn draws(start: u32, end: u32, mem: &mut Mem) -> Vec<(ShaderRec, Vec<u32>)> {
                 } else {
                     let (len, first) = (cl::le32(&p[2..]), cl::le32(&p[6..]));
                     idx.extend((0..len.min(MAX_DRAW)).map(|k| first.wrapping_add(k)));
+                }
+                held += idx.len() - before;
+                if held > PRESHADE_MAX {
+                    // many draws of the same vertices: keep each record's distinct ones
+                    held = 0;
+                    for (_, idx) in want.iter_mut() { idx.sort_unstable(); idx.dedup(); held += idx.len(); }
+                    if held > PRESHADE_MAX / 2 { break; }
                 }
             }
             _ => { st.apply(&p[..n as usize]); }
@@ -406,12 +420,14 @@ fn draw(b: &mut Binner, rec: &ShaderRec, mode: u8, idx: &[u32], cache: &mut shad
                 b.bin(x0, y0, x1, y1, &idx_record(&pidx));
             }
             n => {
-                let cv: Vec<Cv> = (0..n).map(|k| {
+                // clip-space positions: only a coordinate shader writes them (an NV vertex is
+                // `Xs|Ys, Zs, 1/Wc` and has no clip-space words)
+                let cv: Vec<Cv> = if !clipping { Vec::new() } else { (0..n).map(|k| {
                     let o = vs[k];
                     let mut bw = [0.0; 3];
                     bw[k] = 1.0;
                     Cv { c: [f32::from_bits(o[0]), f32::from_bits(o[1]), f32::from_bits(o[2]), f32::from_bits(o[3])], b: bw }
-                }).collect();
+                }).collect() };
                 let (mut any_out, mut all_out) = (0u32, 0x7fu32);
                 if clipping {
                     for v in &cv {
@@ -540,5 +556,51 @@ impl Writer {
             self.room = cfg.init_block;
         }
         Written::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A binning list (at 0x1000) of `n` draws of `len` vertices each, `first(k)` the first
+    /// vertex of draw k (array draws) or, with `first` None, indexed draws of the same 3 indices
+    /// over and over (an index buffer at 0x10_0000).
+    fn list(ram: &mut [u8], n: u32, len: u32, first: Option<fn(u32) -> u32>) -> (u32, u32) {
+        let mut b = vec![cl::GL_SHADER_STATE];
+        b.extend_from_slice(&0x2_0001u32.to_le_bytes());
+        for k in 0..n {
+            match first {
+                Some(f) => { b.push(cl::GL_ARRAY_PRIMITIVE); b.push(cl::PRIM_TRIANGLES); b.extend_from_slice(&len.to_le_bytes()); b.extend_from_slice(&f(k).to_le_bytes()); }
+                None => { b.push(cl::GL_INDEXED_PRIMITIVE); b.push(cl::PRIM_TRIANGLES | 1 << 4); b.extend_from_slice(&len.to_le_bytes()); b.extend_from_slice(&0x10_0000u32.to_le_bytes()); b.extend_from_slice(&2u32.to_le_bytes()); }
+            }
+        }
+        for k in 0..len as usize { ram[0x10_0000 + 2 * k..][..2].copy_from_slice(&((k % 3) as u16).to_le_bytes()); }
+        ram[0x1000..0x1000 + b.len()].copy_from_slice(&b);
+        (0x1000, 0x1000 + b.len() as u32)
+    }
+
+    /// The parallel pre-pass keeps a bounded number of vertex indices: thousands of large draws
+    /// of the same 3 vertices hold 3; a list of more distinct vertices than the bound stops
+    /// collecting (binning shades the rest).
+    #[test]
+    fn draws_hold_a_bounded_index_list() {
+        let mut ram = vec![0u8; 4 << 20];
+        let (s, e) = list(&mut ram, 300, 30_000, None);
+        let mut m = Mem::new(&mut ram);
+        let want = draws(s, e, &mut m);
+        let held: usize = want.iter().map(|w| w.1.len()).sum();
+        assert!(held <= PRESHADE_MAX + 30_000, "{held} indices");
+        let mut all: Vec<u32> = want.iter().flat_map(|w| w.1.iter().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, [0, 1, 2]);
+
+        let mut ram = vec![0u8; 4 << 20];
+        let (s, e) = list(&mut ram, 12, MAX_DRAW, Some(|k| k * MAX_DRAW));
+        let mut m = Mem::new(&mut ram);
+        let want = draws(s, e, &mut m);
+        let held: usize = want.iter().map(|w| w.1.len()).sum();
+        assert!(held <= PRESHADE_MAX + MAX_DRAW as usize, "{held} indices");
     }
 }
