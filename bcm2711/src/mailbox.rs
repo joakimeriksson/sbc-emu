@@ -48,10 +48,10 @@ pub struct Mailbox {
     /// the firmware clocks GET_CLOCKS lists (ids), the ones `clk-raspberrypi` registers
     pub clocks: &'static [u32],
     /// the firmware's GPIO expander (`raspberrypi,firmware-gpio`, lines 128..135): output
-    /// levels as set, and the levels of its input lines (bit per line)
+    /// levels as set, the levels of its input lines, and which lines are outputs (bit per line)
     pub exp_gpio_out: u8,
     pub exp_gpio_in: u8,
-    exp_gpio_dir: u8,
+    pub exp_gpio_dir: u8,
 }
 
 /// The firmware clocks the Pi 4's firmware lists: ARM (cpufreq: one operating point, 1.5 GHz),

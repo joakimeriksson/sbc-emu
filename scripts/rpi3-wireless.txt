@@ -37,6 +37,7 @@ serial echo raspberry | sudo -S true; sudo dmesg | grep -E 'brcmfmac: .*Firmware
 wait-serial raspberrypi,3-model-b-plus.hcd' Patch
 # the expander: WL_ON as the firmware left it, BT_ON raised by hci_bcm
 serial sudo grep -E 'BT_ON|WL_ON' /sys/kernel/debug/gpio | tr -s ' '; echo EXPANDER$((1))\r
+wait-serial BT_ON |shutdown ) out hi
 wait-serial EXPANDER1
 # Wi-Fi: rfkill-blocked until the country is set (raspi-config), as on a real board
 serial sudo rfkill unblock wifi; sudo nmcli radio wifi on; sleep 6; sudo nmcli dev disconnect eth0 > /dev/null; sleep 2; nmcli -t dev | grep -E 'wlan0|eth0'\r

@@ -1077,7 +1077,7 @@ impl Machine {
         self.soc.mbox.save_state(&mut w);
         self.soc.sd.save_state(&mut w);
         // the expander's lines (the Wi-Fi chip's power), the Wi-Fi's host and chip, Bluetooth
-        w.u8(self.soc.mbox.exp_gpio_out); w.u8(self.soc.mbox.exp_gpio_in);
+        w.u8(self.soc.mbox.exp_gpio_out); w.u8(self.soc.mbox.exp_gpio_in); w.u8(self.soc.mbox.exp_gpio_dir);
         w.bool(self.soc.sdhci.sdio.is_some());
         self.soc.sdhci.save_state(&mut w);
         w.bool(self.soc.bt.is_some());
@@ -1132,6 +1132,7 @@ impl Machine {
         self.soc.mbox.load_state(&mut r).map_err(e)?;
         self.soc.sd.load_state(&mut r).map_err(e)?;
         self.soc.mbox.exp_gpio_out = r.u8().map_err(e)?; self.soc.mbox.exp_gpio_in = r.u8().map_err(e)?;
+        self.soc.mbox.exp_gpio_dir = r.u8().map_err(e)?;
         let wifi_on = r.bool().map_err(e)?;
         if wifi_on && !self.soc.wireless { return Err("the snapshot has a Wi-Fi chip this machine lacks".into()); }
         // the chip as the snapshot has it: powered (its state follows) or not
@@ -1165,5 +1166,37 @@ impl Machine {
         self.next_check = 0;
         self.soc.dirty = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One firmware property request through the mailbox: `tag` with `vals`, the answer back.
+    fn prop(m: &mut Machine, tag: u32, vals: &[u32]) -> Vec<u32> {
+        let at = 0x1000usize;
+        let words: Vec<u32> = [&[(6 + vals.len() as u32) * 4, 0, tag, vals.len() as u32 * 4, 0][..], vals, &[0]].concat();
+        for (k, w) in words.iter().enumerate() { m.soc.ram[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes()); }
+        m.soc.mbox.write(0x20, at as u32 | 8, &mut m.soc.ram);
+        (0..vals.len()).map(|k| u32::from_le_bytes(m.soc.ram[at + 20 + 4 * k..at + 24 + 4 * k].try_into().unwrap())).collect()
+    }
+
+    /// `hci_bcm` drives BT_ON (expander line 128) high as an output; after a snapshot round trip
+    /// the line still reads back as a high output, not as an input at its input level.
+    #[test]
+    fn expander_directions_survive_a_snapshot() {
+        const GET_GPIO_STATE: u32 = 0x0003_0041;
+        const GET_GPIO_CONFIG: u32 = 0x0003_0043;
+        const SET_GPIO_CONFIG: u32 = 0x0003_8043;
+        let bt_on = 128 + EXP_BT_ON as u32;
+        let mut m = Machine::new(Model::B3Plus, 64 << 20, 1);
+        prop(&mut m, SET_GPIO_CONFIG, &[bt_on, 1, 0, 0, 0, 1]);
+        assert_eq!(prop(&mut m, GET_GPIO_STATE, &[bt_on, 0]), [0, 1]);
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(Model::B3Plus, 64 << 20, 1);
+        n.restore(&snap).unwrap();
+        assert_eq!(prop(&mut n, GET_GPIO_CONFIG, &[bt_on, 0, 0, 0, 0])[1], 1, "BT_ON is an output");
+        assert_eq!(prop(&mut n, GET_GPIO_STATE, &[bt_on, 0]), [0, 1], "BT_ON reads high");
     }
 }
