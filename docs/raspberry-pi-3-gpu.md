@@ -38,19 +38,28 @@ thread, CTnCA reads move, so the kernel's hang check sees progress. Snapshots ke
 pending interrupts, the clear values and a binning job waiting for memory (or finished on the GPU
 thread but not collected yet).
 
+The binner keeps a job's tile lists on the host until the job ends, so one job may bin at most
+the tile allocation memory plus 16 MiB (all the overflow memory Linux's vc4 has to give). A job
+that needs more stops binning there and waits with OUTOMEM up for ever, taking any overflow memory
+it is given, as the hardware does once the kernel has none left; the kernel's hang check then
+resets the GPU. When the firmware switches the V3D power domain off (Linux suspends the GPU
+between programs), the block is reset. Dropping the machine waits for a job still on the GPU
+thread (it writes guest RAM).
+
 ## Tests
 
-`cargo test -p vc4-3d` (57 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
+`cargo test -p vc4-3d` (62 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`,
+`v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
   (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
   bytes, saturation, colour packs), small immediates and rotations, load immediates, the uniform
   stream and its reset, the SFU, r5 replication, branches (delay slots, link, all/any), program end,
-  the TMU (direct reads and a texture), VPM generic access, two user programs that hand data over
+  the TMU (direct reads and a texture, a bounded result FIFO), VPM generic access, two user programs that hand data over
   with a semaphore and VPM DMA, the disassembler.
 - Layouts: T, LT and raster addressing against Mesa's `t_utile_address`, bijectivity for all
   sizes, tile-buffer stores and loads in every layout, BGR565.
-- TMU: T-tiled nearest with repeat, bilinear with clamp, 565/4444/alpha expansion, mip level
+- TMU: T-tiled nearest with repeat, bilinear with clamp, bilinear at huge coordinates, 565/4444/alpha expansion, mip level
   placement, ETC1, cube faces.
 - End to end, through the registers as Linux drives them, with hand-assembled coordinate, vertex
   and fragment shaders, shader records and binning lists as Mesa writes them and rendering lists
@@ -59,10 +68,12 @@ thread but not collected yet).
   varyings; nearest texture mapping (each texel exactly); depth test in both draw orders with the
   stored Z; additive blending through the colour load; stencil marking and masking; a triangle far
   outside the guard band covering a 2x3-tile frame, near-plane clipping, w < 0; points and wide
-  lines; 4x multisampling resolved; the out-of-memory wait with the kernel's overflow chunks; done
-  interrupts after host time; jobs on the GPU thread (`--threads multi`); a snapshot while waiting
-  for memory; identification as Mesa reads it;
-  capture and replay.
+  lines; 4x multisampling resolved; the out-of-memory wait with the kernel's overflow chunks; a job
+  binning past all the overflow memory (it stops at the budget and keeps waiting); NV shader state
+  (pre-shaded vertices without varyings); point sizes and line widths of 1e30, infinity and NaN,
+  and a fragment shader reading 40 varyings (no overflow in debug builds); done interrupts after
+  host time; jobs on the GPU thread (`--threads multi`) and stopping them; a snapshot while waiting
+  for memory; identification as Mesa reads it; capture and replay.
 - The machine: the registers at 0x3fc0_0000, a job writing RAM through the 0xc000_0000 alias, the
   interrupt at the ARM-side controller and its acknowledgement, a snapshot round trip.
 
