@@ -9,7 +9,10 @@
 //!   sbc-net's `client::Client`: it takes its address from the board's DHCP server and carries
 //!   host TCP port forwards onto the board's 192.168.55.1.
 //! - **Serial:** the gadget's CDC-ACM port (the board's `/dev/ttyGS0`), with DTR raised as a
-//!   terminal program opening `/dev/ttyACM0` would; its bytes go to and come from the host.
+//!   terminal program opening `/dev/ttyACM0` would; its bytes go to and come from the host. The
+//!   PC reads the port only while a terminal is attached (`serial_open`) and has room for what
+//!   it reads, as `cdc-acm` submits read URBs only while the tty is open: meanwhile the board's
+//!   output waits in the gadget.
 //! - RNDIS and the mass-storage function are left alone (a PC without HoRNDIS, a disk nobody
 //!   mounts): their endpoints are never polled.
 //!
@@ -24,6 +27,8 @@ use std::collections::{BTreeMap, VecDeque};
 pub const BOARD_IP: [u8; 4] = [192, 168, 55, 1];
 /// Messages queued for one OUT endpoint before the PC drops new ones (a stalled function).
 const OUT_LIMIT: usize = 512;
+/// Bytes of the board's serial output the PC holds for the terminal; it stops reading beyond.
+pub const SERIAL_RX_LIMIT: usize = 64 * 1024;
 /// After the port reset: how long a host waits before the first request (ns).
 pub const RESET_RECOVERY_NS: u64 = 10_000_000;
 const NTH16: &[u8; 4] = b"NCMH";
@@ -115,6 +120,8 @@ pub struct Pc {
     net_up: bool,
     /// the serial port: bytes the board wrote, not yet taken
     pub serial_rx: Vec<u8>,
+    /// a terminal has the serial port open: the PC reads it
+    pub serial_open: bool,
     pub log: bool,
     /// frames the PC dropped (a full OUT queue)
     pub dropped: u64,
@@ -140,6 +147,7 @@ impl Pc {
             net: sbc_net::client::Client::new(BOARD_IP, log),
             net_up: false,
             serial_rx: Vec::new(),
+            serial_open: false,
             log,
             dropped: 0,
         }
@@ -210,9 +218,9 @@ impl Pc {
                 }
             }
             Step::SetAddress => self.address = 1,
-            Step::Config(9) if data.len() >= 4 => {
-                let total = word(&data, 2);
-                self.steps.push_front(Step::Config(total.max(9)));
+            // the first 9 bytes give the whole length; at most 9 is all there is
+            Step::Config(9) if data.len() >= 4 && word(&data, 2) > 9 => {
+                self.steps.push_front(Step::Config(word(&data, 2)));
             }
             Step::Config(_) => {
                 let value = data.get(5).copied().unwrap_or(1);
@@ -259,7 +267,9 @@ impl Pc {
             return false;
         }
         let net = self.functions.net.filter(|_| self.net_up).is_some_and(|n| ep == n.bulk_in || ep == n.notify);
-        let serial = self.functions.serial.is_some_and(|s| ep == s.bulk_in || ep == s.notify);
+        let serial = self.functions.serial.is_some_and(|s| {
+            ep == s.notify || (ep == s.bulk_in && self.serial_open && self.serial_rx.len() < SERIAL_RX_LIMIT)
+        });
         net || serial
     }
 
@@ -573,7 +583,9 @@ pub(crate) mod tests {
         assert_eq!(requests, [6, 5, 6, 6, 6, 9, 11, 0x20, 0x22]);
         assert!(pc.configured);
         assert_eq!(pc.vendor_product, (0x0955, 0x7020));
-        assert!(pc.wants_in(0x87) && pc.wants_in(0x84) && !pc.wants_in(0x85) && !pc.wants_in(0x82));
+        assert!(pc.wants_in(0x87) && !pc.wants_in(0x84) && !pc.wants_in(0x85) && !pc.wants_in(0x82));
+        pc.serial_open = true;
+        assert!(pc.wants_in(0x84), "ACM's bulk IN, once a terminal is attached");
         // the link came up: a DHCP DISCOVER in an NTB on NCM's bulk OUT
         let block = pc.out_front(0x04).expect("DISCOVER").clone();
         let frames = ntb_frames(&block);
@@ -583,5 +595,55 @@ pub(crate) mod tests {
         assert_eq!(pc.out_front(0x02).map(|m| m.clone()), Some(b"ls\n".to_vec()));
         pc.in_data(0x84, b"login: ", now);
         assert_eq!(pc.serial_rx, b"login: ");
+    }
+
+    /// The board's serial output is read only while a terminal takes it: nobody attached, or
+    /// 64 KiB not taken, and the PC stops polling (the bytes wait in the gadget). Unbounded
+    /// before.
+    #[test]
+    fn serial_output_waits_for_a_terminal_with_room() {
+        let mut pc = Pc::new(false);
+        pc.configured = true;
+        pc.functions = parse_config(&l4t_config());
+        assert!(!pc.wants_in(0x84), "no terminal");
+        assert!(pc.wants_in(0x83), "the notifications are read anyway");
+        pc.serial_open = true;
+        while pc.wants_in(0x84) {
+            pc.in_data(0x84, &[b'x'; 512], 0);
+        }
+        assert_eq!(pc.serial_rx.len(), SERIAL_RX_LIMIT);
+        pc.serial_rx.clear();
+        assert!(pc.wants_in(0x84));
+    }
+
+    /// A configuration descriptor whose total length is at most its own 9 bytes is read once,
+    /// not asked for again every millisecond.
+    #[test]
+    fn a_nine_byte_configuration_is_read_once() {
+        for total in [0u16, 9] {
+            let mut pc = Pc::new(false);
+            pc.port_reset(0);
+            let device = vec![18, 1, 0, 2, 0, 0, 0, 64, 0x55, 0x09, 0x20, 0x70, 2, 0, 1, 2, 3, 1];
+            let mut config_reads = 0;
+            let now = RESET_RECOVERY_NS;
+            let mut requests = 0;
+            while let Some(setup) = pc.next_setup(now) {
+                requests += 1;
+                assert!(requests < 20, "wTotalLength {total}: enumeration does not end");
+                let reply = match (setup.packet[1], setup.packet[3]) {
+                    (6, 1) => device[..setup.length().min(18)].to_vec(),
+                    (6, 2) => {
+                        config_reads += 1;
+                        let mut c = vec![9, 2, 0, 0, 0, 1, 0, 0x80, 50];
+                        c[2..4].copy_from_slice(&total.to_le_bytes());
+                        c
+                    }
+                    _ => Vec::new(),
+                };
+                pc.control_done(Some(reply), now);
+            }
+            assert_eq!(config_reads, 1, "wTotalLength {total}");
+            assert!(pc.configured);
+        }
     }
 }

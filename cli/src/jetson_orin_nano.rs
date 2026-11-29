@@ -438,11 +438,15 @@ impl UsbSerialLink {
 
 /// The terminal on the gadget's serial port (`--usb-device-serial`): the PC's `/dev/ttyACM0`
 /// as a TCP listener; one client at a time types into the board's `/dev/ttyGS0` and reads it.
+/// The PC reads the port only while a client is attached and has taken what it read, so the
+/// board's output waits in the gadget meanwhile instead of piling up or getting lost.
 struct DeviceSerial {
     listener: Option<std::net::TcpListener>,
     client: Option<std::net::TcpStream>,
     /// typed before the PC had the port
     pending: Vec<u8>,
+    /// the board's output the client has not taken yet: sent first, before more is taken
+    unsent: std::collections::VecDeque<u8>,
 }
 
 impl DeviceSerial {
@@ -455,13 +459,12 @@ impl DeviceSerial {
                 Ok::<_, String>(l)
             })
             .transpose()?;
-        Ok(Self { listener, client: None, pending: Vec::new() })
+        Ok(Self { listener, client: None, pending: Vec::new(), unsent: Default::default() })
     }
 
     fn poll(&mut self, machine: &mut Machine) {
         use std::io::{Read, Write};
         let Some(listener) = &self.listener else { return };
-        let output = machine.take_usb_device_serial_output();
         if let Ok((s, peer)) = listener.accept() {
             if s.set_nonblocking(true).is_ok() {
                 let _ = s.set_nodelay(true);
@@ -469,12 +472,21 @@ impl DeviceSerial {
                 self.client = Some(s);
             }
         }
+        // (every poll: a rebooted board has a new PC)
+        machine.set_usb_device_serial_open(self.client.is_some());
         let Some(client) = self.client.as_mut() else { return };
         let busy = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
         let mut closed = false;
-        if !output.is_empty() {
-            if let Err(e) = client.write_all(&output) {
-                closed = !busy(&e);
+        if self.unsent.is_empty() {
+            self.unsent.extend(machine.take_usb_device_serial_output());
+        }
+        // as much as the client takes; the rest waits for the next poll
+        while !self.unsent.is_empty() && !closed {
+            match client.write(self.unsent.as_slices().0) {
+                Ok(0) => closed = true,
+                Ok(n) => { self.unsent.drain(..n); }
+                Err(e) if busy(&e) => break,
+                Err(_) => closed = true,
             }
         }
         let mut buffer = [0; 4096];
@@ -490,6 +502,8 @@ impl DeviceSerial {
         if closed {
             eprintln!("[{TAG}] USB device serial: the client went away");
             self.client = None;
+            self.unsent.clear();
+            machine.set_usb_device_serial_open(false);
         }
     }
 }

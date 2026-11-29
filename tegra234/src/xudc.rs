@@ -289,7 +289,9 @@ impl Xudc {
         let addr = (u64::from(self.reg(EREPHI)) << 32) | u64::from(lo & !0xf);
         self.ev_cycle = lo & 1 != 0;
         self.ev_seg = ((lo >> 1) & 1) as usize;
-        self.ev_index = (addr.wrapping_sub(self.segment_base(self.ev_seg)) / 16) as u32;
+        // (an address outside the segment gives an index past its end: no events until the
+        // driver sets a valid one)
+        self.ev_index = u32::try_from(addr.wrapping_sub(self.segment_base(self.ev_seg)) / 16).unwrap_or(u32::MAX);
         self.backlog.clear();
     }
 
@@ -312,10 +314,11 @@ impl Xudc {
     fn flush_backlog(&mut self, dma: &mut Dma) {
         while let Some(&event) = self.backlog.front() {
             let size = self.segment_size(self.ev_seg);
-            if size == 0 {
+            if size == 0 || self.ev_index >= size {
                 return;
             }
-            let at = self.segment_base(self.ev_seg) + u64::from(self.ev_index) * 16;
+            // (guest addresses: wrapping, `Dma` refuses what is not RAM)
+            let at = self.segment_base(self.ev_seg).wrapping_add(u64::from(self.ev_index) * 16);
             let (mut seg, mut index, mut cycle) = (self.ev_seg, self.ev_index + 1, self.ev_cycle);
             if index >= size {
                 index = 0;
@@ -325,7 +328,7 @@ impl Xudc {
                     cycle = !cycle;
                 }
             }
-            let next = self.segment_base(seg) + u64::from(index) * 16;
+            let next = self.segment_base(seg).wrapping_add(u64::from(index) * 16);
             let dequeue = (u64::from(self.reg(ERDPHI)) << 32) | u64::from(self.reg(ERDPLO) & !0xf);
             if next == dequeue {
                 return; // full: wait for the driver to consume
@@ -430,7 +433,7 @@ impl Xudc {
     }
 
     fn context_addr(&self, ep: usize) -> u64 {
-        ((u64::from(self.reg(ECPHI)) << 32) | u64::from(self.reg(ECPLO) & !0xf)) + ep as u64 * EP_CONTEXT_SIZE
+        ((u64::from(self.reg(ECPHI)) << 32) | u64::from(self.reg(ECPLO) & !0xf)).wrapping_add(ep as u64 * EP_CONTEXT_SIZE)
     }
 
     fn read32(dma: &Dma, addr: u64) -> Option<u32> {
@@ -465,7 +468,7 @@ impl Xudc {
                 }
                 continue;
             }
-            deq += 16;
+            deq = deq.wrapping_add(16);
             let last = !trb.chain();
             trbs.push(trb);
             if last {
@@ -487,7 +490,7 @@ impl Xudc {
         let ctx = self.context_addr(ep);
         for _ in 0..64 {
             let (Some(info0), Some(info1), Some(deq_lo), Some(deq_hi)) =
-                (Self::read32(dma, ctx), Self::read32(dma, ctx + 4), Self::read32(dma, ctx + 8), Self::read32(dma, ctx + 12))
+                (Self::read32(dma, ctx), Self::read32(dma, ctx.wrapping_add(4)), Self::read32(dma, ctx.wrapping_add(8)), Self::read32(dma, ctx.wrapping_add(12)))
             else {
                 return;
             };
@@ -506,11 +509,11 @@ impl Xudc {
             if !done {
                 return;
             }
-            Self::write32(dma, ctx + 8, (next as u32 & !0xf) | u32::from(dcs));
-            Self::write32(dma, ctx + 12, (next >> 32) as u32);
+            Self::write32(dma, ctx.wrapping_add(8), (next as u32 & !0xf) | u32::from(dcs));
+            Self::write32(dma, ctx.wrapping_add(12), (next >> 32) as u32);
             // EDTLA (the low 24 bits of the first reserved word): nothing is partly done
-            if let Some(w) = Self::read32(dma, ctx + 20) {
-                Self::write32(dma, ctx + 20, w & !0xff_ffff);
+            if let Some(w) = Self::read32(dma, ctx.wrapping_add(20)) {
+                Self::write32(dma, ctx.wrapping_add(20), w & !0xff_ffff);
             }
         }
     }
@@ -717,6 +720,43 @@ mod tests {
         }
     }
 
+    /// Guest-chosen ring and context addresses next to the ends of the address space (or an event
+    /// pointer outside its segment) are refused quietly: they used to overflow the address
+    /// arithmetic, a panic in debug builds.
+    #[test]
+    fn addresses_at_the_ends_of_the_address_space_do_not_overflow() {
+        let connect = |d: &mut Driver| {
+            let mut ram = std::mem::take(&mut d.ram);
+            d.x.write(PADCTL + u64::from(USB2_VBUS_ID), VBUS_OVERRIDE, &mut Dma { ram: &mut ram, base: RAM });
+            d.ram = ram;
+            let c = d.r(CTRL);
+            d.w(CTRL, c | CTRL_ENABLE); // a port status event
+        };
+        // the event pointer one TRB below its segment
+        let mut d = Driver::new();
+        d.w(EREPLO, (ERST0 - 16) as u32 | 1);
+        connect(&mut d);
+        d.tick(1_000_000);
+        // the event ring segment at the top of the address space
+        let mut d = Driver::new();
+        d.w(ERSTXBALO, 0xffff_fff0);
+        d.w(ERSTXBALO + 4, 0xffff_ffff);
+        d.w(EREPHI, 0xffff_ffff);
+        d.w(EREPLO, 0xffff_fff0 | 1);
+        connect(&mut d);
+        d.tick(1_000_000);
+        // the endpoint contexts at the top of the address space: doorbells and the PC's polls
+        let mut d = Driver::new();
+        connect(&mut d);
+        d.w(ECPHI, 0xffff_ffff);
+        d.w(ECPLO, 0xffff_fff0);
+        for ep in 0..40 {
+            d.w(DB, ep << 8);
+        }
+        d.tick(1_000_000);
+        d.tick(2_000_000);
+    }
+
     #[test]
     fn connects_when_vbus_and_pullup_are_on() {
         let mut d = Driver::new();
@@ -819,7 +859,8 @@ mod tests {
         let frames = crate::usb_pc::ntb_frames(&d.ram[o..o + got]);
         assert_eq!(frames.len(), 1);
         assert_eq!(&frames[0][12..14], &[8, 0]);
-        // ACM's bulk IN: the board's bytes reach the PC
+        // ACM's bulk IN: the board's bytes reach the PC (a terminal attached)
+        d.x.pc.serial_open = true;
         let o = (BUF + 0x2000 - RAM) as usize;
         d.ram[o..o + 7].copy_from_slice(b"login: ");
         d.queue(9, TRB_NORMAL, BUF + 0x2000, 7, 0);

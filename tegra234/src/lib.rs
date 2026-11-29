@@ -543,6 +543,16 @@ impl Machine {
         }
     }
 
+    /// A terminal is attached to the PC's serial port (or went away): the PC reads the board's
+    /// gadget serial port only meanwhile.
+    pub fn set_usb_device_serial_open(&mut self, open: bool) {
+        if let Some(x) = self.soc.xudc.as_mut().filter(|x| x.pc.serial_open != open) {
+            x.pc.serial_open = open;
+            // the gadget's queued IN transfer is served now
+            self.soc.interrupts_changed = true;
+        }
+    }
+
     /// What the board wrote to its gadget serial port (`/dev/ttyGS0`) since the last call.
     pub fn take_usb_device_serial_output(&mut self) -> Vec<u8> {
         self.soc.xudc.as_mut().map(|x| std::mem::take(&mut x.pc.serial_rx)).unwrap_or_default()
