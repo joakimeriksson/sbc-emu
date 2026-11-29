@@ -108,14 +108,20 @@ impl Shared {
         if woke { self.cv.notify_all(); }
     }
 
+    /// Tell the power model which cores are executing (lock held): on every change of a core's
+    /// state, so that it accounts each core's executing time, and at each service.
+    fn note_states(&self, soc: &mut Soc) {
+        if let Some(power) = soc.power.as_mut() {
+            let busy = self.state.iter().enumerate().filter(|(_, s)| s.load(Relaxed) == RUN);
+            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core), self.now());
+        }
+    }
+
     /// The devices at the wall clock, their interrupts to the GIC and the cores (lock held).
     fn service(&self, soc: &mut Soc) {
         let now = self.now();
         soc.now = soc.now.max(now);
-        if let Some(power) = soc.power.as_mut() {
-            let busy = self.state.iter().enumerate().filter(|(_, s)| s.load(Relaxed) == RUN);
-            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core));
-        }
+        self.note_states(soc);
         soc.service(now);
         soc.interrupts_changed = false;
         self.publish(soc);
@@ -297,7 +303,11 @@ fn worker(sh: &Shared, k: usize) {
             let due = sh.lines[k].load(SeqCst) == 0 && dl.is_some_and(|d| d <= sh.now() && woke_for != Some(d));
             if due { woke_for = dl; }
             if st == RUN || st == WFE || (st == WFI && (sh.lines[k].load(SeqCst) != 0 || due)) {
-                sh.state[k].store(RUN, SeqCst);
+                if st != RUN {
+                    sh.state[k].store(RUN, SeqCst);
+                    // SAFETY: lock held, run phase
+                    sh.note_states(unsafe { sh.soc() });
+                }
                 sh.running.fetch_add(1, SeqCst);
                 drop(g);
                 // a panic (a device model's assertion, say) stops the machine and is raised
@@ -428,7 +438,12 @@ fn run_core(sh: &Shared, k: usize) {
                 // may end early)
                 if cpu.last_wfe { std::thread::yield_now(); continue; }
                 let _g = sh.guard();
-                if sh.lines[k].load(SeqCst) & 1 == 0 { sh.state[k].store(WFI, SeqCst); return; }
+                if sh.lines[k].load(SeqCst) & 1 == 0 {
+                    sh.state[k].store(WFI, SeqCst);
+                    // SAFETY: lock held, run phase
+                    sh.note_states(unsafe { sh.soc() });
+                    return;
+                }
             }
             Err(Trap::HostCall(_)) => {
                 if let Some(stop) = psci(sh, k) { sh.report(stop); return; }
@@ -453,6 +468,8 @@ fn psci(sh: &Shared, k: usize) -> Option<Stop> {
     let r = match id as u32 {
         0x8400_0002 => {
             sh.state[k].store(OFF, SeqCst);
+            // SAFETY: lock held, run phase
+            sh.note_states(unsafe { sh.soc() });
             cpu.set_irq(false, false);
             cpu.clear_exclusive();
             return None;
@@ -472,6 +489,7 @@ fn psci(sh: &Shared, k: usize) -> Option<Stop> {
                 let soc = unsafe { sh.soc() };
                 sh.publish(soc);
                 sh.state[t].store(RUN, SeqCst);
+                sh.note_states(soc);
                 sh.cv.notify_all();
                 0
             }

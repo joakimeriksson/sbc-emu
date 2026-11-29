@@ -226,8 +226,11 @@ NVIDIA's services find the sysfs files they read, unmodified, on Waveshare's UGV
 | EMC clock cap (`nvpmodel` node, `MRQ_BWMGR_INT`) | `nvpmodel-clk-cap` | `/sys/kernel/nvpmodel_clk_cap/emc` |
 
 The readings come from one model of the module. The cores that are not asleep in WFI, at
-the clocks cpufreq chose, set the CPU rail's power; the rails add up to the module's 5 V input
-(about 3 W idle, 6 W with all six cores busy); that heats the heatsink (a 40 s time constant,
+the clocks cpufreq chose, set the CPU rail's power (each core's executing time is accounted
+between its WFI entries and wake-ups, so a core that wakes briefly counts for that time
+only); the rails add up to the module's 5 V input (3.1 W while every core sleeps, about
+6.2 W with all six cores busy at 1510.4 MHz; an idle shell that reads the INA3221 measures its
+own core too, about 3.7-4 W); that heats the heatsink (a 40 s time constant,
 28 °C air inside the rover), and the fan, spinning at up to 6000 rpm with the PWM's duty
 cycle, cools it. The CPU zone rises over the heatsink with the CPU rail, so it warms within
 seconds under load. The CV zones' sensors (the DLA and PVA, absent on the Orin Nano) fail
