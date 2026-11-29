@@ -5,8 +5,9 @@
 //   node tools/wasm-qpu-jit-check.mjs [cases] [seed]     (SBC_WASM picks another build)
 import fs from 'node:fs';
 
-// Each case's module runs only in that case, so slots are taken back from the oldest on (a slot
-// per module of tens of thousands would not fit in Node's heap).
+// Each case's module runs only in that case (the checks empty the QPU JIT's block cache between
+// programs), so slots are taken back from the oldest on (a slot per module of tens of thousands
+// would not fit in Node's heap).
 let ex, jitFree = [], jitUsed = new Set(), modules = 0;
 const KEEP = 64;
 function jitCompile(ptr, len) {

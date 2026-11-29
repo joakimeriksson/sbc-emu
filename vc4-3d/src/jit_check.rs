@@ -209,6 +209,8 @@ pub fn check(seed: u64, cases: usize) -> Result<BTreeMap<String, usize>, String>
     let mut ram = vec![0u8; 0x2_0000];
     let mut with_blocks = 0;
     for case in 0..cases {
+        // (no block of an earlier program: in the browser check its table slot may be gone)
+        crate::jit::clear_cache();
         let mut prog: Vec<I> = Vec::new();
         for k in 0..1 + r.below(4) {
             if k > 0 {
@@ -315,6 +317,8 @@ pub fn check_branches(seed: u64, cases: usize) -> Result<usize, String> {
     let mut ram = vec![0u8; 0x2_0000];
     let (mut budgets, mut with_blocks) = (0, 0);
     for case in 0..cases {
+        // (no block of an earlier program: in the browser check its table slot may be gone)
+        crate::jit::clear_cache();
         let mut prog: Vec<I> = Vec::new();
         let mut brs: Vec<usize> = Vec::new();
         let n = 4 + r.below(40) as usize;

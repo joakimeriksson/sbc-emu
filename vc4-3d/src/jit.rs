@@ -766,6 +766,12 @@ thread_local! {
 /// them).
 const CACHE_MAX: usize = 1 << 14;
 
+/// Empties the shared block cache (the random checks, between programs: in the browser build
+/// their harness takes the table slots of earlier programs' blocks back).
+pub(crate) fn clear_cache() {
+    *CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The block at `pc`, compiled or from the cache; None if fewer than `MIN_INSNS` instructions
 /// there can be one.
 fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
