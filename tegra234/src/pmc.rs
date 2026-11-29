@@ -1,7 +1,8 @@
 //! The PMC's scratch registers (`pmc@c360000`, its "scratch" window at 0x0c390000).
 //!
-//! They are plain retention registers: boot firmware (MB1/MB2, UEFI) and Linux keep state
-//! there across resets. NVIDIA's `nvbootctrl` (L4T R36) maps them through `/dev/mem` for the
+//! On the board they are retention registers: boot firmware (MB1/MB2, UEFI) and Linux keep state
+//! there across warm resets. Here they live in the `Soc`, which a guest reboot builds anew (the
+//! serial runner makes a new machine), so they read zero after every reboot as at power-on. NVIDIA's `nvbootctrl` (L4T R36) maps them through `/dev/mem` for the
 //! boot-chain bookkeeping: SCRATCH 0x3cc holds the bootloader slots' status bits (bit 0 slot A
 //! unbootable, bit 1 slot B), 0x3a4 and 0x3a8 the rootfs A/B state (0x3a8: magic 0xface in
 //! bits 0–15, which `nvbootctrl verify` clears to mark the boot good). At cold boot (all zero

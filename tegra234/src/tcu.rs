@@ -14,8 +14,13 @@
 //!
 //! The SPE's side is modelled here: a transmitted message is taken at once (the console's
 //! output), and received bytes are queued and posted three at a time as the mailbox empties.
-//! Register layout and interrupt behaviour follow `drivers/mailbox/tegra-hsp.c` (Tegra194
-//! and later: per-mailbox interrupt enables, the common IE/IR registers).
+//! Register layout and interrupt behaviour follow `drivers/mailbox/tegra-hsp.c`: HSP_INT_IR shows
+//! the FULL and EMPTY state of each mailbox whose own FULL_INT_IE/EMPTY_INT_IE enable is set, and
+//! a shared interrupt is that masked by its HSP_INT_IE. The per-mailbox enables come out of reset
+//! set, so that both drivers work: mainline's Tegra234 entry (`has_per_mb_ie = false`) never
+//! writes them and steers everything through HSP_INT_IE; NVIDIA's 5.15 kernel (the Tegra194
+//! entry) sets FULL for its consumer and clears EMPTY for its producer, whose EMPTY bit it then
+//! leaves enabled in HSP_INT_IE.
 use std::collections::VecDeque;
 
 pub const AON_BASE: u64 = 0x0c15_0000;
@@ -43,11 +48,18 @@ const FULL_INT_IE: u64 = 4;
 const EMPTY_INT_IE: u64 = 8;
 const RX_QUEUE: usize = 4096;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Mailbox {
     value: u32,
     full_ie: bool,
     empty_ie: bool,
+}
+
+impl Default for Mailbox {
+    /// Empty, both interrupts enabled (see the module documentation).
+    fn default() -> Self {
+        Mailbox { value: 0, full_ie: true, empty_ie: true }
+    }
 }
 
 /// The shared-mailbox half of an HSP block: the mailboxes and the shared interrupts' enables.
@@ -64,6 +76,11 @@ impl SharedMailboxes {
             let full = mb.value & MBOX_FULL != 0;
             ir | (u32::from(!full && mb.empty_ie) << n) | (u32::from(full && mb.full_ie) << (8 + n))
         })
+    }
+
+    /// Some shared interrupt is enabled for mailbox `n`'s FULL: a consumer listens on it.
+    fn listening(&self, n: usize) -> bool {
+        self.ie.iter().any(|ie| ie & 1 << (8 + n) != 0)
     }
 
     /// The level of shared interrupt `si`.
@@ -181,10 +198,11 @@ impl Tcu {
     }
 
     /// Post up to three queued bytes once the guest has emptied the receive mailbox (and is
-    /// listening on it).
+    /// listening on it: its FULL interrupt enabled, on the mailbox and on a shared interrupt).
     fn post(&mut self) {
+        let listening = self.top0.listening(RX_MAILBOX as usize);
         let mb = &mut self.top0.mailboxes[RX_MAILBOX as usize];
-        if self.rx.is_empty() || mb.value != 0 || !mb.full_ie {
+        if self.rx.is_empty() || mb.value != 0 || !listening || !mb.full_ie {
             return;
         }
         let count = self.rx.len().min(3);
@@ -220,9 +238,15 @@ mod tests {
         let mut tcu = Tcu::default();
         let tx = SM + u64::from(TX_MAILBOX) * MAILBOX_STRIDE;
         assert_eq!(tcu.aon_read(DIMENSIONING) & 0xf, 8);
+        // nothing enabled: no interrupt, although the mailbox is empty
+        assert!(!tcu.aon.irq(1));
         // the producer arms the EMPTY interrupt on shared interrupt 1
-        tcu.aon_write(tx + EMPTY_INT_IE, 1);
         tcu.aon_write(INT_IE + 4, 1 << TX_MAILBOX);
+        assert!(tcu.aon.irq(1), "the per-mailbox enables are set out of reset");
+        // NVIDIA's driver clears its producer's EMPTY_INT_IE: no interrupt, whatever HSP_INT_IE says
+        tcu.aon_write(tx + EMPTY_INT_IE, 0);
+        assert!(!tcu.aon.irq(1));
+        tcu.aon_write(tx + EMPTY_INT_IE, 1);
         let out = tcu.aon_write(
             tx,
             MBOX_FULL | 2 << 24 | u32::from(b'k') << 8 | u32::from(b'o'),
@@ -234,28 +258,36 @@ mod tests {
         assert!(tcu.aon_write(tx, 3 << 24 | 0x414141).is_empty());
     }
 
+    /// Received bytes, as both HSP drivers set the consumer up: mainline's Tegra234 entry only
+    /// enables FULL in HSP_INT_IE (`has_per_mb_ie = false`); NVIDIA's 5.15 kernel also sets the
+    /// mailbox's FULL_INT_IE. Typed input used to wait for the latter.
     #[test]
     fn receive_posts_three_bytes_at_a_time_after_the_guest_clears() {
-        let mut tcu = Tcu::default();
-        let rx = SM + u64::from(RX_MAILBOX) * MAILBOX_STRIDE;
-        for &b in b"hello" {
-            tcu.push_rx(b);
+        for per_mailbox_ie in [false, true] {
+            let mut tcu = Tcu::default();
+            let rx = SM + u64::from(RX_MAILBOX) * MAILBOX_STRIDE;
+            for &b in b"hello" {
+                tcu.push_rx(b);
+            }
+            if per_mailbox_ie {
+                assert!(tcu.top0_write(rx + FULL_INT_IE, 1));
+            }
+            // nothing is posted until the consumer enables its FULL interrupt
+            assert_eq!(tcu.top0_read(rx), Some(0));
+            assert!(tcu.top0_write(INT_IE, 1 << (8 + RX_MAILBOX)));
+            let v = tcu.top0_read(rx).unwrap();
+            assert_eq!(v, MBOX_FULL | 3 << 24 | 0x6c6568, "per-mailbox IE {per_mailbox_ie}");
+            assert!(tcu.top0.irq(0));
+            assert_eq!(tcu.top0_read(INT_IR).unwrap() & 0xff01, 1 << 8, "FULL, not EMPTY");
+            assert!(tcu.top0_write(rx, 0));
+            assert_eq!(tcu.top0_read(rx), Some(MBOX_FULL | 2 << 24 | 0x6f6c));
+            assert!(tcu.top0_write(rx, 0));
+            assert_eq!(tcu.top0_read(rx), Some(0));
+            assert!(!tcu.top0.irq(0), "an empty mailbox does not raise FULL");
+            assert_eq!(tcu.top0_read(INT_IR).unwrap() & 0xff01, 1, "EMPTY");
+            // the doorbell bank and dimensioning are not the TCU's
+            assert_eq!(tcu.top0_read(DIMENSIONING), None);
+            assert_eq!(tcu.top0_read(0x50000), None);
         }
-        // nothing is posted until the consumer enables its FULL interrupt
-        assert_eq!(tcu.top0_read(rx), Some(0));
-        assert!(tcu.top0_write(rx + FULL_INT_IE, 1));
-        assert!(tcu.top0_write(INT_IE, 1 << (8 + RX_MAILBOX)));
-        let v = tcu.top0_read(rx).unwrap();
-        assert_eq!(v, MBOX_FULL | 3 << 24 | 0x6c6568);
-        assert!(tcu.top0.irq(0));
-        assert_eq!(tcu.top0_read(INT_IR), Some(1 << 8));
-        assert!(tcu.top0_write(rx, 0));
-        assert_eq!(tcu.top0_read(rx), Some(MBOX_FULL | 2 << 24 | 0x6f6c));
-        assert!(tcu.top0_write(rx, 0));
-        assert_eq!(tcu.top0_read(rx), Some(0));
-        assert!(!tcu.top0.irq(0));
-        // the doorbell bank and dimensioning are not the TCU's
-        assert_eq!(tcu.top0_read(DIMENSIONING), None);
-        assert_eq!(tcu.top0_read(0x50000), None);
     }
 }

@@ -112,6 +112,14 @@ interrupts 1–4 on SPIs 133–136) and TOP0's shared mailboxes and shared inter
 mailbox 1; the firmware side takes each at once and clears the mailbox. Typed bytes go back three at
 a time on TOP0 shared mailbox 0, as the guest empties it.
 
+Both HSP drivers work: mainline's Tegra234 entry enables interrupts only through the shared
+`HSP_INT_IE` registers and never writes the mailboxes' own enables, which come out of reset set;
+NVIDIA's 5.15 kernel sets those too (FULL for its receive mailbox, EMPTY off for its transmit one).
+
+TOP0's HSP node (`hsp@3c00000`) is in the device tree on every boot, with or without `--bpmp`.
+Without BPMP its doorbells have no peer: Linux's `tegra-hsp` probes and registers doorbell
+channels, and a driver that rings one waits for an answer that never comes.
+
 TCU output reaches the same host console as the SBSA UART's (`ttyAMA0`), so the terminal and
 `--script`'s `wait-serial`/`serial` work with either. Input goes to the TCU when the last serial
 `console=` on the kernel command line is `ttyTCU…`, else to the SBSA UART. Without `earlycon` the
@@ -119,8 +127,9 @@ kernel log appears once the TCU driver registers (about 0.4 s into boot), from t
 
 ## PMC scratch registers
 
-The PMC's scratch window (`0x0c390000`, 64 KiB) is modelled as retention registers, all zero at
-power-on. NVIDIA's `nvbootctrl` maps it through `/dev/mem`: SCRATCH `0x3cc` holds the bootloader
+The PMC's scratch window (`0x0c390000`, 64 KiB) is modelled as plain registers, all zero at
+power-on. Unlike the board's retention registers they are also zero again after a guest reboot:
+the emulator builds a new machine for it. Nothing in the emulator acts on their values. NVIDIA's `nvbootctrl` maps it through `/dev/mem`: SCRATCH `0x3cc` holds the bootloader
 slots' status, `0x3a4`/`0x3a8` the rootfs A/B state (`nvbootctrl verify` clears `0x3a8`). Without it
 `nv-l4t-bootloader-config.service` died with a bus error. The rest of the PMC is not modelled.
 
