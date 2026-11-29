@@ -341,4 +341,19 @@ impl Mailbox {
         for v in f.palette.iter_mut() { *v = r.u32()?; }
         Ok(())
     }
+    /// The state a guest sets through the firmware that `save_state` leaves out: the clock
+    /// rates and the GPIO expander. Boards whose snapshots carry it call these (the Pi 3: the
+    /// pixel valve's rate follows the pixel clock, which the guest sets once); the Pi 4's
+    /// snapshot layout does not include it.
+    pub fn save_firmware_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("mbox-fw-v1");
+        for &r in &self.rates { w.u32(r); }
+        w.u8(self.exp_gpio_out); w.u8(self.exp_gpio_in); w.u8(self.exp_gpio_dir);
+    }
+    pub fn load_firmware_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("mbox-fw-v1")?;
+        for x in self.rates.iter_mut() { *x = r.u32()?; }
+        self.exp_gpio_out = r.u8()?; self.exp_gpio_in = r.u8()?; self.exp_gpio_dir = r.u8()?;
+        Ok(())
+    }
 }

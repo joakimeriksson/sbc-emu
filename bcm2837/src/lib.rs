@@ -12,6 +12,8 @@ pub mod machine;
 pub(crate) mod mt;
 pub mod periph;
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 mod v3d_tests;
 
 pub use machine::{CoreState, Machine, Stop};

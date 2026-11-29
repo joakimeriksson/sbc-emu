@@ -7,7 +7,10 @@
 #   sbc-emu run --board pi3b --sd cache/os/raspios-lite.img --audio-out out/rpi3-hdmi.wav \
 #       --script scripts/rpi3-hdmi.txt --timeout 900
 # Screenshots go to out/; after the logins a snapshot (out/rpi3-hdmi.snap) to resume from with
-# --restore (the same options, --display kms).
+# --restore (the same options, --display kms). The first check after it, page flips at 1080p
+# without a mode change, also checks that a restore keeps the pixel clock the driver set.
+# The script does not check the tone: that is done on the host, on the WAV (440 Hz, 3 s per
+# channel, 48 kHz).
 wait-serial raspberrypi login:
 # the wizard's blue screen on HDMI (it starts a while after the serial login prompt)
 wait-pixel 10 700 0000aa
@@ -46,10 +49,13 @@ wait-serial DRM_modes 1920x1080 1280x720 1024x768
 serial sudo dmesg | grep --color=never -iE 'vc4|hdmi|drm' | grep --color=never -viE 'firmware|v3d' | head -12\r
 serial kmsprint | head -8; echo KMSPRINT_$((2))\r
 wait-serial KMSPRINT_2
-# page flips at the mode's rate: 1024x768 at 60 Hz (65 MHz pixel clock), then 1920x1080 at 60 Hz
-serial sudo kmstest -r 1024x768 --flip=200 2>&1 | grep --color=never -E 'fps|1024x768' | tail -3; echo FLIP_$((3))\r
+# page flips at the mode's rate: 1920x1080 at 60 Hz (the console's mode: no new pixel clock),
+# then 1024x768 at 60 Hz (65 MHz pixel clock)
+serial sudo kmstest --flip=200 2>&1 | grep --color=never -E 'fps|1920x1080' | tail -3; echo FLIP_$((3))\r
+wait-serial fps 60.0
 wait-serial FLIP_3
-serial sudo kmstest --flip=200 2>&1 | grep --color=never -E 'fps|1920x1080' | tail -3; echo FLIP_$((4))\r
+serial sudo kmstest -r 1024x768 --flip=200 2>&1 | grep --color=never -E 'fps|1024x768' | tail -3; echo FLIP_$((4))\r
+wait-serial fps 60.0
 wait-serial FLIP_4
 # YUV planes, scaled: kmstest's pattern as a 320x240 NV12 (then YUV420, three planes) frame buffer
 # on a 768x576 plane at (128, 96) of a 1024x768 mode; its blue top and red bottom bars on screen
