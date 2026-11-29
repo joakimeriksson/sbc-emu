@@ -81,6 +81,8 @@ fn execute(args: &[String]) -> Result<(), String> {
         &[
             "--usb-drive",
             "--camera-source",
+            "--net",
+            "--hostfwd",
             "--smp",
             "--rover-uart",
             "--uart-driver",
@@ -117,6 +119,36 @@ fn execute(args: &[String]) -> Result<(), String> {
         Some("on") => true,
         Some(_) => return Err("--bpmp expects on or off".into()),
     };
+    // --net nat|local plugs in a USB Ethernet adapter (none by default: the board's own Ethernet
+    // is not modelled); --hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT, repeatable, needs nat
+    let net = match crate::arg(args, "--net") {
+        None | Some("none") => None,
+        Some("nat") => Some(true),
+        Some("local") => Some(false),
+        Some(_) => return Err("--net expects nat, local or none".into()),
+    };
+    let forwards = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--hostfwd")
+        .map(|(i, _)| {
+            let spec = args.get(i + 1).map_or("", String::as_str);
+            crate::parse_hostfwd(spec).ok_or(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !forwards.is_empty() && net != Some(true) {
+        return Err("--hostfwd needs --net nat".into());
+    }
+    // The ports are bound once for the whole run and each machine gets a clone: on a guest reboot
+    // the serial runner builds the new machine while the old one still holds them.
+    let forwards = forwards
+        .into_iter()
+        .map(|(host, guest)| {
+            let listener = std::net::TcpListener::bind(host).map_err(|e| format!("--hostfwd {host}: {e}"))?;
+            eprintln!("[{TAG}] forwarding {host} -> guest port {guest}");
+            Ok((listener, guest))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let ram = serial_board::ram_bytes(args, 4096)?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
     let kernel = read(crate::arg(args, "--kernel").ok_or("expected --kernel IMAGE")?)?;
@@ -150,6 +182,13 @@ fn execute(args: &[String]) -> Result<(), String> {
                 machine.attach_camera(emu_core::usb::Camera::with_source(crate::camera::start(spec)?));
             } else if args.iter().any(|a| a == "--camera") {
                 machine.attach_camera(emu_core::usb::Camera::new());
+            }
+            if let Some(nat) = net {
+                machine.connect_usb_network(nat, std::env::var_os("SBC_NET_LOG").is_some());
+            }
+            for (listener, guest) in &forwards {
+                let listener = listener.try_clone().map_err(|e| format!("--hostfwd: {e}"))?;
+                machine.forward_tcp(listener, *guest).map_err(|e| format!("--hostfwd: {e}"))?;
             }
             let jit = machine.set_jit(!no_jit);
             if !announced.replace(true) {
