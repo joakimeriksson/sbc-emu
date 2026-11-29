@@ -1,6 +1,8 @@
 //! Tegra234 direct-boot machine for early Linux bring-up.
 pub mod boot;
 mod bpmp;
+mod ccplex;
+mod fan;
 pub mod gpu;
 mod host1x;
 mod hsp;
@@ -9,6 +11,7 @@ mod mss_nvlink;
 mod pcie;
 #[cfg(not(target_arch = "wasm32"))]
 mod mt;
+mod power;
 mod uart;
 
 use arm_a64::{Cpu, CpuProfile};
@@ -63,6 +66,8 @@ struct Soc {
     mss_nvlink: mss_nvlink::MssNvlink,
     gpu_node: bool,
     firmware: Option<Firmware>,
+    /// thermal sensors, power monitor, fan and CPU clocks (with the BPMP; `power.rs`)
+    power: Option<power::Power>,
     xhci: Option<peripherals::xhci::Xhci>,
     usb: emu_core::usb::Devices,
     /// the network behind the USB Ethernet adapter, and when it is next polled
@@ -104,6 +109,11 @@ impl Soc {
             value
         } else if let Some(value) = self.mss_nvlink.read(addr) {
             value
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            // only the I²C controller has an interrupt (the CPU clocks' activity counters, read
+            // in a loop by cpufreq, do not need the devices serviced)
+            self.interrupts_changed |= power::Power::i2c_contains(addr);
+            power.read(addr, self.now)
         } else if let Some(xhci) = self.xhci.as_mut().filter(|_| (XHCI..XHCI + XHCI_SIZE).contains(&addr)) {
             self.interrupts_changed = true;
             xhci.read(addr - XHCI)
@@ -151,8 +161,15 @@ impl Soc {
         } else if addr == uart::FIXTURE_RESET && self.uarta.high_speed() && self.firmware.is_none()
         {
             self.uarta.set_reset(value & 1 != 0);
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            power.write(addr, value, self.now);
         } else if (hsp::BASE..hsp::BASE + hsp::SIZE).contains(&addr) {
             let firmware = self.firmware.as_mut().ok_or(Fault::Unmapped)?;
+            if let Some(power) = self.power.as_mut() {
+                // the firmware reads its sensors
+                power.advance(self.now);
+                firmware.bpmp.temps = power.temps();
+            }
             if firmware.hsp.write(addr - hsp::BASE, value)
                 && firmware.bpmp.service(&mut self.uarta, &mut self.gpu)
             {
@@ -199,6 +216,10 @@ impl Soc {
             pcie.tick(now, &mut self.ram);
             self.gic.set_line((pcie::MSI_SPI + 32) as usize, pcie.msi_irq());
             self.gic.set_line((pcie::INTR_SPI + 32) as usize, pcie.intx_irq());
+        }
+        if let Some(power) = self.power.as_mut() {
+            power.advance(now);
+            self.gic.set_line((power::I2C2_SPI + 32) as usize, power.i2c_irq());
         }
         if let Some(xhci) = self.xhci.as_mut() {
             let mut dma = peripherals::dma::Dma { ram: &mut self.ram, base: RAM_BASE };
@@ -437,6 +458,7 @@ impl Machine {
             mss_nvlink: Default::default(),
             gpu_node: false,
             firmware: None,
+            power: None,
             xhci: None,
             usb: Default::default(),
             net: None,
@@ -484,6 +506,8 @@ impl Machine {
 
     pub fn enable_bpmp(&mut self) {
         self.soc.firmware.get_or_insert_with(Firmware::default);
+        let cores = self.cpus.len();
+        self.soc.power.get_or_insert_with(|| power::Power::new(cores));
     }
 
     pub fn enable_gpu(&mut self) {
@@ -726,7 +750,18 @@ impl Machine {
             .min()
     }
 
+    /// Tell the power model which cores are executing from now on (it accounts each core's
+    /// executing time between the changes).
+    fn note_states(&mut self) {
+        if let Some(power) = self.soc.power.as_mut() {
+            let busy = self.state.iter().enumerate().filter(|(_, s)| **s == CoreState::Running);
+            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core), self.now);
+        }
+    }
+
     fn update_interrupts(&mut self) {
+        // (a core that went to sleep since the last call did so in the meantime, at the latest now)
+        self.note_states();
         self.soc.service(self.now);
         for (core, (cpu, state)) in self.cpus.iter_mut().zip(&mut self.state).enumerate() {
             if *state == CoreState::Off {
@@ -748,6 +783,7 @@ impl Machine {
                 *state = CoreState::Running;
             }
         }
+        self.note_states();
         self.soc.interrupts_changed = false;
     }
 
@@ -1396,6 +1432,26 @@ mod tests {
 
     /// Six cores add 100,000 each to one counter with LDXR/STXR (interpreted and compiled), then
     /// sleep; no increment is lost. With `--threads multi` they run on their own host threads.
+    #[test]
+    fn only_the_power_blocks_i2c_asks_for_a_service() {
+        let mut machine = Machine::new(256 << 20, 6).unwrap();
+        machine.enable_bpmp();
+        let soc = &mut machine.soc;
+        // cpufreq polls a core's activity counters in a loop; the fan has no interrupt
+        for addr in [ccplex::BASE + 0x3_9000, fan::PWM_BASE, fan::TACH_BASE] {
+            soc.interrupts_changed = false;
+            soc.device_read(addr).unwrap();
+            assert!(!soc.interrupts_changed, "read {addr:#x}");
+        }
+        // the I²C controller's interrupt changes with its register reads (clearing its status)
+        // and writes (a packet completes on its last TX FIFO write; every write asks for one)
+        soc.device_read(power::I2C2 + 0x68).unwrap();
+        assert!(soc.interrupts_changed);
+        soc.interrupts_changed = false;
+        soc.device_write(power::I2C2 + 0x50, 0).unwrap();
+        assert!(soc.interrupts_changed);
+    }
+
     #[test]
     fn six_cores_count_with_exclusives() {
         for multi in [false, true] {
