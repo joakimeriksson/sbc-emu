@@ -47,8 +47,12 @@ pub struct Power {
     /// the rails' power (W): VDD_IN, VDD_CPU_GPU_CV, VDD_SOC
     rails: [f64; 3],
     since: u64,
-    /// the cores that are executing (not asleep), for the next interval
-    busy: u8,
+    /// each core's time executing (not asleep in WFI, not off) since `since` (ns), and since
+    /// when it has been executing, if it is
+    awake_ns: Vec<u64>,
+    awake_since: Vec<Option<u64>>,
+    /// each core's executing fraction of the last interval
+    busy: Vec<f64>,
     /// the physical core ids of the cores (for their clocks)
     ids: Vec<usize>,
 }
@@ -65,16 +69,31 @@ impl Power {
             die: [AMBIENT_C; bpmp::THERMAL_ZONES],
             rails: [0.0; 3],
             since: 0,
-            busy: 1,
+            awake_ns: vec![0; cores],
+            awake_since: (0..cores).map(|core| (core == 0).then_some(0)).collect(),
+            busy: (0..cores).map(|core| f64::from(u8::from(core == 0))).collect(),
             ids: crate::AFFINITIES[..cores].iter().map(|&a| crate::ccplex::id(a)).collect(),
         };
         power.update_rails();
         power
     }
 
-    /// Which cores are executing from now on (bit per core).
-    pub fn set_busy(&mut self, busy: u8) {
-        self.busy = busy;
+    /// Which cores are executing (bit per core) from `now` on. The machine reports its cores'
+    /// states when they change (WFI, a wake-up, CPU_ON and off) and whenever it services the
+    /// devices; each core's executing time is accumulated, so the model sees how much of an
+    /// interval a core ran, not only whether it ran when sampled.
+    pub fn set_busy(&mut self, busy: u8, now: u64) {
+        for core in 0..self.awake_since.len() {
+            let awake = busy & 1 << core != 0;
+            match (self.awake_since[core], awake) {
+                (None, true) => self.awake_since[core] = Some(now.max(self.since)),
+                (Some(from), false) => {
+                    self.awake_ns[core] += now.saturating_sub(from);
+                    self.awake_since[core] = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The model at `now` (ns).
@@ -82,7 +101,16 @@ impl Power {
         if now < self.since + 1_000_000 {
             return;
         }
-        let dt = (now - self.since) as f64 / 1e9;
+        let interval = now - self.since;
+        let dt = interval as f64 / 1e9;
+        for core in 0..self.busy.len() {
+            let mut awake = std::mem::take(&mut self.awake_ns[core]);
+            if let Some(from) = &mut self.awake_since[core] {
+                awake += now.saturating_sub(*from);
+                *from = now;
+            }
+            self.busy[core] = (awake as f64 / interval as f64).min(1.0);
+        }
         self.since = now;
         self.fan.advance(now);
         self.update_rails();
@@ -90,7 +118,7 @@ impl Power {
         let r = R_STILL - (R_STILL - R_FAN) * (self.fan.rpm / crate::fan::MAX_RPM).min(1.0);
         self.heatsink += (AMBIENT_C + input * r - self.heatsink) * (1.0 - (-dt / HEATSINK_TAU_S).exp());
         let cpu = self.cpu_watts();
-        let busy = f64::from(self.busy.count_ones()) / self.ids.len() as f64;
+        let busy = self.load();
         // each zone's rise over the heatsink: the CPU's with its rail, the rest a little
         let rise = [2.0 + 2.5 * cpu, 1.2, 0.0, 0.0, 0.0, 1.6 + busy, 0.9 + 0.5 * busy, 1.3 + 0.5 * busy, 0.0];
         let k = 1.0 - (-dt / DIE_TAU_S).exp();
@@ -117,13 +145,19 @@ impl Power {
             .enumerate()
             .map(|(core, &id)| {
                 let f = self.ccplex.khz(id) as f64 / max;
-                if self.busy & 1 << core != 0 { 0.45 * f * f } else { 0.02 * f }
+                let busy = self.busy[core];
+                busy * 0.45 * f * f + (1.0 - busy) * 0.02 * f
             })
             .sum::<f64>()
     }
 
+    /// The cores' average executing fraction over the last interval.
+    fn load(&self) -> f64 {
+        self.busy.iter().sum::<f64>() / self.busy.len() as f64
+    }
+
     fn update_rails(&mut self) {
-        let busy = f64::from(self.busy.count_ones()) / self.ids.len() as f64;
+        let busy = self.load();
         // CPU, GPU (idle) and CV
         let cpu_gpu_cv = self.cpu_watts() + 0.15;
         let soc = 1.1 + 0.15 * busy;
@@ -169,7 +203,12 @@ impl Power {
         (crate::ccplex::BASE..crate::ccplex::BASE + crate::ccplex::SIZE).contains(&addr)
             || (crate::fan::PWM_BASE..crate::fan::PWM_BASE + crate::fan::PWM_SIZE).contains(&addr)
             || (crate::fan::TACH_BASE..crate::fan::TACH_BASE + crate::fan::TACH_SIZE).contains(&addr)
-            || (I2C2..I2C2 + peripherals::tegra_i2c::SIZE).contains(&addr)
+            || Self::i2c_contains(addr)
+    }
+
+    /// The I²C controller's registers (the one device here with an interrupt).
+    pub fn i2c_contains(addr: u64) -> bool {
+        (I2C2..I2C2 + peripherals::tegra_i2c::SIZE).contains(&addr)
     }
 
     pub fn read(&mut self, addr: u64, now: u64) -> u32 {
@@ -221,12 +260,12 @@ mod tests {
     #[test]
     fn load_heats_the_cpu_and_the_fan_cools_it() {
         let mut p = Power::new(6);
-        p.set_busy(0);
+        p.set_busy(0, 0);
         run(&mut p, 0, 300 * S);
         let idle = p.temps()[0].unwrap();
         let idle_watts = p.input_watts();
         assert!((2.5..4.0).contains(&idle_watts), "{idle_watts}");
-        p.set_busy(0x3f);
+        p.set_busy(0x3f, 300 * S);
         run(&mut p, 300 * S, 600 * S);
         let busy = p.temps()[0].unwrap();
         assert!(p.input_watts() > idle_watts + 2.0);
@@ -244,9 +283,35 @@ mod tests {
     }
 
     #[test]
+    fn brief_wakeups_count_as_idle() {
+        // At idle a core wakes for 20 µs every millisecond (a tick, a register poll), and the
+        // devices are serviced while it is awake: the model sees it executing 2 % of the time,
+        // not all of it.
+        let mut asleep = Power::new(6);
+        asleep.set_busy(0, 0);
+        let mut ticking = Power::new(6);
+        ticking.set_busy(0, 0);
+        let mut t = 0;
+        while t < 60 * S {
+            t += 1_000_000;
+            asleep.advance(t);
+            ticking.set_busy(1, t);
+            ticking.advance(t + 10_000);
+            ticking.set_busy(0, t + 20_000);
+        }
+        let (floor, idle) = (asleep.input_watts(), ticking.input_watts());
+        assert!(idle - floor < 0.02, "{floor} W asleep, {idle} W ticking");
+        assert!((2.5..3.5).contains(&idle), "{idle}");
+        // a core that runs through the interval is busy, wherever the samples fall
+        ticking.set_busy(1, t);
+        ticking.advance(t + 2 * S);
+        assert!(ticking.busy[0] > 0.99 && ticking.input_watts() > idle + 0.4, "{}", ticking.input_watts());
+    }
+
+    #[test]
     fn the_ina3221_reports_the_rails() {
         let mut p = Power::new(6);
-        p.set_busy(0x3f);
+        p.set_busy(0x3f, 0);
         run(&mut p, 0, 10 * S);
         let ina = p.i2c.device_mut(INA3221_ADDRESS).unwrap();
         let mut reg = |r: u8| {
