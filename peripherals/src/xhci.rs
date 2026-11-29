@@ -153,6 +153,9 @@ const MAX_SEGMENTS: u32 = 16;
 
 /// Events kept while the driver's ring is full.
 const MAX_PENDING: usize = 4096;
+/// Internal: an event that asserts no interrupt (its TRB's BEI). Bit 9 of a Transfer Event's
+/// control word is reserved, and `put` clears it before the event reaches the ring.
+const EV_BEI: u32 = 1 << 9;
 
 #[derive(Clone, Copy)]
 struct Trb { addr: u64, param: u64, status: u32, control: u32 }
@@ -164,6 +167,9 @@ impl Trb {
     fn ioc(&self) -> bool { self.control & (1 << 5) != 0 }
     fn isp(&self) -> bool { self.control & (1 << 2) != 0 }
     fn idt(&self) -> bool { self.control & (1 << 6) != 0 }
+    /// Block Event Interrupt: its event goes on the ring without interrupting (Normal, Isoch
+    /// and Event Data TRBs; Linux sets it on every TD of an isochronous URB but the last).
+    fn bei(&self) -> bool { self.control & (1 << 9) != 0 && matches!(self.ty(), T_NORMAL | T_ISOCH | T_EVENT_DATA) }
     fn len(&self) -> usize { (self.status & 0x1ffff) as usize }
     fn slot(&self) -> usize { (self.control >> 24) as usize }
 }
@@ -477,6 +483,7 @@ impl Xhci {
 
     fn put(&mut self, ram: &mut Dma, param: u64, status: u32, control: u32) {
         if self.erstsz == 0 { return; }
+        let (bei, control) = (control & EV_BEI != 0, control & !EV_BEI);
         let (base, size) = self.segment(ram, self.ev_seg);
         if size == 0 { return; }
         let a = base.wrapping_add(16 * self.ev_idx as u64);
@@ -490,6 +497,7 @@ impl Xhci {
             self.ev_seg += 1;
             if self.ev_seg >= self.erstsz { self.ev_seg = 0; self.ev_pcs = !self.ev_pcs; }
         }
+        if bei { return; } // on the ring; the next event that interrupts brings the driver to it
         self.usbsts |= STS_EINT;
         if self.erdp & 8 == 0 { self.erdp |= 8; self.iman |= 1; }
     }
@@ -690,7 +698,8 @@ impl Xhci {
         let ev = |x: &mut Self, ram: &mut Dma, t: &Trb, cc: u32, residue: usize| {
             let ed = if t.ty() == T_EVENT_DATA { 1 << 2 } else { 0 };
             let param = t.addr;
-            x.post(ram, if ed != 0 { t.param } else { param }, cc << 24 | residue as u32 & 0xff_ffff, T_TRANSFER_EV << 10 | (dci as u32) << 16 | (slot as u32) << 24 | ed);
+            let bei = if t.bei() { EV_BEI } else { 0 };
+            x.post(ram, if ed != 0 { t.param } else { param }, cc << 24 | residue as u32 & 0xff_ffff, T_TRANSFER_EV << 10 | (dci as u32) << 16 | (slot as u32) << 24 | ed | bei);
         };
         let buf_len = |t: &Trb| if matches!(t.ty(), T_NORMAL | T_DATA | T_ISOCH) { t.len() } else { 0 };
         let gather = |ram: &Dma, ts: &[Trb]| -> Vec<u8> {
@@ -927,7 +936,8 @@ mod tests {
     }
     /// An isochronous OUT endpoint (a USB sound card's speaker): one TD a service interval of
     /// virtual time from the doorbell on, a transfer event each, and a ring that runs dry stops
-    /// the schedule until the next doorbell.
+    /// the schedule until the next doorbell. The first two TDs carry BEI, as Linux sets it on
+    /// all TDs of an isochronous URB but the last: their events interrupt nobody.
     #[test]
     fn isochronous_tds_run_one_per_interval() {
         let (mut ram, mut devs) = (vec![0u8; 0x10000], Devices { audio: Some(emu_core::usb::Audio::new()), ..Default::default() });
@@ -960,27 +970,35 @@ mod tests {
         let a = devs.audio.as_mut().unwrap();
         assert!(a.setup([0, 9, 1, 0, 0, 0, 0, 0]) && a.setup([1, 11, 1, 0, 1, 0, 0, 0]));
         a.keep_output = true;
-        // three TDs of 48 stereo frames (1 ms at 48 kHz)
+        // the commands' interrupt handled: their events consumed
+        x.write(0x620, 3, &mut d, &mut devs);
+        let deq = x.enqueue_addr(&d) as u32;
+        x.write(0x638, deq | 8, &mut d, &mut devs);
+        assert!(!x.irq());
+        // three TDs of 48 stereo frames (1 ms at 48 kHz), BEI on all but the last
         for k in 0..3 {
             wr64(&mut d, ring + 16 * k, buf);
             wr32(&mut d, ring + 16 * k + 8, 192);
-            wr32(&mut d, ring + 16 * k + 12, T_ISOCH << 10 | 1 << 5 | 1);
+            wr32(&mut d, ring + 16 * k + 12, T_ISOCH << 10 | if k < 2 { 1 << 9 } else { 0 } | 1 << 5 | 1);
         }
         x.tick(10_000_000, &mut d, &mut devs);
         x.write(DB + 4, 2, &mut d, &mut devs);
         assert_eq!(devs.audio.as_ref().unwrap().played, 0, "a TD waits for its interval");
         x.tick(10_000_000, &mut d, &mut devs);
         assert_eq!(devs.audio.as_ref().unwrap().played, 48);
+        assert!(!x.irq(), "BEI: the first TD's event does not interrupt");
         assert_eq!(x.next_event(&devs), Some(11_000_000));
         x.tick(10_900_000, &mut d, &mut devs);
         assert_eq!(devs.audio.as_ref().unwrap().played, 48);
         x.tick(13_500_000, &mut d, &mut devs);
         assert_eq!(devs.audio.as_ref().unwrap().played, 144);
+        assert!(x.irq(), "the last TD's event interrupts");
         // the ring ran dry: nothing is due until the next doorbell
         assert_eq!(x.next_event(&devs), None);
         let events = (0..64).map(|k| (rd64(&d, EVENTS + 16 * k), rd32(&d, EVENTS + 16 * k + 8), rd32(&d, EVENTS + 16 * k + 12)))
             .filter(|e| e.2 & 1 == 1 && (e.2 >> 10) & 0x3f == T_TRANSFER_EV).collect::<Vec<_>>();
         assert_eq!(events.iter().map(|e| (e.0, e.1 >> 24, (e.2 >> 16) & 0x1f)).collect::<Vec<_>>(), [(ring, 1, 2), (ring + 16, 1, 2), (ring + 32, 1, 2)]);
+        assert!(events.iter().all(|e| e.2 & EV_BEI == 0), "BEI does not reach the event ring");
         assert_eq!(devs.audio.as_mut().unwrap().take_output().1.len(), 288);
     }
 }

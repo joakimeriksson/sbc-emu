@@ -185,6 +185,7 @@ impl Encoder {
         let diff = q[0] - *pred;
         *pred = q[0];
         let (size, b) = category(diff);
+        debug_assert!(dc[size as usize].1 > 0, "no Huffman code for DC category {size}");
         bits.put(dc[size as usize].0 as u32, dc[size as usize].1 as u32);
         if size > 0 { bits.put(b, size); }
         let mut run = 0;
@@ -194,6 +195,7 @@ impl Encoder {
             while run > 15 { bits.put(ac[0xf0].0 as u32, ac[0xf0].1 as u32); run -= 16; }
             let (size, b) = category(v);
             let sym = (run << 4 | size) as usize;
+            debug_assert!(ac[sym].1 > 0, "no Huffman code for AC symbol {sym:#x}");
             bits.put(ac[sym].0 as u32, ac[sym].1 as u32);
             bits.put(b, size);
             run = 0;
@@ -209,9 +211,11 @@ impl Encoder {
         self.headers(w, h, &mut out);
         let mut bits = Bits { out, acc: 0, n: 0 };
         let mut pred = [0i32; 3];
-        // video range to JPEG's full range, level-shifted
-        let luma = |v: u8| (v as f32 - 16.0) * (255.0 / 219.0) - 128.0;
-        let chroma = |v: u8| (v as f32 - 128.0) * (255.0 / 224.0);
+        // video range to JPEG's full range, level-shifted; values outside the video range
+        // clamp to 8 bits (beyond them a DC difference or AC coefficient can need a category
+        // the baseline Huffman tables do not have, at high quality)
+        let luma = |v: u8| ((v as f32 - 16.0) * (255.0 / 219.0) - 128.0).clamp(-128.0, 127.0);
+        let chroma = |v: u8| ((v as f32 - 128.0) * (255.0 / 224.0)).clamp(-128.0, 127.0);
         let (mut y0, mut y1, mut cb, mut cr) = ([0f32; 64], [0f32; 64], [0f32; 64], [0f32; 64]);
         for my in (0..h).step_by(8) {
             for mx in (0..w).step_by(16) {
@@ -280,5 +284,16 @@ mod tests {
         let data = &j[sos..j.len() - 2];
         assert!(data.windows(2).all(|m| m[0] != 0xff || m[1] == 0));
         assert!(!data.is_empty() && data.len() < 64);
+    }
+
+    /// Full-range input at quality 100: 8-pixel stripes of Y=0 and Y=255 (outside the video
+    /// range) give each luma block a uniform value, and the DC difference between neighbours
+    /// would be category 12 unscaled. Every symbol must have a code (the debug assertions).
+    #[test]
+    fn full_range_input_at_quality_100() {
+        let (w, h) = (64, 16);
+        let yuyv: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| [if x / 8 % 2 == 0 { 0 } else { 255 }, if x / 16 % 2 == 0 { 0 } else { 255 }])).collect();
+        let j = Encoder::new(100).encode_yuyv(&yuyv, w, h);
+        assert_eq!(&j[j.len() - 2..], &[0xff, 0xd9]);
     }
 }

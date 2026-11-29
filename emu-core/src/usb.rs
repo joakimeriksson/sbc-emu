@@ -42,6 +42,9 @@ pub trait UsbDevice {
     fn bus_reset(&mut self) { *self.std() = Std::default(); }
     /// SET_INTERFACE: alternate setting `alt` of interface `iface`; false = STALL
     fn set_interface(&mut self, _iface: u8, _alt: u8) -> bool { true }
+    /// CLEAR_FEATURE(ENDPOINT_HALT) on endpoint `ep` (its address, direction bit included):
+    /// how a driver stops a bulk stream (uvcvideo's STREAMOFF with one alternate setting)
+    fn clear_halt(&mut self, _ep: u8) {}
 
     fn address(&mut self) -> u8 { self.std().address }
 
@@ -66,7 +69,8 @@ pub trait UsbDevice {
             (0x80, 8) => { let c = self.std().configured; vec![c as u8] }
             (0x80, 0) | (0x81, 0) | (0x82, 0) => vec![0, 0],
             (0x01, 11) => { if !self.set_interface(s[4], s[2]) { return false; } Vec::new() }
-            (0x00, 1) | (0x00, 3) | (0x02, 1) | (0x02, 3) => Vec::new(),
+            (0x02, 1) => { if value == 0 { self.clear_halt(s[4]); } Vec::new() } // ENDPOINT_HALT
+            (0x00, 1) | (0x00, 3) | (0x02, 3) => Vec::new(),
             _ => match self.class_setup(s) { Some(r) => r, None => return false },
         };
         self.std().pending_in = reply[..reply.len().min(len)].to_vec();
@@ -804,7 +808,6 @@ impl UsbDevice for Camera {
         let (cs, iface) = (s[3], s[4]);
         match (rt, req) {
             (0x81, 10) => Some(vec![0]), // GET_INTERFACE
-            (0x02, 1) => { self.stop(); Some(Vec::new()) } // CLEAR_FEATURE(ENDPOINT_HALT): stream stops
             (0xa1, r) if iface == 1 && (cs == 1 || cs == 2) => {
                 let (format, frame) = (self.probe[2], self.probe[3]);
                 let intervals = CAM_FORMATS[format as usize - 1][frame as usize - 1].2;
@@ -870,6 +873,9 @@ impl UsbDevice for Camera {
     }
     fn has_input(&self) -> bool { self.streaming && (self.poff < self.payload.len() || !self.frame.is_empty() || self.now >= self.next_frame) }
     fn bus_reset(&mut self) { self.st = Std::default(); self.stop(); }
+    /// CLEAR_FEATURE(ENDPOINT_HALT) on the video endpoint: the stream stops (uvcvideo's
+    /// STREAMOFF); the next commit starts it again.
+    fn clear_halt(&mut self, ep: u8) { if ep == 0x81 { self.stop(); } }
 }
 
 #[cfg(test)]
@@ -877,6 +883,28 @@ mod camera_tests {
     use super::*;
 
     fn setup(d: &mut Camera, s: [u8; 8]) -> Vec<u8> { assert!(d.setup(s)); d.control_in(4096) }
+
+    /// uvcvideo stops a bulk stream with CLEAR_FEATURE(ENDPOINT_HALT) on the video endpoint:
+    /// the camera stops (and has no input to poll for), and a commit starts it again.
+    #[test]
+    fn clear_halt_stops_the_stream() {
+        let mut d = Camera::new();
+        setup(&mut d, [0x00, 9, 1, 0, 0, 0, 0, 0]);
+        let commit = |d: &mut Camera| {
+            assert!(d.setup([0x21, 1, 0, 2, 1, 0, 34, 0]));
+            d.control_out(&[0, 0, 1, 1, 0x15, 0x16, 0x05, 0]);
+        };
+        commit(&mut d);
+        assert!(d.streaming && d.has_input());
+        // a halt cleared elsewhere (endpoint 0x02, or a device feature) leaves it streaming
+        setup(&mut d, [0x02, 1, 0, 0, 0x02, 0, 0, 0]);
+        setup(&mut d, [0x00, 1, 1, 0, 0, 0, 0, 0]);
+        assert!(d.streaming);
+        setup(&mut d, [0x02, 1, 0, 0, 0x81, 0, 0, 0]);
+        assert!(!d.streaming && !d.has_input(), "stopped");
+        commit(&mut d);
+        assert!(d.streaming);
+    }
 
     /// A camera with a source sends the source's picture, and the test pattern until one comes.
     #[test]
