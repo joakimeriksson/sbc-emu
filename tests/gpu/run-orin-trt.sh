@@ -18,6 +18,8 @@ emulator=${SBC_EMU:-target/release/sbc-emu}
 yolo=${SBC_TRT_YOLO:-$fixture/yolo}
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
+. tests/gpu/orin/fixture.sh
+check_orin_initramfs "$fixture/probe-initramfs.cpio.gz"
 for f in yolov8n.onnx input.bin input.scale reference.txt; do test -s "$yolo/$f"; done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -126,7 +128,7 @@ LD_LIBRARY_PATH="$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 scale=$(cat "$yolo/input.scale")
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
-    -e 's/nvmap nvgpu/nvmap nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
+    -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
     scripts/jetson-orin-nano-gpu-power.txt > "$work/trt.txt"
 # an interpreted kernel takes longer than nvgpu's channel watchdog allows
 cat >> "$work/trt.txt" <<EOF
@@ -137,7 +139,7 @@ wait-serial TRT_ STATUS=
 quit
 EOF
 
-"$emulator" run --board jetson-orin-nano-4gb --gpu on \
+"$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
     --kernel "$fixture/Image" --initrd "$work/initramfs.cpio" \
     --script "$work/trt.txt" --timeout "${SBC_TRT_TIMEOUT:-7200}" > "$work/boot.log" 2>&1 || true
 cp "$work/boot.log" "$fixture/trt-boot.log"

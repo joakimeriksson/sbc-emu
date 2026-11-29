@@ -132,7 +132,8 @@ impl Cpu {
             REVIDR_EL1 => 0,
             // EL0 AArch64 and AArch32 (32-bit programs, see aarch32.rs), EL1..EL3 AArch64 only,
             // FP and AdvSIMD implemented, no GIC system registers
-            ID_AA64PFR0_EL1 => 0x1112 | if self.profile.gic_sysregs { 1 << 24 } else { 0 },
+            ID_AA64PFR0_EL1 => 0x1112 | if self.profile.gic_sysregs { 1 << 24 } else { 0 }
+                | if self.profile.csv3 { 1 << 60 } else { 0 },
             ID_AA64DFR0_EL1 => 0x0000_0006,
             // no AES/SHA/CRC32/atomics
             // CRC32 (as the Pi 4's Cortex-A72; no crypto extension on the BCM2711)
