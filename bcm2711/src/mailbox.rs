@@ -53,13 +53,20 @@ pub struct Mailbox {
     pub exp_gpio_in: u8,
     exp_gpio_dir: u8,
     /// the board's firmware runs VCHIQ (the Pi 3 machine models its services): `VCHIQ_INIT`
-    /// is accepted and its slot memory's bus address left in `vchiq_init` for the machine
+    /// is answered with success and its slot memory's bus address left in `vchiq_init` for the
+    /// machine, which takes the answer back with `vchiq_refuse` if the memory is not a slot
+    /// zero it understands (before the guest can read the reply)
     pub vchiq: bool,
     pub vchiq_init: Option<u32>,
+    /// where the last `VCHIQ_INIT`'s answer went in RAM
+    vchiq_answer: Option<usize>,
 }
 
 /// The firmware clocks the Pi 4's firmware lists: ARM (cpufreq: one operating point, 1.5 GHz),
 /// core (the HVS), V3D, M2MC (HDMI state machine), pixel-BVB (HDMI), and the audio clock.
+/// The property tag `VCHIQ_INIT`.
+const VCHIQ_INIT: u32 = 0x0004_8010;
+
 pub const PI4_CLOCKS: &[u32] = &[3, 4, 5, 13, 14, AUDIO_CLK];
 
 impl Mailbox {
@@ -71,7 +78,7 @@ impl Mailbox {
             revision: BOARD_REVISION,
             clocks: PI4_CLOCKS,
             exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0,
-            vchiq: false, vchiq_init: None,
+            vchiq: false, vchiq_init: None, vchiq_answer: None,
             rd: VecDeque::new(),
             cfg: 0,
             fb: Framebuffer { base: fb_base, max_size: fb_max, allocated: false, width, height, vwidth: width, vheight: height,
@@ -107,6 +114,12 @@ impl Mailbox {
         }
     }
 
+    /// Turn the last `VCHIQ_INIT`'s success into a failure: a non-zero answer (the bus address
+    /// back), which Linux's `vchiq_platform_init` takes as `-ENXIO`.
+    pub fn vchiq_refuse(&mut self, ram: &mut [u8], bus: u32) {
+        if let Some(b) = self.vchiq_answer.take().and_then(|a| ram.get_mut(a..a + 4)) { b.copy_from_slice(&bus.max(1).to_le_bytes()); }
+    }
+
     /// Allocate the framebuffer as the firmware does before Linux starts.
     pub fn firmware_alloc(&mut self) { self.fb.allocated = true; }
 
@@ -124,6 +137,7 @@ impl Mailbox {
             let vals = p + 12;
             let mut v: Vec<u32> = (0..buflen / 4).map(|k| rd(ram, vals + 4 * k)).collect();
             let resp = self.tag(tag, &mut v);
+            if tag == VCHIQ_INIT && resp.is_some() { self.vchiq_answer = Some(vals); }
             match resp {
                 Some(n) => {
                     for (k, x) in v.iter().enumerate().take(buflen / 4) { wr(ram, vals + 4 * k, *x); }
@@ -243,7 +257,7 @@ impl Mailbox {
             0x0003_0020 => set(v, &[arg(v, 0), 0]), // GET_DMA? -> none
             0x0006_0001 => set(v, &[0x7f35]), // DMA channel mask (firmware default)
             // VCHIQ_INIT: the slots' bus address; 0 back is success
-            0x0004_8010 if self.vchiq => { self.vchiq_init = Some(arg(v, 0)); set(v, &[0]) }
+            VCHIQ_INIT if self.vchiq => { self.vchiq_init = Some(arg(v, 0)); set(v, &[0]) }
             _ => return None,
         })
     }
@@ -343,5 +357,31 @@ impl Mailbox {
         f.rgb = r.bool()?; f.blank = r.bool()?;
         for v in f.palette.iter_mut() { *v = r.u32()?; }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(ram: &[u8], a: usize) -> u32 { u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()) }
+    fn w(ram: &mut [u8], a: usize, v: u32) { ram[a..a + 4].copy_from_slice(&v.to_le_bytes()); }
+
+    /// `VCHIQ_INIT` answers 0 (success) unless the machine takes it back: then the bus address,
+    /// which Linux treats as failure.
+    #[test]
+    fn vchiq_init_answer() {
+        for refuse in [false, true] {
+            let mut m = Mailbox::new(0x10_0000, 0x10_0000, 64, 64);
+            m.vchiq = true;
+            let mut ram = vec![0u8; 1 << 20];
+            let buf = 0x1000;
+            for (k, v) in [32, 0, VCHIQ_INIT, 4, 0, 0xc010_0000, 0].into_iter().enumerate() { w(&mut ram, buf + 4 * k, v); }
+            m.write(0x20, buf as u32 | 8, &mut ram);
+            assert_eq!(m.vchiq_init.take(), Some(0xc010_0000));
+            if refuse { m.vchiq_refuse(&mut ram, 0xc010_0000); }
+            assert_eq!(r(&ram, buf + 4), 0x8000_0000);
+            assert_eq!(r(&ram, buf + 20), if refuse { 0xc010_0000 } else { 0 });
+        }
     }
 }

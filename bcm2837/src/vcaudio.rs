@@ -42,6 +42,9 @@ struct Stream {
     draining: bool,
     /// bytes of the current WRITE still to come in DATA messages
     expect: u32,
+    /// the start of a frame split between two messages (`snd-bcm2835` cuts a write into
+    /// 4000-byte messages, which a frame of 3, 5, 6 or 7 channels does not divide)
+    partial: Vec<u8>,
     /// sample frames waiting to play, as 16-bit stereo
     fifo: VecDeque<[i16; 2]>,
     /// the writes behind them: (bytes, frames not yet played, cookies)
@@ -56,9 +59,17 @@ struct Stream {
 impl Stream {
     fn frame_bytes(&self) -> u32 { (self.channels.max(1) * (self.bits.max(8) / 8)).max(1) }
 
-    /// Convert sample data to stereo frames.
+    /// Convert sample data to stereo frames; a frame's bytes may come in two pieces.
     fn take(&mut self, d: &[u8]) {
         let fb = self.frame_bytes() as usize;
+        let joined;
+        let d = if self.partial.is_empty() { d } else {
+            joined = [std::mem::take(&mut self.partial).as_slice(), d].concat();
+            &joined[..]
+        };
+        let whole = d.len() / fb * fb;
+        self.partial = d[whole..].to_vec();
+        let d = &d[..whole];
         let bps = (self.bits.max(8) / 8) as usize;
         let gain = if self.volume >= 26214 { 0.0 } else { 10f64.powf(-(self.volume as f64) / 256.0 / 20.0) };
         let sample = |c: &[u8]| -> f64 {
@@ -120,6 +131,7 @@ impl Audio {
         match w(0) {
             CONFIG => {
                 (s.channels, s.rate, s.bits) = (w(1).clamp(1, 8), w(2).clamp(8_000, 192_000), w(3));
+                s.partial.clear();
                 let ok = matches!(s.bits, 8 | 16 | 24 | 32);
                 out.data(port, msg(RESULT, &[if ok { 0 } else { u32::MAX }]));
             }
@@ -133,6 +145,7 @@ impl Audio {
                     s.fifo.clear();
                     s.writes.clear();
                     s.current = None;
+                    s.partial.clear();
                 }
             }
             WRITE => {
@@ -201,7 +214,7 @@ impl Audio {
     }
 
     pub fn save_state(&self, w: &mut emu_core::snap::W) {
-        w.tag("vcaudio-v1");
+        w.tag("vcaudio-v2");
         w.u32(self.rate);
         w.u32(self.streams.len() as u32);
         for s in &self.streams {
@@ -214,11 +227,15 @@ impl Audio {
             for x in &s.writes { save(w, x); }
             w.bool(s.current.is_some());
             save(w, &s.current.unwrap_or_default());
+            w.bytes(&s.partial);
         }
     }
 
     pub fn load_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
-        r.tag("vcaudio-v1")?;
+        // v1 had no partial frames
+        let start = r.p;
+        let v2 = r.tag("vcaudio-v2").is_ok();
+        if !v2 { r.p = start; r.tag("vcaudio-v1")?; }
         self.rate = r.u32()?;
         self.streams.clear();
         for _ in 0..r.u32()? {
@@ -230,6 +247,7 @@ impl Audio {
             let has = r.bool()?;
             let c = load(r)?;
             s.current = has.then_some(c);
+            if v2 { s.partial = r.bytes()?.to_vec(); }
             self.streams.push(s);
         }
         Ok(())
@@ -274,5 +292,39 @@ mod tests {
         // the samples are the tone
         assert_eq!(&a.out[200..204], &[i16::from_le_bytes([tone[400], tone[401]]), i16::from_le_bytes([tone[402], tone[403]]), i16::from_le_bytes([tone[404], tone[405]]), i16::from_le_bytes([tone[406], tone[407]])]);
         assert!(a.next_event().is_none());
+    }
+
+    /// Six channels: 4000-byte messages cut frames in two; every frame still plays, in order,
+    /// and the write completes only once all of them have.
+    #[test]
+    fn frames_split_between_messages() {
+        let mut a = Audio::new();
+        send(&mut a, &msg(CONFIG, &[6, 48_000, 16]), 0);
+        // 1000 frames of 12 bytes; channel 0 counts frames, channel 1 is its negative
+        let frames = 1000u32;
+        let data: Vec<u8> = (0..frames).flat_map(|k| { let v = k as i16; [v, -v, 7, 7, 7, 7].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>() }).collect();
+        send(&mut a, &msg(WRITE, &[data.len() as u32, 1, 2, 4000 << 16]), 0);
+        for c in data.chunks(4000) { send(&mut a, c, 0); }
+        send(&mut a, &msg(START, &[]), 0);
+        let mut out = Outbox::default();
+        a.tick(frames as u64 * 1_000_000_000 / 48_000 - 1_000_000, &mut out);
+        assert!(out.0.is_empty(), "not all frames have played");
+        a.tick(1_000_000_000, &mut out);
+        assert_eq!(out.0.len(), 1);
+        assert_eq!(a.out.len(), 2 * frames as usize);
+        for k in 0..frames as usize { assert_eq!((a.out[2 * k], a.out[2 * k + 1]), (k as i16, -(k as i16)), "frame {k}"); }
+    }
+
+    #[test]
+    fn snapshot_keeps_a_partial_frame() {
+        let mut a = Audio::new();
+        send(&mut a, &msg(CONFIG, &[3, 48_000, 16]), 0);
+        send(&mut a, &msg(WRITE, &[12, 1, 2, 4000 << 16]), 0);
+        send(&mut a, &[1, 0, 2, 0], 0);
+        let mut w = emu_core::snap::W::default();
+        a.save_state(&mut w);
+        let mut b = Audio::new();
+        b.load_state(&mut emu_core::snap::R::new(&w.0)).unwrap();
+        assert_eq!(b.streams[0].partial, vec![1, 0, 2, 0]);
     }
 }
