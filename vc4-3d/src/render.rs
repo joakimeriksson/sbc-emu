@@ -27,6 +27,9 @@ pub struct RenderOut {
     pub error: bool,
     pub fragments: u64,
     pub prims: u64,
+    /// `WAIT_ON_SEMAPHORE`s in tile lists (taken from the semaphore when the job ends: nothing
+    /// raises it while a rendering job runs, so the order does not matter)
+    pub sem_waits: u64,
 }
 
 /// A set-up vertex: absolute screen position in 1/16 pixel, Zs, 1/Wc, and two screen-linear
@@ -277,6 +280,17 @@ struct Seg {
 /// How a run through (part of) a rendering list ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Flow { Go, Halt }
+
+/// Whether a packet in a tile list changes nothing but its own tile's rendering: primitives,
+/// GL state, semaphore waits, no-ops (control flow is the caller's).
+#[cfg(not(target_arch = "wasm32"))]
+fn tile_local(op: u8, p: &[u8]) -> bool {
+    match op {
+        cl::COMPRESSED_PRIMITIVE | cl::CLIPPED_PRIMITIVE | cl::NOP | cl::FLUSH | cl::FLUSH_ALL | cl::START_TILE_BINNING
+        | cl::INCREMENT_SEMAPHORE | cl::PRIMITIVE_LIST_FORMAT | cl::WAIT_ON_SEMAPHORE => true,
+        _ => GlState::default().apply(p),
+    }
+}
 
 /// Whether a store packet leaves the whole tile buffer cleared (colour, Z and stencil, VG mask).
 fn clears_all(p: &[u8]) -> bool {
@@ -549,7 +563,8 @@ impl<'a, 'm> Render<'a, 'm> {
     fn exec(&mut self, p: &[u8]) {
         let op = p[0];
         match op {
-            cl::NOP | cl::FLUSH | cl::FLUSH_ALL | cl::START_TILE_BINNING | cl::INCREMENT_SEMAPHORE | cl::PRIMITIVE_LIST_FORMAT | cl::WAIT_ON_SEMAPHORE => {}
+            cl::NOP | cl::FLUSH | cl::FLUSH_ALL | cl::START_TILE_BINNING | cl::INCREMENT_SEMAPHORE | cl::PRIMITIVE_LIST_FORMAT => {}
+            cl::WAIT_ON_SEMAPHORE => self.out.sem_waits += 1,
             cl::TILE_RENDERING_MODE_CONFIG => {
                 self.frame = Frame::parse(p);
                 self.tb.configure(&self.frame);
@@ -669,7 +684,7 @@ impl<'a, 'm> Render<'a, 'm> {
                 }
                 _ => {
                     queue.extend(seg.take());
-                    if self.flush(&mut queue) == Flow::Halt { return; }
+                    if self.flush(&mut queue) == Flow::Halt { self.take_sem_waits(sem); return; }
                     self.exec(&p);
                 }
             }
@@ -677,6 +692,15 @@ impl<'a, 'm> Render<'a, 'm> {
         }
         queue.extend(seg.take());
         self.flush(&mut queue);
+        self.take_sem_waits(sem);
+    }
+
+    /// Take the tile lists' semaphore waits.
+    fn take_sem_waits(&mut self, sem: &mut u32) {
+        let n = std::mem::take(&mut self.out.sem_waits);
+        let d = n.min(*sem as u64) as u32;
+        *sem -= d;
+        if n > d as u64 { crate::log_first("vc4: rendering waits on a semaphore nothing raised (going on)"); }
     }
 
     /// Render the queued tiles.
@@ -697,9 +721,13 @@ impl<'a, 'm> Render<'a, 'm> {
     /// workers then shade in chunks so the render workers find them shaded (otherwise each would
     /// shade the vertices of its own tiles, many of them the same); and the first tile whose
     /// list stops the job (a halt or a bad packet), after which one thread renders nothing more.
-    /// Returns that tile's index.
+    /// Returns that tile's index, or `Err` (and shades nothing) if a tile list has a packet
+    /// that changes more than its own tile: the frame or tile buffer configuration, the clear
+    /// colours, tile coordinates, loads or stores. On one thread those carry over into the next
+    /// tile, so such queues are rendered on one thread. (The binner's lists have primitives and
+    /// GL state only.)
     #[cfg(not(target_arch = "wasm32"))]
-    fn prescan(&mut self, segs: &[Seg]) -> Option<usize> {
+    fn prescan(&mut self, segs: &[Seg]) -> Result<Option<usize>, ()> {
         let mut want: Vec<(ShaderRec, Vec<u32>)> = Vec::new();
         let mut shader = self.st.shader;
         // per list: whether it stops the job
@@ -734,6 +762,7 @@ impl<'a, 'm> Render<'a, 'm> {
                         cl::BRANCH_TO_SUB_LIST if depth < 2 => { ret = next; depth += 1; pc = cl::le32(&b[1..]); continue; }
                         cl::RETURN_FROM_SUB_LIST => { depth -= 1; if depth == 0 { break false; } pc = ret; continue; }
                         cl::GL_SHADER_STATE | cl::NV_SHADER_STATE | cl::VG_SHADER_STATE => shader = (op, cl::le32(&b[1..])),
+                        _ if !tile_local(op, &b[..n as usize]) => return Err(()),
                         cl::COMPRESSED_PRIMITIVE | cl::CLIPPED_PRIMITIVE if shader.0 != 0 => {
                             let addr = shader.1 & !0xf;
                             let k = match want.iter().position(|w| w.0.addr == addr) {
@@ -759,7 +788,7 @@ impl<'a, 'm> Render<'a, 'm> {
         let mut cache = shade::Cache::default();
         shade::shade_parallel(want, false, &mut cache, self.mem, self.code, self.par, self.insns);
         self.shared = Some(Arc::new(cache));
-        halt_at
+        Ok(halt_at)
     }
 
     /// Render the queued tiles on `workers` host threads.
@@ -767,7 +796,11 @@ impl<'a, 'm> Render<'a, 'm> {
     fn run_parallel(&mut self, segs: &[Seg], workers: usize) -> Flow {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // tiles after one whose list stops the job are not rendered
-        let halt = self.prescan(segs);
+        let Ok(halt) = self.prescan(segs) else {
+            crate::log_first("vc4: a tile list changes the frame, the tile buffer or the clear colours: its tiles render on one thread");
+            for s in segs { if self.run_seg(s) == Flow::Halt { return Flow::Halt; } }
+            return Flow::Go;
+        };
         let segs = &segs[..halt.map_or(segs.len(), |k| k + 1)];
         let workers = workers.min(segs.len());
         let next = AtomicUsize::new(0);
@@ -813,6 +846,7 @@ impl<'a, 'm> Render<'a, 'm> {
             self.out.error |= out.error;
             self.out.fragments += out.fragments;
             self.out.prims += out.prims;
+            self.out.sem_waits += out.sem_waits;
             *self.insns += ins;
             self.code.runaway |= runaway;
             self.mem.merge(wm);

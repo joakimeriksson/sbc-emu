@@ -19,6 +19,7 @@ const REC: u32 = 0x3_0000;
 const INDICES: u32 = 0x5_0000;
 const BCL: u32 = 0x6_0000;
 const RCL: u32 = 0x7_0000;
+const PATCH: u32 = 0x9_0000;
 const TILE_ALLOC: u32 = 0x10_0000;
 const OVERFLOW: u32 = 0x20_0000;
 const COLOR: u32 = 0x40_0000;
@@ -170,6 +171,9 @@ struct Scene {
     load: bool,
     /// a tile whose list is overwritten with a halt after binning (it stops the rendering job)
     halt_tile: Option<u32>,
+    /// packets run at the start of a tile's list (a list at `PATCH` that goes on into the
+    /// binner's)
+    tile_patch: Option<(u32, Vec<u8>)>,
     /// where the next draw's vertices go
     vat: u32,
 }
@@ -184,7 +188,7 @@ fn px(w: u32, h: u32, x: f32, y: f32, z: f32) -> [f32; 4] { [x / (w as f32 / 2.0
 impl Scene {
     fn new(w: u32, h: u32) -> Scene {
         let mut s = Scene { ram: vec![0u8; 48 << 20], vat: 0x100_0000, w, h, bcl: Cl::default(), nrec: 0, unif_at: UNIF, depth: false, ms: false,
-                            tile_alloc_size: 0x8_0000, clear: 0xff20_1008, tiling: tiling::RASTER, load: false, halt_tile: None };
+                            tile_alloc_size: 0x8_0000, clear: 0xff20_1008, tiling: tiling::RASTER, load: false, halt_tile: None, tile_patch: None };
         put(&mut s.ram, CS, &bytes(&{ let mut p = coord_shader(); p.extend(end()); p }));
         s
     }
@@ -294,7 +298,8 @@ impl Scene {
                 if self.load { r.u8(cl::LOAD_TILE_BUFFER_GENERAL).u16(1 | (self.tiling as u16) << 4).u32(COLOR | BUS); }
                 r.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
                 if x == 0 && y == 0 && has_bin { r.u8(cl::WAIT_ON_SEMAPHORE); }
-                if has_bin { r.u8(cl::BRANCH_TO_SUB_LIST).u32(TILE_ALLOC + (y * tx + x) * 32 | BUS); }
+                let patched = self.tile_patch.as_ref().is_some_and(|p| p.0 == y * tx + x);
+                if has_bin { r.u8(cl::BRANCH_TO_SUB_LIST).u32(if patched { PATCH } else { TILE_ALLOC + (y * tx + x) * 32 } | BUS); }
                 if self.depth {
                     r.u8(cl::STORE_TILE_BUFFER_GENERAL).u16(2 | 1 << 4 | 1 << 13).u32(ZS | BUS);
                     r.u8(cl::TILE_COORDINATES).u8(x as u8).u8(y as u8);
@@ -342,6 +347,11 @@ impl Scene {
             v.write(INTCTL as u64, INT_FLDONE, ram);
         }
         if let Some(t) = self.halt_tile { ram[(TILE_ALLOC + 32 * t) as usize] = cl::HALT; }
+        if let Some((t, p)) = &self.tile_patch {
+            let mut l = Cl(p.clone());
+            l.u8(cl::BRANCH).u32(TILE_ALLOC + 32 * t | BUS);
+            put(ram, PATCH, &l.0);
+        }
         v.write(CT1CA as u64, RCL | BUS, ram);
         v.write(CT1EA as u64, (RCL + rcl.len() as u32) | BUS, ram);
         if self.halt_tile.is_some() { return; }
@@ -1048,6 +1058,38 @@ fn threads_render_the_same() {
                     let diff = w0.0.iter().zip(&got.0).position(|(a, b)| a != b);
                     assert!(diff.is_none(), "{name}: memory differs with {threads} threads at {:#x}", diff.unwrap());
                 }
+            }
+        }
+    }
+}
+
+/// Tile lists with packets that change more than their tile (the clear colours) and a
+/// semaphore wait: the same memory on one thread and on several (such queues render on one),
+/// and the wait takes the semaphore as at the top level.
+#[test]
+fn tile_lists_with_job_state() {
+    let (w, h) = (300, 200);
+    let mut want: Option<Vec<u8>> = None;
+    for threads in [1, 3, 16] {
+        let mut s = Scene::new(w, h);
+        s.begin(ALL_FACES);
+        // a second semaphore increment for the tile list's wait
+        s.state(&[cl::INCREMENT_SEMAPHORE]);
+        let mut p = Cl::default();
+        p.u8(cl::CLEAR_COLORS).u32(0xff12_3456).u32(0xff12_3456).u32(0xff_ffff).u8(0).u8(cl::WAIT_ON_SEMAPHORE);
+        s.tile_patch = Some((3, p.0));
+        let mut verts = Vec::new();
+        for k in 0..30 { let (x, y) = ((k * 37 % 250) as f32, (k * 23 % 160) as f32); verts.extend(rect(w, h, x, y, x + 40.0, y + 30.0, 0.0)); }
+        s.draw(&verts, 0, &flat_fs(false), &[RED], cl::PRIM_TRIANGLES, None);
+        let v = s.run_threads(threads);
+        assert_eq!(v.sem, 0, "both waits took the semaphore ({threads} threads)");
+        // tiles after the 4th start from the new clear colour
+        assert_eq!(s.pixel(w - 1, h - 1), 0xff12_3456, "{threads} threads");
+        match &want {
+            None => want = Some(s.ram.clone()),
+            Some(w0) => {
+                let diff = w0.iter().zip(&s.ram).position(|(a, b)| a != b);
+                assert!(diff.is_none(), "memory differs with {threads} threads at {:#x}", diff.unwrap());
             }
         }
     }
