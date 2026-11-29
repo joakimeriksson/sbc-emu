@@ -85,7 +85,7 @@ pub struct Soc {
     pub cur: usize,
     pub local: LocalIntc,
     pub armctrl: ArmCtrl,
-    /// UART0 (PL011): Bluetooth's on a real 3B+, a spare serial port here (ttyAMA0)
+    /// UART0 (PL011): Bluetooth's on a real 3B+, a spare serial port here (ttyAMA1, by its `serial1` alias)
     pub uart: Pl011,
     /// the mini UART: the serial console (ttyS0)
     pub aux: AuxUart,
