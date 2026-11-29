@@ -50,7 +50,7 @@ The VideoCore IV model renders a job's tiles, and runs its vertex and coordinate
 several host threads (`SBC_VC4_THREADS`, default the host's cores minus two, at most 16; the
 browser stays on one), as the Pi 4's V3D model does ([details](raspberry-pi-3-gpu.md#parallel-rendering)),
 and its QPU programs run as native code or WebAssembly through the
-[QPU JIT](raspberry-pi-3-gpu.md#qpu-jit) (`simd-jit/`, shared with the Pi 4; `SBC_VC4_JIT=0`
+[QPU JIT](raspberry-pi-3-gpu.md#qpu-jit) (`simd-jit/`, meant to be shared with the Pi 4; `SBC_VC4_JIT=0`
 interprets them). Images are byte-identical with 1 and 16 threads, with `--threads multi`, and
 with the JIT and without.
 

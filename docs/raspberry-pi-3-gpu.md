@@ -90,8 +90,9 @@ with a multiplicative hash instead of SipHash, and the T and LT addressing uses 
 ### QPU JIT
 
 Runs of QPU instructions become native code (AArch64 with NEON, on 64-bit ARM macOS and Linux)
-or WebAssembly with 128-bit SIMD in the browser, through `simd-jit/`, a JIT crate shared with the
-Pi 4's V3D 4.2 (adapted from the Jetson Nano's shader JIT, `maxwell-shader/src/jit`).
+or WebAssembly with 128-bit SIMD in the browser, through `simd-jit/`, a JIT crate meant to be
+shared with the Pi 4's V3D 4.2 (whose front end is on another branch; `v3d/` does not use it
+yet), adapted from the Jetson Nano's shader JIT, `maxwell-shader/src/jit`.
 `vc4-3d/src/jit.rs` lowers each instruction to the crate's IR exactly as `Qpu::alu` runs it:
 both pipes' operations with the QPU's denormal flushing and NaN rules, unpack and pack (16-bit
 float and integer halves, bytes, saturation, colour packs), small immediates and the multiply
@@ -114,7 +115,13 @@ lanes) or a rotation by r5. Those, and branch delay slots, run in the interprete
 scenes 99–100% of the QPU instructions run in blocks (phong: 82 a block; effect2d's
 texture-heavy shader: 9; terrain: 15). Blocks are compiled once per run of instruction words (a
 global cache) and found by address in each worker's cache. A worker keeps its blocks from job to
-job and compares their words with memory again once per job. `SBC_VC4_JIT=0` turns it off.
+job and compares their words with memory again once per job. When a worker's slot holds another
+block (its table is direct-mapped by address), the global cache is asked by address first: it
+keeps the words the lowering read there, and if memory still holds them the block is the same,
+so only new code is lowered; compiling holds no lock. The global cache starts again after 16384
+blocks; native code is freed with the last block in its 4 MiB chunk (none is held by the cache
+or a worker any more). In the browser a dropped block's function-table slot is reused only after
+the CPU JIT's next reset, which frees every slot. `SBC_VC4_JIT=0` turns it off.
 
 **Checks:** `cargo test -p simd-jit` (random IR blocks, compiled natively, against the IR's
 evaluation; every half both ways; the host's FPCR ignored), `cargo test -p vc4-3d jit` (random
@@ -123,10 +130,15 @@ that the JIT takes, with instructions it leaves to the interpreter between them,
 JIT and with the interpreter from the same random state; every register, accumulator and flag,
 the uniform pointer, the TMU's queues, the VPM and its setups, memory and the environment's
 sequences must match. The environment's answers follow a sequence that every TLB write changes,
-so a write or a fetch out of order shows. Code changed between jobs is not run again.)
+so a write or a fetch out of order shows. Then random programs with branches (conditional,
+forward and backward, any instructions in their delay slots), r5 writes and rotations by r5, run
+with a random instruction budget: blocks start after branches and at their targets, with a
+branch pending, and runs stop inside loops. Code changed between jobs is not run again, and a
+block that loses its slot to another is found again without lowering its run.)
 `node tools/wasm-qpu-jit-check.mjs` runs both in the browser build. In the replays below, every
-frame and every job's statistics are the same with the JIT and without, on 1 and 16 threads and
-in the browser build.
+frame is the same with the JIT and without, on 1, 3 and 16 threads and in the browser build, and
+so are every job's statistics at a given thread count (the QPU instruction counts differ between
+thread counts: one thread shades a few vertices ahead to fill its batches).
 
 ## Tests
 
@@ -219,8 +231,8 @@ instructions; the rest are colour packs and texture-result unpacks on the genera
 ### What the QPU JIT gained
 
 The same replays with the JIT (`SBC_VC4_JIT=0` against the default; best of two, alternating,
-host load 10–13; `vc4-replay` of this build). Every frame and every job's statistics are the same
-in all four runs of each scene:
+host load 10–13; `vc4-replay` of this build). Every frame is the same in all four runs of each
+scene, and so are every job's statistics with the JIT and without at the same thread count:
 
 | Scene | 1 thread, interpreted | 1 thread, JIT | | 16 threads, interpreted | 16 threads, JIT | |
 |---|---|---|---|---|---|---|
@@ -317,6 +329,6 @@ caps a job's time: the table in [raspberry-pi-3.md](raspberry-pi-3.md#3d-gpu-spe
 - The desktop (Pi OS with desktop, labwc) on the GPU.
 - Faster TMU paths (texel addressing, format decoding and filtering per lane: now the largest
   part of a frame in the textured scenes).
-- The QPU JIT: blocks across branches (loops stay in the interpreter), and the AArch64 backend
-  on x86-64 hosts (there the QPUs are interpreted).
+- The QPU JIT: blocks across branches (loops stay in the interpreter), and an x86-64 backend
+  (on x86-64 hosts the QPUs are interpreted).
 - Binning after the coordinate shader is serial.
