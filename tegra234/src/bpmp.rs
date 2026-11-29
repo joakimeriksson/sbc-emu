@@ -29,12 +29,9 @@ pub const RESET_UARTA: u32 = 100;
 pub const RESET_GPU: u32 = 19;
 pub const RESET_VIC: u32 = 113;
 pub const GPU: u32 = 35;
-/// PCIe controller C1 (the M.2 Key E slot): its core clock, APB and core resets, power
-/// domain (IDs as in the Orin Nano's device tree)
-pub const CLK_PEX1_C1_CORE: u32 = 0xdd;
-pub const RESET_PEX1_C1_APB: u32 = 0x7a;
-pub const RESET_PEX1_C1_CORE: u32 = 0x75;
-pub const PCIEX1A: u32 = 9;
+/// The PCIe controllers' core clocks, APB and core resets and power domains are those of
+/// `pcie::C1` and `pcie::C8` (IDs as in the Orin Nano's device tree).
+const PCIE_CONTROLLERS: [&crate::pcie::Instance; 2] = [&crate::pcie::C1, &crate::pcie::C8];
 
 const CHANNEL_STRIDE: usize = 256;
 const FRAME: usize = 128;
@@ -169,11 +166,6 @@ pub struct Bpmp {
     gpu_reset: bool,
     vic_reset: bool,
     gpu_power: bool,
-    pcie_apb_reset: bool,
-    pcie_core_reset: bool,
-    pcie_power: bool,
-    /// the UPHY's state of PCIe controller C1 (`MRQ_UPHY` controller state)
-    pcie_controller: bool,
     /// other modules held in reset (I²C, PWM, tachometer: nothing here models their reset)
     resets: std::collections::BTreeSet<u32>,
     /// the thermal sensors as the firmware reads them (millidegrees C; Err: a BPMP error,
@@ -181,6 +173,24 @@ pub struct Bpmp {
     pub temps: [Result<i32, i32>; THERMAL_ZONES],
     /// the DRAM frequency cap nvpmodel set through the bandwidth manager
     pub emc_cap: u64,
+    /// per PCIe controller (`PCIE_CONTROLLERS`)
+    pcie: [PcieState; 2],
+}
+
+/// A PCIe controller as the BPMP sees it.
+#[derive(Clone, Copy)]
+struct PcieState {
+    apb_reset: bool,
+    core_reset: bool,
+    power: bool,
+    /// its UPHY side (`MRQ_UPHY` controller state)
+    uphy: bool,
+}
+
+impl Default for PcieState {
+    fn default() -> Self {
+        Self { apb_reset: true, core_reset: true, power: false, uphy: false }
+    }
 }
 
 impl Default for Bpmp {
@@ -204,19 +214,17 @@ impl Default for Bpmp {
                 Clock::new(CLK_PWM3, "pwm3", Some(CLK_PLLP_OUT0), 408_000_000)
                     .range(1, 408_000_000),
                 Clock::new(CLK_TACH0, "tach0", None, 1_010_526).range(1, 408_000_000),
-                Clock::new(CLK_PEX1_C1_CORE, "pex1_c1_core", None, 500_000_000),
+                Clock::new(crate::pcie::C1.clock, "pex1_c1_core", None, 500_000_000),
+                Clock::new(crate::pcie::C8.clock, "pex2_c8_core", None, 500_000_000),
             ],
             uart_reset: false,
             gpu_reset: false,
             vic_reset: false,
             gpu_power: false,
-            pcie_apb_reset: true,
-            pcie_core_reset: true,
-            pcie_power: false,
-            pcie_controller: false,
             resets: Default::default(),
             temps: [Ok(45_000); THERMAL_ZONES],
             emc_cap: 2_133_000_000,
+            pcie: [PcieState::default(); 2],
         }
     }
 }
@@ -355,10 +363,10 @@ impl Bpmp {
 
     fn reset(&mut self, cmd: u32, id: u32, resp: &mut [u8]) -> i32 {
         if cmd == RESET_GET_MAX_ID {
-            put(resp, 0, RESET_PEX1_C1_APB);
+            put(resp, 0, crate::pcie::C1.apb_reset);
             return 0;
         }
-        if id > RESET_PEX1_C1_APB {
+        if id > crate::pcie::C1.apb_reset {
             return EINVAL;
         }
         let assert = match cmd {
@@ -366,12 +374,13 @@ impl Bpmp {
             RESET_DEASSERT | RESET_MODULE => false,
             _ => return EBADCMD,
         };
-        match id {
-            RESET_UARTA => self.uart_reset = assert,
-            RESET_GPU => self.gpu_reset = assert,
-            RESET_VIC => self.vic_reset = assert,
-            RESET_PEX1_C1_APB => self.pcie_apb_reset = assert,
-            RESET_PEX1_C1_CORE => self.pcie_core_reset = assert,
+        let pcie = PCIE_CONTROLLERS.iter().position(|c| id == c.apb_reset || id == c.core_reset);
+        match (id, pcie) {
+            (RESET_UARTA, _) => self.uart_reset = assert,
+            (RESET_GPU, _) => self.gpu_reset = assert,
+            (RESET_VIC, _) => self.vic_reset = assert,
+            (id, Some(k)) if id == PCIE_CONTROLLERS[k].apb_reset => self.pcie[k].apb_reset = assert,
+            (_, Some(k)) => self.pcie[k].core_reset = assert,
             _ if assert => {
                 self.resets.insert(id);
             }
@@ -492,6 +501,7 @@ impl Bpmp {
     }
 
     fn power(&mut self, cmd: u32, id: u32, arg: u32, resp: &mut [u8]) -> i32 {
+        let pcie = PCIE_CONTROLLERS.iter().position(|c| c.power_domain == id);
         let (state, name): (&mut bool, &[u8]) = match (cmd, id) {
             (PG_QUERY_ABI, _) if arg <= PG_GET_MAX_ID => return 0,
             (PG_QUERY_ABI, _) => return EBADCMD,
@@ -500,7 +510,10 @@ impl Bpmp {
                 return 0;
             }
             (_, GPU) => (&mut self.gpu_power, b"gpu"),
-            (_, PCIEX1A) => (&mut self.pcie_power, b"pcie_x1a"),
+            _ if pcie.is_some() => {
+                let k = pcie.unwrap();
+                (&mut self.pcie[k].power, PCIE_CONTROLLERS[k].power_name.as_bytes())
+            }
             _ => return EINVAL,
         };
         match cmd {
@@ -518,15 +531,21 @@ impl Bpmp {
     fn uphy(&mut self, req: &[u8]) -> i32 {
         const CMD_UPHY_PCIE_CONTROLLER_STATE: u16 = 4;
         let cmd = u16::from_le_bytes([req[2], req[3]]);
-        if cmd == CMD_UPHY_PCIE_CONTROLLER_STATE && u32::from(req[4]) == crate::pcie::CONTROLLER {
-            self.pcie_controller = req[5] != 0;
+        if cmd == CMD_UPHY_PCIE_CONTROLLER_STATE {
+            if let Some(k) = PCIE_CONTROLLERS.iter().position(|c| c.controller == u32::from(req[4])) {
+                self.pcie[k].uphy = req[5] != 0;
+            }
         }
         0
     }
 
-    /// PCIe controller C1 is powered, out of reset and its UPHY enabled.
-    pub fn pcie_available(&self) -> bool {
-        self.pcie_power && self.pcie_controller && !self.pcie_apb_reset
+    /// The PCIe controller with BPMP controller ID `controller` is powered, out of reset and
+    /// its UPHY enabled.
+    pub fn pcie_available(&self, controller: u32) -> bool {
+        PCIE_CONTROLLERS
+            .iter()
+            .position(|c| c.controller == controller)
+            .is_some_and(|k| self.pcie[k].power && self.pcie[k].uphy && !self.pcie[k].apb_reset)
     }
 }
 

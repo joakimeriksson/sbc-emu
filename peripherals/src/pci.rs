@@ -133,6 +133,11 @@ pub trait Master {
     fn now(&self) -> u64 {
         0
     }
+    /// Guest RAM directly, for a function that works on descriptors in place (None: only
+    /// `read` and `write`).
+    fn ram(&mut self) -> Option<crate::dma::Dma<'_>> {
+        None
+    }
 }
 
 /// A PCI Express function (device 0 on the bus below a root port).
@@ -174,6 +179,9 @@ pub trait Function: Send {
     fn intx(&self) -> bool {
         false
     }
+    /// PERST# asserted (a fundamental reset): back to the power-on state. Cards whose driver
+    /// resets them by other means may keep their state.
+    fn reset(&mut self) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 
