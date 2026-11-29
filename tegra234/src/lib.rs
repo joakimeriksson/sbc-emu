@@ -393,6 +393,10 @@ pub enum CoreState {
 }
 
 pub struct Machine {
+    /// the host threads of `--threads multi`; first, so that they are stopped and joined before
+    /// the cores and the SoC they point into are dropped
+    #[cfg(not(target_arch = "wasm32"))]
+    mt: Option<mt::Mt>,
     pub cpus: Vec<Cpu>,
     pub state: Vec<CoreState>,
     soc: Soc,
@@ -405,8 +409,6 @@ pub struct Machine {
     /// run the cores on their own host threads (`--threads multi`: faster, not repeatable;
     /// `mt.rs`); a debugger's breakpoints, watchpoints and steps run on one thread
     pub multi: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    mt: Option<mt::Mt>,
 }
 
 impl Machine {
@@ -490,9 +492,10 @@ impl Machine {
     }
 
     /// An xHCI host with nothing plugged in; `attach_usb_drive` and `attach_camera` add devices.
+    /// Five USB 2.0 root ports (one device each, no hub model) and four USB 3.0 ones (empty).
     pub fn enable_usb(&mut self) {
         if self.soc.xhci.is_none() {
-            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..4, usb3: 4..8 }));
+            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..5, usb3: 5..9 }));
             self.plug_usb();
         }
     }
@@ -557,17 +560,19 @@ impl Machine {
     }
 
     /// Forward a host TCP address to a guest port (needs `connect_usb_network` with NAT).
-    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+    /// `listener` is bound by the caller, once per run: the serial runner builds a new machine on a
+    /// guest reboot while the old one still exists, so binding the port again would fail.
+    pub fn forward_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // the USB Ethernet's network, or else the Wi-Fi's
             let net = if self.soc.net.is_some() { self.soc.net.as_mut() } else { self.soc.wifi_net.as_mut() };
             let nat = net.and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs a network with NAT")?;
-            nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+            nat.add_forward_listener(listener, guest_port).map_err(|e| e.to_string())
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (host, guest_port);
+            let _ = (listener, guest_port);
             Err("port forwarding needs host sockets".into())
         }
     }
@@ -586,9 +591,31 @@ impl Machine {
         }
     }
 
+    /// How many bytes `usb_serial_input` keeps now (0 without a USB serial port).
+    pub fn usb_serial_room(&self) -> usize {
+        self.soc.usb.serial.as_ref().map_or(0, |s| s.room())
+    }
+
     /// What the guest wrote to the USB serial port since the last call.
     pub fn take_usb_serial_output(&mut self) -> Vec<u8> {
         self.soc.usb.serial.as_mut().map(|s| s.take_tx()).unwrap_or_default()
+    }
+
+    /// Plug a USB sound card in (UAC1 speaker and microphone, port 5).
+    pub fn attach_usb_audio(&mut self, audio: emu_core::usb::Audio) {
+        self.soc.usb.audio = Some(audio);
+        self.enable_usb();
+        self.plug_usb();
+    }
+
+    /// Keep what the guest plays on the USB sound card (for `take_usb_audio`); false: none plugged in.
+    pub fn capture_usb_audio(&mut self) -> bool {
+        self.soc.usb.audio.as_mut().map(|a| a.keep_output = true).is_some()
+    }
+
+    /// The USB sound card's playback rate and the stereo samples played since the last call.
+    pub fn take_usb_audio(&mut self) -> (u32, Vec<i16>) {
+        self.soc.usb.audio.as_mut().map(|a| a.take_output()).unwrap_or_default()
     }
 
     fn plug_usb(&mut self) {
@@ -598,6 +625,7 @@ impl Machine {
             self.soc.usb.camera.is_some().then_some(DevId::Camera),
             self.soc.usb.net.is_some().then_some(DevId::Net),
             self.soc.usb.serial.is_some().then_some(DevId::Serial),
+            self.soc.usb.audio.is_some().then_some(DevId::Audio),
         ];
         if let Some(xhci) = self.soc.xhci.as_mut() {
             xhci.attach(&devs);

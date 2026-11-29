@@ -274,3 +274,28 @@ fn udp_ignores_other_senders_and_preserves_dns_reply_address() {
     assert_eq!(&frames[0][26..30], &[10, 0, 2, 3]);
     assert_eq!(&frames[0][42..], b"answer");
 }
+
+/// A board rebuilt on a guest reboot hands its new NAT a clone of the forward's listener: the
+/// port keeps working after the old NAT is gone (binding it again would fail while it lives).
+#[test]
+fn a_forward_listener_keeps_working_in_the_next_nat() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut old = Nat::new(false);
+    old.add_forward_listener(listener.try_clone().unwrap(), 22).unwrap();
+    assert!(Nat::new(false).add_forward(addr, 22).is_err(), "the port is taken while the old NAT lives");
+    let mut new = Nat::new(false);
+    new.add_forward_listener(listener.try_clone().unwrap(), 22).unwrap();
+    drop(old);
+    let _client = TcpStream::connect(addr).unwrap();
+    let guest = ([2, 0, 0, 0, 0, 1], [10, 0, 2, 15]);
+    let mut syn = Vec::new();
+    for _ in 0..200 {
+        syn = new.poll(1, Some(guest), [10, 0, 2, 2]);
+        if !syn.is_empty() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(syn.len(), 1, "the new NAT opens a connection to the guest");
+    assert_eq!(syn[0][34 + 13] & SYN, SYN);
+    assert_eq!(u16::from_be_bytes([syn[0][36], syn[0][37]]), 22);
+}
