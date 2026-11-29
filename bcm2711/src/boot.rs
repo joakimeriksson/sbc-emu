@@ -184,6 +184,11 @@ pub fn parse_config(config: &str, fw: &Firmware) -> BootConfig {
     c
 }
 
+/// The firmware resolves the `serialN` aliases in `cmdline.txt` to board `fw`'s devices.
+pub fn resolve_serial_aliases(cmdline: &str, fw: &Firmware) -> String {
+    cmdline.replace("console=serial0", &format!("console={}", fw.serial0)).replace("console=serial1", &format!("console={}", fw.serial1))
+}
+
 /// Parse config.txt as board `fw`'s firmware does and load kernel, initramfs and cmdline from
 /// the first FAT partition.
 pub fn read_sd_boot_for(disk: &mut dyn crate::sdhci::Disk, fw: &Firmware) -> Result<SdBoot, String> {
@@ -213,8 +218,7 @@ pub fn read_sd_boot_for(disk: &mut dyn crate::sdhci::Disk, fw: &Firmware) -> Res
     let kernel = gunzip_if_needed(kernel)?;
     let initramfs = match &initramfs_name { Some(n) => Some(fat.read_file(n).ok_or(format!("{n} not found"))?), None => None };
     let cmdline = fat.read_file(&cmdline_name).map(|c| String::from_utf8_lossy(&c).trim().to_string()).unwrap_or_default();
-    // the firmware resolves the serialN aliases
-    let mut cmdline = cmdline.replace("console=serial0", &format!("console={}", fw.serial0)).replace("console=serial1", &format!("console={}", fw.serial1));
+    let mut cmdline = resolve_serial_aliases(&cmdline, fw);
     if kms && outputs.composite {
         match composite_video(sdtv_mode, enable_tvout, disable_fw_kms_setup) {
             Ok(video) => { notes.push(format!("composite: {video} added to the command line")); cmdline = format!("{cmdline} {video}"); }
@@ -255,7 +259,7 @@ mod tests {
         let pi4 = parse_config(CONFIG, &PI4_FIRMWARE);
         assert_eq!((pi4.kernel.as_str(), pi4.cmdline.as_str(), pi4.initramfs.as_deref()), ("pi4.img", "cmdline.txt", Some("extra.cpio")));
         assert!(pi4.auto_initramfs && pi4.arm64 == Some(true));
-        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA0", kms: true, composite: true };
+        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true };
         let c = parse_config(CONFIG, &pi3);
         assert!(!c.kms);
         assert!(parse_config("[pi3]\ndtoverlay=vc4-kms-v3d,cma-128\n", &pi3).kms);
@@ -272,8 +276,14 @@ mod tests {
     }
 
     #[test]
+    fn pi4_serial_aliases() {
+        assert_eq!(resolve_serial_aliases("console=serial0,115200 console=serial1 console=tty1", &PI4_FIRMWARE),
+                   "console=ttyAMA0,115200 console=ttyS0 console=tty1");
+    }
+
+    #[test]
     fn composite_from_the_overlay_and_sdtv_mode() {
-        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA0", kms: true, composite: true };
+        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true };
         let c = parse_config("dtoverlay=vc4-kms-v3d\ndisable_fw_kms_setup=1\n", &pi3);
         assert_eq!((c.outputs, c.disable_fw_kms_setup), (KmsOutputs { hdmi: true, composite: false }, true));
         let c = parse_config("dtoverlay=vc4-kms-v3d,cma-128,composite\nsdtv_mode=2\n", &pi3);

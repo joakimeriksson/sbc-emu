@@ -167,13 +167,7 @@ pub fn command(m: &mut Machine, line: &str) -> (String, Effect) {
             Effect::None
         }
         ("hostfwd_add", [spec]) => {
-            let parsed = spec.strip_prefix("tcp:").and_then(|r| r.split_once('-')).and_then(|(h, g)| {
-                let (ha, hp) = h.rsplit_once(':')?;
-                let gp = g.rsplit_once(':').map_or(g, |(_, p)| p).parse::<u16>().ok()?;
-                let host: std::net::SocketAddr = format!("{}:{}", if ha.is_empty() { "127.0.0.1" } else { ha }, hp).parse().ok()?;
-                Some((host, gp))
-            });
-            out = match parsed {
+            out = match crate::parse_hostfwd(spec) {
                 Some((h, g)) => match m.forward_tcp(h, g) { Ok(()) => format!("forwarding {h} -> guest port {g}\n"), Err(e) => format!("{e}\n") },
                 None => "usage: hostfwd_add tcp:[HOST]:PORT-[GUEST]:PORT\n".into(),
             };
