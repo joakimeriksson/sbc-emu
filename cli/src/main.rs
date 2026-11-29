@@ -34,6 +34,32 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// QEMU's `hostfwd` syntax, `tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT`: the host address to
+/// listen on (127.0.0.1 unless one is given) and the guest port. The guest address is ignored:
+/// there is one guest. Used by `--hostfwd` (Pi 4, Jetson Orin Nano), the Orin's
+/// `--usb-device-fwd` and the monitor's `hostfwd_add`.
+fn parse_hostfwd(spec: &str) -> Option<(std::net::SocketAddr, u16)> {
+    let (h, g) = spec.strip_prefix("tcp:")?.split_once('-')?;
+    let (ha, hp) = h.rsplit_once(':')?;
+    let gp = g.rsplit_once(':').map_or(g, |(_, p)| p).parse::<u16>().ok()?;
+    let host = format!("{}:{hp}", if ha.is_empty() { "127.0.0.1" } else { ha }).parse().ok()?;
+    Some((host, gp))
+}
+
+#[cfg(test)]
+mod hostfwd_tests {
+    #[test]
+    fn hostfwd_specs() {
+        let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert_eq!(super::parse_hostfwd("tcp::5000-:5000"), Some((local, 5000)));
+        assert_eq!(super::parse_hostfwd("tcp:127.0.0.1:5000-:80"), Some((local, 80)));
+        assert_eq!(super::parse_hostfwd("tcp:0.0.0.0:22-192.168.0.5:2222"), Some(("0.0.0.0:22".parse().unwrap(), 2222)));
+        assert_eq!(super::parse_hostfwd("udp::5000-:5000"), None);
+        assert_eq!(super::parse_hostfwd("tcp::x-:5000"), None);
+        assert_eq!(super::parse_hostfwd("tcp::5000"), None);
+    }
+}
+
 /// `sbc-emu 0.1.0`, with the git commit when built from a checkout (`sbc-emu 0.1.0 (1a2b3c4d5e)`)
 fn version() -> String {
     let v = env!("CARGO_PKG_VERSION");
@@ -106,7 +132,7 @@ fn sd(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("{}\nusage:\n  sbc-emu boards list\n  sbc-emu sd ls|cat IMAGE [PATH]\n  sbc-emu mkinitramfs [--board pi4b|pi3b|orangepi5] --busybox PATH -o OUT.cpio\n  sbc-emu run [--board pi4b] --kernel Image [--initrd FILE] [--append ARGS] [--max-insns N] [--timeout SECS] [--screenshot OUT.png] [--shell serial|fb] [--input serial|usb] [--script FILE] [--restore SNAPSHOT] [--net nat|local|none] [--no-jit] [--gpio-log] [--ram-mb N] [--no-display] [--smp N] [--gdb PORT [--gdb-wait]] [--serial1 FILE] [--hostfwd tcp::HOSTPORT-:GUESTPORT] [--cpu-crypto] [--vnc :N[,password=PW]] [--threads single|multi] [--seed N] [--usb-drive IMAGE] [--otg-keyboard] [--audio-out FILE.wav] [--camera] [--camera-source avfoundation:N|v4l2:DEV|VIDEO] [--no-bluetooth] [--display kms|fb] [--hdmi-mode WxH] [--no-gpu] [--sd-persist]\n  sbc-emu run [--board pi4b] --sd IMAGE.img [same options]   (boots like the firmware: config.txt, cmdline.txt, kernel8.img)\n  sbc-emu run --board pi3b [--model 3b+|3b|3a+|zero2w] --sd IMAGE.img | --kernel Image [--initrd FILE]  [--smp N] [--threads single|multi] ...\n  sbc-emu run --board orangepi5 --kernel FILE [--initrd FILE] | --sd IMAGE  [--gdb PORT [--gdb-wait]] ...\n  sbc-emu run --board orangepi-one|tinkerboard --kernel FILE --dtb FILE [--initrd FILE] | --sd IMAGE  (tinkerboard: or --emmc IMAGE)  ...\n  sbc-emu run --board orangepi-rv --firmware FILE --kernel FILE --dtb FILE [--initrd FILE] | --sd IMAGE | --spi-flash FILE [--sd IMAGE]  ...\n  sbc-emu run --board jetson-nano --kernel FILE --dtb FILE [--initrd FILE] [--sd IMAGE] [--camera | --camera-source SPEC]  ...\n  sbc-emu run --board esp32s31 --rom ROM.elf --flash FLASH.bin [--gdb PORT [--gdb-wait]] ...\n  sbc-emu --version   (or -V, version)\n\n\
+    eprintln!("{}\nusage:\n  sbc-emu boards list\n  sbc-emu sd ls|cat IMAGE [PATH]\n  sbc-emu mkinitramfs [--board pi4b|pi3b|orangepi5] --busybox PATH -o OUT.cpio\n  sbc-emu run [--board pi4b] --kernel Image [--initrd FILE] [--append ARGS] [--max-insns N] [--timeout SECS] [--screenshot OUT.png] [--shell serial|fb] [--input serial|usb] [--script FILE] [--restore SNAPSHOT] [--net nat|local|none] [--no-jit] [--gpio-log] [--ram-mb N] [--no-display] [--smp N] [--gdb PORT [--gdb-wait]] [--serial1 FILE] [--hostfwd tcp::HOSTPORT-:GUESTPORT] [--cpu-crypto] [--vnc :N[,password=PW]] [--threads single|multi] [--seed N] [--usb-drive IMAGE] [--otg-keyboard] [--audio-out FILE.wav] [--camera] [--camera-source avfoundation:N|v4l2:DEV|VIDEO] [--no-bluetooth] [--display kms|fb] [--hdmi-mode WxH] [--no-gpu] [--sd-persist]\n  sbc-emu run [--board pi4b] --sd IMAGE.img [same options]   (boots like the firmware: config.txt, cmdline.txt, kernel8.img)\n  sbc-emu run --board pi3b [--model 3b+|3b|3a+|zero2w] --sd IMAGE.img | --kernel Image [--initrd FILE]  [--smp N] [--threads single|multi] [--net nat|local|none] [--hostfwd tcp::HOSTPORT-:GUESTPORT] ...\n  sbc-emu run --board orangepi5 --kernel FILE [--initrd FILE] | --sd IMAGE  [--gdb PORT [--gdb-wait]] ...\n  sbc-emu run --board orangepi-one|tinkerboard --kernel FILE --dtb FILE [--initrd FILE] | --sd IMAGE  (tinkerboard: or --emmc IMAGE)  ...\n  sbc-emu run --board orangepi-rv --firmware FILE --kernel FILE --dtb FILE [--initrd FILE] | --sd IMAGE | --spi-flash FILE [--sd IMAGE]  ...\n  sbc-emu run --board jetson-nano --kernel FILE --dtb FILE [--initrd FILE] [--sd IMAGE] [--camera | --camera-source SPEC]  ...\n  sbc-emu run --board esp32s31 --rom ROM.elf --flash FLASH.bin [--gdb PORT [--gdb-wait]] ...\n  sbc-emu --version   (or -V, version)\n\n\
 exit status of run: 0 when it ends by a quit (the --script's 'quit', Ctrl-A x, the monitor's quit, a debugger's kill); 0 when the guest \
 powers off or --timeout / --max-insns runs out, but 1 if a --script has not completed by then; 1 on an error (a bad option for the board included); 2 on an unknown command or board.\n\n\
 scripts/quickstart.sh BOARD boots any board in one command; docs/getting-started.md has the details.", version());

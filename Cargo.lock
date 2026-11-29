@@ -55,6 +55,7 @@ dependencies = [
  "emu-core",
  "miniz_oxide",
  "peripherals",
+ "sbc-net",
  "vc4-3d",
 ]
 
@@ -325,6 +326,7 @@ dependencies = [
  "maxwell",
  "maxwell-tex",
  "peripherals",
+ "sbc-net",
 ]
 
 [[package]]

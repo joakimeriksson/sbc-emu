@@ -46,9 +46,9 @@ pub fn boot_linux(m: &mut Machine, kernel: &[u8], initrd: Option<&[u8]>, cmdline
     m.soc.aux.write(0x04, 1);
     // like the firmware: one 8250 port for the mini UART (Pi kernels allocate none by default)
     let cmdline = if cmdline.contains("8250.nr_uarts") { cmdline.to_string() } else { format!("8250.nr_uarts=1 {cmdline}") };
+    let kms = m.soc.vc4.is_some();
     let dtb = crate::fdt::tree(&crate::fdt::BootInfo { model: m.model, ram: linux_ram, bootargs: &cmdline, initrd: initrd_range, fb, cpus: m.cpus.len() as u32,
-        // with the vc4 display pipeline (milestone 4: HVS, pixel valves, HDMI) this goes on
-        v3d: false });
+                                                       kms, v3d: kms && m.has_v3d(), bluetooth: m.soc.bt.is_some(), outputs: m.soc.outputs });
     m.load(DTB, &dtb);
     m.boot_linux(entry, DTB);
     Ok(())
