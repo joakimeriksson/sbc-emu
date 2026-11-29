@@ -418,7 +418,9 @@ impl Vc4 {
     pub fn next_event(&self) -> Option<u64> {
         let eof = self.eof_enabled() != 0;
         let vb = self.valves().into_iter().filter(|(n, _)| self.pv[*n][PV_INTEN / 4] & PV_INT_VFP_START != 0 || eof).map(|(n, _)| self.next_vblank[n]).min();
-        let cec = (self.gen == Gen::Bcm2835 && !self.cec.rx.is_empty()).then_some(self.cec.rx_at.max(self.now + 1));
+        // a message waiting for a busy receiver is no deadline: the driver's register writes
+        // that free it make the machine look again
+        let cec = (self.gen == Gen::Bcm2835 && !self.cec.rx.is_empty() && !self.cec_rx_blocked()).then_some(self.cec.rx_at.max(self.now + 1));
         [vb, cec].into_iter().flatten().min()
     }
 
@@ -476,7 +478,8 @@ impl Vc4 {
             H_CPU_STATUS | H_CPU_MASK_STATUS => {}
             H_CEC_CNTRL_1 => self.cec_cntrl1(v),
             H_CEC_CNTRL_5 => {
-                if v & CEC_RX_SW_RESET != 0 { self.win[o / 4] &= !CEC_RX_CEC_INT; }
+                // a receiver held in reset acknowledges nothing: what the TV still had to say is lost
+                if v & CEC_RX_SW_RESET != 0 { self.win[o / 4] &= !CEC_RX_CEC_INT; self.cec.rx.clear(); }
                 self.win[o / 4] = (v & !CEC_RX_CEC_INT) | (self.win[o / 4] & CEC_RX_CEC_INT);
             }
             _ => self.win[o / 4] = v,
@@ -503,6 +506,7 @@ impl Vc4 {
             let len = (((v >> 16) & 0xf) + 1) as usize;
             let msg: Vec<u8> = (0..len).map(|i| (self.win[H_CEC_TX_DATA_1 / 4 + i / 4] >> (8 * (i % 4))) as u8).collect();
             let ack = self.cec.sent(&msg, self.now);
+            if self.win[H_CEC_CNTRL_5 / 4] & CEC_RX_SW_RESET != 0 { self.cec.rx.clear(); }
             n = (n & !CEC_TX_STATUS_GOOD) | CEC_TX_EOM | if ack { CEC_TX_STATUS_GOOD } else { 0 };
             // the transmit-done interrupt (RX_CEC_INT clear says it is not a reception)
             self.win[H_CEC_CNTRL_5 / 4] &= !CEC_RX_CEC_INT;
@@ -511,12 +515,17 @@ impl Vc4 {
         self.win[H_CEC_CNTRL_1 / 4] = n;
     }
 
+    /// Whether the receiver cannot take the TV's next message: an interrupt not yet handled, a
+    /// message not yet read, the receiver in reset, or a transmit in progress.
+    fn cec_rx_blocked(&self) -> bool {
+        self.win[H_CPU_STATUS / 4] & CPU_CEC != 0
+            || self.win[H_CEC_CNTRL_5 / 4] & (CEC_RX_CEC_INT | CEC_RX_SW_RESET) != 0
+            || self.win[H_CEC_CNTRL_1 / 4] & CEC_START_XMIT_BEGIN != 0
+    }
+
     /// The TV's next message reaches the receiver once it is free and the controller is idle.
     fn cec_tick(&mut self, now: u64) {
-        if self.cec.rx.is_empty() || now < self.cec.rx_at { return; }
-        let c5 = self.win[H_CEC_CNTRL_5 / 4];
-        if self.win[H_CPU_STATUS / 4] & CPU_CEC != 0 || c5 & (CEC_RX_CEC_INT | CEC_RX_SW_RESET) != 0 { return; }
-        if self.win[H_CEC_CNTRL_1 / 4] & CEC_START_XMIT_BEGIN != 0 { return; }
+        if self.cec.rx.is_empty() || now < self.cec.rx_at || self.cec_rx_blocked() { return; }
         let msg = self.cec.rx.pop_front().unwrap();
         let hex: Vec<String> = msg.iter().map(|b| format!("{b:02x}")).collect();
         self.cec.log.push(format!("{:x}->{:x}: {}", msg[0] >> 4, msg[0] & 0xf, hex.join(":")));
@@ -1260,25 +1269,77 @@ mod tests {
         assert_eq!(v.frame_ns(2), FRAME_NS);
     }
 
+    /// The vc4 driver sends `msg` on the CEC bus and handles the transmit interrupt; whether
+    /// it was acknowledged.
+    fn cec_send(v: &mut Vc4, msg: &[u8]) -> bool {
+        for (i, b) in msg.iter().enumerate() {
+            let o = H_CEC_TX_DATA_1 + 4 * (i / 4);
+            let w = v.hdmi_read(o as u64) & !(0xff << (8 * (i % 4))) | (*b as u32) << (8 * (i % 4));
+            v.hdmi_write(o as u64, w);
+        }
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64) & !(CEC_START_XMIT_BEGIN | 0xf << 16);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | (msg.len() as u32 - 1) << 16 | CEC_START_XMIT_BEGIN);
+        let good = v.hdmi_read(H_CEC_CNTRL_1 as u64) & CEC_TX_STATUS_GOOD != 0;
+        // the driver's interrupt handler
+        assert!(v.hdmi_read(H_CPU_STATUS as u64) & CPU_CEC != 0);
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_START_XMIT_BEGIN);
+        v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
+        good
+    }
+
+    #[test]
+    fn cec_reply_to_a_disabled_adapter_is_dropped() {
+        // a query, then the adapter is disabled before the TV answers (vc4_hdmi_cec_disable:
+        // the CEC interrupt masked, transmitter and receiver held in reset)
+        let mut v = Vc4::bcm2835(1920, 1080);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]), "Give OSD Name");
+        v.hdmi_write(H_CPU_MASK_SET as u64, CPU_CEC);
+        let c5 = v.hdmi_read(H_CEC_CNTRL_5 as u64);
+        v.hdmi_write(H_CEC_CNTRL_5 as u64, c5 | CEC_TX_SW_RESET | CEC_RX_SW_RESET);
+        // the answer is lost, and nothing is left to wait for: no deadline every nanosecond
+        for s in 5..8 {
+            v.tick(s * 1_000_000_000);
+            assert_eq!(v.next_event(), None, "at {s} s");
+        }
+        assert!(!v.irq_hdmi());
+        // enabled again: the receiver takes the next answer
+        v.hdmi_write(H_CEC_CNTRL_5 as u64, c5);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]));
+        assert!(v.next_event().is_some());
+        v.tick(9_000_000_000);
+        assert!(v.irq_hdmi());
+    }
+
+    #[test]
+    fn cec_reply_waits_for_a_busy_receiver_without_a_deadline() {
+        // two answers queued; the first is not read yet: the second waits, with no deadline,
+        // until the driver frees the receiver
+        let mut v = Vc4::bcm2835(1920, 1080);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]));
+        assert!(cec_send(&mut v, &[0x40, 0x9f]));
+        v.tick(10_000_000);
+        assert!(v.irq_hdmi());
+        v.tick(20_000_000);
+        assert_eq!(v.next_event(), None);
+        // the driver's receive handler
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | CEC_CLEAR_RECEIVE_OFF);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_CLEAR_RECEIVE_OFF);
+        v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
+        assert_eq!(v.next_event(), Some(20_000_001));
+        v.tick(20_000_001);
+        assert!(v.irq_hdmi());
+        assert_eq!(v.hdmi_read(H_CEC_RX_DATA_1 as u64) >> 8 & 0xff, 0x9e, "CEC Version");
+    }
+
     #[test]
     fn cec_tv_answers() {
         let mut v = Vc4::bcm2835(1920, 1080);
-        let send = |v: &mut Vc4, msg: &[u8]| {
-            for (i, b) in msg.iter().enumerate() {
-                let o = H_CEC_TX_DATA_1 + 4 * (i / 4);
-                let w = v.hdmi_read(o as u64) & !(0xff << (8 * (i % 4))) | (*b as u32) << (8 * (i % 4));
-                v.hdmi_write(o as u64, w);
-            }
-            let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64) & !(CEC_START_XMIT_BEGIN | 0xf << 16);
-            v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | (msg.len() as u32 - 1) << 16 | CEC_START_XMIT_BEGIN);
-            let good = v.hdmi_read(H_CEC_CNTRL_1 as u64) & CEC_TX_STATUS_GOOD != 0;
-            // the driver's interrupt handler
-            assert!(v.hdmi_read(H_CPU_STATUS as u64) & CPU_CEC != 0);
-            let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
-            v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_START_XMIT_BEGIN);
-            v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
-            good
-        };
+        let send = cec_send;
         v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
         assert!(send(&mut v, &[0x40]), "the TV acknowledges a poll");
         assert!(!send(&mut v, &[0x44]), "logical address 4 is free");
