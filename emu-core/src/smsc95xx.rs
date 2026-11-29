@@ -287,8 +287,12 @@ impl Smsc95xx {
         let mut out = Vec::new();
         while let Some(f) = self.rx_queue.front() {
             let size = f.len() + 4 + if coe { 2 } else { 0 }; // with the FCS and the checksum
-            if out.len() + 4 + offset + size > max && !out.is_empty() { break; }
+            // the previous frame's padding to 4 bytes (the driver's align_count), only when this
+            // frame follows it: a transfer ends with its last frame
+            let pad = (4 - out.len() % 4) % 4;
+            if !out.is_empty() && out.len() + pad + 4 + offset + size > max { break; }
             let f = self.rx_queue.pop_front().unwrap();
+            out.resize(out.len() + pad, 0);
             let mut sts = (size as u32) << 16;
             if f[0] & 1 != 0 { sts |= if f[..6] == [0xff; 6] { RX_STS_BF } else { RX_STS_MF }; }
             if u16::from_be_bytes([f[12], f[13]]) >= 0x0600 { sts |= RX_STS_FT; }
@@ -304,9 +308,6 @@ impl Smsc95xx {
             }
             self.rx_frames += 1;
             if !several { break; }
-            let pad = (4 - (size + offset) % 4) % 4;
-            if self.rx_queue.is_empty() { break; }
-            out.resize(out.len() + pad, 0);
         }
         (!out.is_empty()).then_some(out)
     }
@@ -546,6 +547,21 @@ mod tests {
         mdio_wr(&mut l, 0, BMCR_ANENABLE | BMCR_ANRESTART);
         assert!(l.has_input_ep(3), "second negotiation not reported");
         assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
+    }
+
+    /// A full transfer ends with the last frame, not with padding for a frame that does not fit.
+    #[test]
+    fn full_rx_transfer_ends_without_padding() {
+        let mut l = Smsc95xx::new();
+        up(&mut l);
+        wr(&mut l, COE_CR, 0);
+        for _ in 0..3 { l.receive(&[0x02; 61]); }
+        // each frame: 4 status + 2 offset + 61 + 4 FCS = 71 bytes, padded to 72
+        let t = l.data_in(1, 143).unwrap();
+        assert_eq!(t.len(), 72 + 71, "two frames, no trailing pad");
+        assert_eq!(l.rx_queue.len(), 1);
+        let t = l.data_in(1, 143).unwrap();
+        assert_eq!(t.len(), 71);
     }
 
     #[test]
