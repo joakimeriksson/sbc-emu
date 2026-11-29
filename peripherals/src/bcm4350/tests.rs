@@ -12,8 +12,8 @@ struct Host {
 
 impl Master for Host {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> bool {
-        let o = (addr - HOST) as usize;
-        buf.copy_from_slice(&self.mem[o..o + buf.len()]);
+        let Some(r) = self.range(addr, buf.len()) else { return false };
+        buf.copy_from_slice(&self.mem[r]);
         true
     }
     fn write(&mut self, addr: u64, data: &[u8]) -> bool {
@@ -21,13 +21,18 @@ impl Master for Host {
             self.msis.push(u32::from_le_bytes(data.try_into().unwrap()));
             return true;
         }
-        let o = (addr - HOST) as usize;
-        self.mem[o..o + data.len()].copy_from_slice(data);
+        let Some(r) = self.range(addr, data.len()) else { return false };
+        self.mem[r].copy_from_slice(data);
         true
     }
 }
 
 impl Host {
+    /// Host memory at `addr`, if all of it is there (nothing answers elsewhere).
+    fn range(&self, addr: u64, len: usize) -> Option<std::ops::Range<usize>> {
+        let o = usize::try_from(addr.checked_sub(HOST)?).ok()?;
+        (o.checked_add(len)? <= self.mem.len()).then_some(o..o + len)
+    }
     fn put(&mut self, addr: u64, data: &[u8]) {
         let o = (addr - HOST) as usize;
         self.mem[o..o + data.len()].copy_from_slice(data);
@@ -322,4 +327,48 @@ fn scans_while_a_soft_ap() {
     let after = c.tcm16(D2H_W);
     let kinds: Vec<u8> = (before..after).map(|i| h.get(bases[2] + 24 * i as u64, 1)[0]).collect();
     assert_eq!(kinds.iter().filter(|&&k| k == MSG_WL_EVENT).count(), Network::defaults().len() + 1, "{kinds:?}");
+}
+
+/// Rings the host placed at the top of the address space: the item addresses wrap past the
+/// end (and reach no memory) instead of overflowing.
+#[test]
+fn rings_at_the_top_of_the_address_space() {
+    let (mut c, mut h, _) = booted();
+    let shared = tcm32(&mut c, &mut h, RAM_BASE + RAM_SIZE - 4);
+    let info = tcm32(&mut c, &mut h, shared + 48);
+    let ringmem = tcm32(&mut c, &mut h, info);
+    // control submission (ring 0) and control completion (ring 2) near u64::MAX
+    set_tcm(&mut c, &mut h, ringmem + 8, u64::MAX - 0x40, 8);
+    set_tcm(&mut c, &mut h, ringmem + 2 * 16 + 8, u64::MAX - 0x40, 8);
+    set_tcm(&mut c, &mut h, H2D_R, 2, 2);
+    set_tcm(&mut c, &mut h, H2D_W, 4, 2);
+    c.bar_write(0, 0x2000 + PCIE2_H2D_MAILBOX_0 as u64, 1, 4, &mut h);
+    assert_eq!(c.tcm16(H2D_R), 4, "both items read (as zeros: nothing answers there)");
+    // a completion for the control completion ring at the top as well
+    set_tcm(&mut c, &mut h, D2H_W, 3, 2);
+    set_tcm(&mut c, &mut h, D2H_R, 3, 2);
+    c.fw.as_mut().unwrap().completions[0].push_back(vec![MSG_IOCTL_CMPLT; 24]);
+    c.bar_write(0, 0x2000 + PCIE2_H2D_MAILBOX_0 as u64, 1, 4, &mut h);
+    assert_eq!(c.tcm16(D2H_W), 4);
+}
+
+/// With MSI off (`pci=nomsi`) a pending, unmasked mailbox interrupt asserts INTA, until the
+/// command register disables INTx or the host acknowledges it.
+#[test]
+fn legacy_intx_without_msi() {
+    let (mut c, mut h, bases) = booted();
+    cfg_write(&mut c, CAP_MSI, (CAP_EXP as u32) << 8 | 5, &mut h);
+    assert!(!c.intx());
+    let resp = HOST + 0x80_0000;
+    let req = HOST + 0x90_0000;
+    h.put(req, b"cur_etheraddr\0");
+    submit(&mut c, &mut h, bases[0], 0, 40, 0, &[post(MSG_IOCTLRESP_BUF_POST, 7, resp, 8192), ioctl(262, 1, req, 14, 6)]);
+    assert!(h.msis.is_empty(), "no MSI");
+    assert!(c.intx());
+    cfg_write(&mut c, 0x04, 0x6 | pci::CMD_INTX_DISABLE as u32, &mut h);
+    assert!(!c.intx(), "INTx disabled");
+    cfg_write(&mut c, 0x04, 0x6, &mut h);
+    assert!(c.intx());
+    c.bar_write(0, 0x2000 + PCIE2_MAILBOXINT as u64, 0xffff_ffff, 4, &mut h);
+    assert!(!c.intx(), "acknowledged");
 }

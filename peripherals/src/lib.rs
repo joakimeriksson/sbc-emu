@@ -9,7 +9,7 @@
 //! | `act8846` | Active-Semi ACT8846 PMIC | not attached by a board yet |
 //! | `syr82x` | Silergy SYR827/SYR828 regulators | not attached by a board yet |
 //! | `hym8563` | Haoyu HYM8563 RTC | not attached by a board yet |
-//! | `bcm43455` | Broadcom BCM43455 Wi-Fi on SDIO (brcmfmac): backplane, cores, TCM, SDPCM; an emulated FullMAC dongle in place of the firmware (scans, open and WPA2-PSK joins, Ethernet to a network) | not attached by a board yet |
+//! | `bcm43455` | Broadcom BCM43455 Wi-Fi on SDIO (brcmfmac): backplane, cores, TCM, SDPCM; an emulated FullMAC dongle in place of the firmware (scans, open and WPA2-PSK joins, Ethernet to a network); the dongle also serves `bcm4350` | no board puts it on SDIO now: the RK3288 (Tinker Board) keeps the SDIO0 hookup in `rockchip-rk3288/src/devices.rs` but inserts no card; its dongle runs on the Jetson Orin Nano through `bcm4350` |
 //! | `bcm4350` | Broadcom BCM4350 Wi-Fi on PCIe (brcmfmac): configuration space, BAR0 backplane window, PCIe2 mailboxes, TCM; the `bcm43455` dongle behind msgbuf rings in place of the firmware | Jetson Orin Nano |
 //! | `pci` | a PCI Express function's configuration space, the `Function` trait cards implement, bus mastering | `bcm4350`, `rtl8168` |
 //! | `rtl8168` | Realtek RTL8111H Gigabit Ethernet (r8169 and Realtek's r8168): registers, PHY, rings, offloads, timer; `Rtl8111` puts it behind a PCI Express function with MSI and MSI-X | Jetson Nano, Jetson Orin Nano |

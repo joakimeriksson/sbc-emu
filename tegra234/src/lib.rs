@@ -202,6 +202,7 @@ impl Soc {
         if let Some(pcie) = self.pcie.as_mut() {
             pcie.tick(now, &mut self.ram);
             self.gic.set_line((pcie::C1.msi_spi + 32) as usize, pcie.msi_irq());
+            self.gic.set_line((pcie::C1.intr_spi + 32) as usize, pcie.intx_irq());
         }
         if let Some(xhci) = self.xhci.as_mut() {
             let mut dma = peripherals::dma::Dma { ram: &mut self.ram, base: RAM_BASE };
@@ -295,15 +296,19 @@ impl Soc {
             let firmware = self.firmware.as_ref().ok_or(Fault::Unmapped)?;
             bytes.copy_from_slice(&firmware.bpmp.sram[offset..offset + N]);
         } else if let Some(pcie) = self.pcie.as_mut().filter(|p| p.contains(addr)) {
+            // reads have no side effects on the lines today; a card's read that changed
+            // one (or a power change seen now) still gets its service pass
+            let lines = (pcie.msi_irq(), pcie.intx_irq());
             pcie.powered = self.firmware.as_ref().is_some_and(|f| f.bpmp.pcie_available(pcie::C1.controller));
             pcie.now = self.now;
             let value = pcie.read(addr, N, &mut self.ram);
             bytes.copy_from_slice(&value.to_le_bytes()[..N]);
-            self.interrupts_changed = true;
+            self.interrupts_changed |= (pcie.msi_irq(), pcie.intx_irq()) != lines;
         } else if let Some(pcie) = eth::controller(&mut self.eth, &self.firmware, self.now, addr) {
+            let lines = (pcie.msi_irq(), pcie.intx_irq());
             let value = pcie.read(addr, N, &mut self.ram);
             bytes.copy_from_slice(&value.to_le_bytes()[..N]);
-            self.interrupts_changed = true;
+            self.interrupts_changed |= (pcie.msi_irq(), pcie.intx_irq()) != lines;
         } else if N == 8 && addr.is_multiple_of(8) {
             bytes[..4].copy_from_slice(&self.device_read(addr)?.to_le_bytes());
             bytes[4..].copy_from_slice(&self.device_read(addr + 4)?.to_le_bytes());
