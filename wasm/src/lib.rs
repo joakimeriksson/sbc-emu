@@ -324,12 +324,15 @@ pub unsafe extern "C" fn sbc_boot_pi3_sd(model: u32, ram_mb: u32, sectors: f64) 
 }
 
 /// Resume a Raspberry Pi 3 snapshot made natively (`--board pi3b --model ...` with the same card
-/// image of `sectors` sectors, and `--display kms` when `sbc_kms` gave a mode). 0 on success.
+/// image of `sectors` sectors, its display as the card sets it up: KMS with the card's outputs
+/// when its `config.txt` loads `vc4-kms-v3d`, as `pi3_boot` does; a native `--display fb` run of
+/// such a card does not restore here). 0 on success.
 #[no_mangle]
 pub unsafe extern "C" fn sbc_restore_pi3(model: u32, ram_mb: u32, sectors: f64, snap: *const u8, len: usize) -> i32 {
     let model = pi3_model(model);
     let mut m = pi3_machine(model, ram_mb, WebDisk::card(sectors));
-    if KMS.with(|c| c.get()).0 > 0 { let (w, h) = pi3_monitor(); m.enable_kms(w, h, Default::default()); }
+    let boot = m.soc.sd.disk.as_mut().and_then(|d| bcm2837::boot::read_sd_boot(d.as_mut(), model).ok());
+    if let Some(b) = boot.filter(|b| b.kms) { let (w, h) = pi3_monitor(); m.enable_kms(w, h, b.outputs); }
     if m.restore(std::slice::from_raw_parts(snap, len)).is_err() { return -1; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi3(Box::new(m), Pi3Boot { model, ram_mb, direct: None }), None)));
     0
@@ -577,7 +580,8 @@ fn s31_run(m: &mut esp32s31::Machine, rx: &mut std::collections::VecDeque<u8>, b
 }
 
 /// Which board is running: 0 none, 1 the Pi 4, 2 the Tinker Board, 3 the Orange Pi One, 4 the
-/// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano.
+/// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano,
+/// 9 the Raspberry Pi 3.
 #[no_mangle]
 pub extern "C" fn sbc_board() -> u32 {
     with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(..) => 4, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(_) => 8 }).unwrap_or(0)
