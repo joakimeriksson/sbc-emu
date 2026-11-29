@@ -6,6 +6,8 @@ fixture=${1:-cache/jetson-r3644}
 emulator=${SBC_EMU:-target/release/sbc-emu}
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
+. tests/gpu/orin/fixture.sh
+check_orin_initramfs "$fixture/probe-initramfs.cpio.gz"
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 mkdir -p "$work/root/modules" "$work/root/lib" "$work/packages" "$fixture/userspace-debs"
@@ -88,7 +90,7 @@ gzip -n "$work/cuda.cpio"
 cat "$fixture/probe-initramfs.cpio.gz" "$work/cuda.cpio.gz" > "$work/initramfs.cpio.gz"
 
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
-    -e 's/nvmap nvgpu/nvmap nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
+    -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
     scripts/jetson-orin-nano-gpu-power.txt > "$work/cuda.txt"
 printf 'serial /cuda-probe; echo "CUDA_PROBE_" "STATUS=$?"; /cuda-vadd; echo "CUDA_VADD_" "STATUS=$?"\\r\n' >> "$work/cuda.txt"
 printf 'wait-serial CUDA_VADD_ STATUS=\nquit\n' >> "$work/cuda.txt"
@@ -98,7 +100,7 @@ if [ "${SBC_ORIN_WASM:-0}" = 1 ]; then
     exit
 fi
 
-"$emulator" run --board jetson-orin-nano-4gb --gpu on \
+"$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
     --kernel "$fixture/Image" --initrd "$work/initramfs.cpio.gz" \
     --script "$work/cuda.txt" --timeout ${SBC_CUDA_TIMEOUT:-180} > "$work/boot.log" 2>&1 || {
         cp "$work/boot.log" "$fixture/cuda-boot.log"

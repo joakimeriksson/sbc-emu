@@ -11,7 +11,9 @@ cd "$(dirname "$0")/../.."
 fixture=cache/jetson-r3644
 emulator=${SBC_EMU:-target/release/sbc-emu}
 suites=${*:-gles2test gltest}  # gles32test hangs after compute_ssbo; name it to run it
+. tests/gpu/orin/fixture.sh
 test -s "$fixture/egl-initramfs.cpio.gz" || sh tests/gpu/run-orin-egl.sh > /dev/null
+check_orin_initramfs "$fixture/egl-initramfs.cpio.gz"
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 debs="$fixture/userspace-debs"
@@ -116,7 +118,7 @@ cat "$fixture/egl-initramfs.cpio.gz" "$work/gl.cpio.gz" > "$work/initramfs.cpio.
 
 # Each suite: the GPU through NVIDIA's EGL, then llvmpipe through Mesa's, then the comparison.
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
-    -e 's/nvmap nvgpu/nvmap nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
+    -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
     scripts/jetson-orin-nano-gpu-power.txt > "$work/gl.txt"
 vendors=/usr/share/glvnd/egl_vendor.d
 for suite in $suites; do
@@ -134,7 +136,7 @@ for suite in $suites; do
 done
 printf 'quit\n' >> "$work/gl.txt"
 
-"$emulator" run --board jetson-orin-nano-4gb --gpu on --kernel "$fixture/Image" \
+"$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" --kernel "$fixture/Image" \
     --initrd "$work/initramfs.cpio.gz" --script "$work/gl.txt" --timeout "${SBC_GL_TIMEOUT:-1800}" \
     > "$work/boot.log" 2>&1 || {
         cp "$work/boot.log" "$fixture/gl-boot.log"
