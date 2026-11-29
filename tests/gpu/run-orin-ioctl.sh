@@ -6,6 +6,8 @@ fixture=${1:-cache/jetson-r3644}
 emulator=${SBC_EMU:-target/release/sbc-emu}
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
+. tests/gpu/orin/fixture.sh
+check_orin_initramfs "$fixture/probe-initramfs.cpio.gz"
 
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
@@ -35,7 +37,7 @@ if [ "${SBC_ORIN_WASM:-0}" = 1 ]; then
     exit
 fi
 
-"$emulator" run --board jetson-orin-nano-4gb --gpu on \
+"$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
     --kernel "$fixture/Image" --initrd "$work/initramfs.cpio.gz" \
     --script "$work/ioctl.txt" --timeout 60 >"$work/boot.log" 2>&1 || {
         cat "$work/boot.log"

@@ -628,4 +628,33 @@ mod tests {
         assert_eq!(csd_sectors(5119), 4096);
         assert_eq!(csd_sectors(5120), 5120);
     }
+
+    /// Send command `idx` (response type `resp_ty`, with a data phase if `data`) and return
+    /// whether it raised transfer complete; the status is cleared before each command.
+    fn cmd(s: &mut Sdhci, idx: u32, arg: u32, resp_ty: u32, data: bool, mode: u32) -> bool {
+        s.write(INTSTAT as u64 * 4, u32::MAX, 4, &mut []);
+        s.write(ARG as u64 * 4, arg, 4, &mut []);
+        let word = (idx << 24) | (u32::from(data) << 21) | (resp_ty << 16) | mode;
+        s.write(CMD as u64 * 4, word, 4, &mut []);
+        s.read(INTSTAT as u64 * 4) & INT_XFER_DONE != 0
+    }
+
+    /// CMD12's transfer complete is the end of busy: Linux sends a read's stop as R1 (no busy)
+    /// and a write's as R1b, and sdhci reports a stray transfer complete after a command
+    /// without data as an error.
+    #[test]
+    fn stop_raises_transfer_complete_only_for_busy_or_a_running_transfer() {
+        let mut s = Sdhci::new(Some(Box::new(MemDisk(vec![0; 64 * 512]))));
+        s.write(INTEN as u64 * 4, u32::MAX, 4, &mut []);
+        // R1 stop with nothing running: no transfer complete
+        assert!(!cmd(&mut s, 12, 0, 2, false, 0));
+        // R1b stop: the end of busy
+        assert!(cmd(&mut s, 12, 0, 3, false, 0));
+        // R1 stop cutting an open-ended multi-block read short
+        s.write(BLKSIZE as u64 * 4, 512, 4, &mut []);
+        assert!(!cmd(&mut s, 18, 0, 2, true, (1 << 4) | (1 << 5)));
+        assert!(s.xfer == Xfer::Read);
+        assert!(cmd(&mut s, 12, 0, 2, false, 0));
+        assert!(s.xfer == Xfer::None);
+    }
 }

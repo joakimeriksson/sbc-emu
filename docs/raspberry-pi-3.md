@@ -86,8 +86,8 @@ Compatibility labels in the plan's terms:
   `bcm2710-rpi-3-b-plus.dtb` (bus addresses at 0x7e…, `dma-ranges` through 0xc000_0000) but listing
   only modelled devices, with fixed clocks for the UARTs, SD host and I²C, firmware clocks for the
   display. `dtoverlay=vc4-kms-v3d` adds what the overlay enables (the HVS, pixel valves, HDMI, its
-  DDC bus, the transposer, 256 MiB of CMA); other `dtoverlay`/`dtparam` lines are reported and
-  ignored.
+  DDC bus, the transposer, and up to 256 MiB of CMA: at most a quarter of Linux's RAM, 236 MiB on a
+  3B+); other `dtoverlay`/`dtparam` lines are reported and ignored.
 - **vendor_image_compatibility**: the stock Raspberry Pi OS Lite image boots unmodified (writes go
   to a copy-on-write overlay).
 - **tested_cpu_count**: 4 (`--smp 1..4`).

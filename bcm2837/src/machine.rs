@@ -132,7 +132,7 @@ pub struct Soc {
     pub cur: usize,
     pub local: LocalIntc,
     pub armctrl: ArmCtrl,
-    /// UART0 (PL011): Bluetooth's (3B+, 3A+), else a spare serial port
+    /// UART0 (PL011): Bluetooth's (3B+, 3A+), else a spare serial port (ttyAMA1, by its `serial1` alias)
     pub uart: Pl011,
     /// the mini UART: the serial console (ttyS0)
     pub aux: AuxUart,
@@ -1087,9 +1087,10 @@ impl Machine {
         self.soc.usb.save_state(&mut w);
         { use emu_core::snap::Snap; self.soc.devs.save(&mut w); self.soc.tree.save(&mut w); }
         for r in self.soc.asb { w.u32(r); }
-        // GPIO, DMA, the display pipeline
+        // GPIO, DMA, the firmware's clock rates and GPIO expander, the display pipeline
         self.soc.gpio.save_state(&mut w);
         self.soc.dma.save_state(&mut w);
+        self.soc.mbox.save_firmware_state(&mut w);
         w.bool(self.soc.vc4.is_some());
         if let Some(v) = self.soc.vc4.as_ref() { v.save_state(&mut w); }
         emu_core::snap::save_ram(&mut w, &self.soc.ram);
@@ -1153,6 +1154,7 @@ impl Machine {
         for x in self.soc.asb.iter_mut() { *x = r.u32().map_err(e)?; }
         self.soc.gpio.load_state(&mut r).map_err(e)?;
         self.soc.dma.load_state(&mut r).map_err(e)?;
+        self.soc.mbox.load_firmware_state(&mut r).map_err(e)?;
         let kms = r.bool().map_err(e)?;
         if kms != self.soc.vc4.is_some() {
             return Err(format!("the snapshot was taken with --display {} (this machine: --display {})", if kms { "kms" } else { "fb" }, if kms { "fb" } else { "kms" }));
