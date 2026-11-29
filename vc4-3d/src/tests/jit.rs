@@ -10,6 +10,15 @@ fn random_programs_match_the_interpreter() {
     }
 }
 
+/// Programs with branches, r5 writes, rotations and instruction budgets: the same with the JIT
+/// as with the interpreter, and some stop on the budget.
+#[test]
+fn random_programs_with_branches_match_the_interpreter() {
+    let cases = if cfg!(debug_assertions) { 2000 } else { 20000 };
+    let budgets = crate::jit_check::check_branches(0xfeed_beef_1234_5677, cases).unwrap_or_else(|e| panic!("{e}"));
+    assert!(budgets > cases / 10, "{budgets} of {cases} stopped on the budget");
+}
+
 /// A block is not run after its instructions changed in memory between jobs (the worker's slots
 /// are kept from job to job, and checked against memory).
 #[test]

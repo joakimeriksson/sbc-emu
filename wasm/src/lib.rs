@@ -640,15 +640,15 @@ pub extern "C" fn sbc_vc4_jit_blocks() -> u32 {
 }
 
 /// The shared QPU JIT (`simd-jit`) against its IR's evaluation on `cases` random blocks, then
-/// the Raspberry Pi 3's QPU JIT against its interpreter on `cases` random programs
-/// (tools/wasm-qpu-jit-check.mjs): 0 if every one agreed. The report is at
+/// the Raspberry Pi 3's QPU JIT against its interpreter on `cases` random programs, and on
+/// `cases` with branches and budgets (tools/wasm-qpu-jit-check.mjs): 0 if every one agreed. The report is at
 /// `sbc_shader_jit_report` (the Jetson's check shares it).
 #[no_mangle]
 pub extern "C" fn sbc_qpu_jit_check(seed: f64, cases: u32) -> u32 {
     let (r, text) = match simd_jit::check::check(seed as u64, cases as usize) {
         Err(e) => (1, format!("simd-jit: {e}")),
-        Ok(n) => match vc4_3d::jit_check::check(seed as u64, cases as usize) {
-            Ok(ops) => (0, format!("simd-jit: {n} of {cases} blocks compiled; vc4: {ops:?}")),
+        Ok(n) => match vc4_3d::jit_check::check(seed as u64, cases as usize).and_then(|ops| Ok((ops, vc4_3d::jit_check::check_branches(seed as u64, cases as usize)?))) {
+            Ok((ops, budgets)) => (0, format!("simd-jit: {n} of {cases} blocks compiled; vc4: {ops:?}; with branches: {budgets} of {cases} stopped on the budget")),
             Err(e) => (1, format!("vc4: {e}")),
         },
     };

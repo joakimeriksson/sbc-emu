@@ -299,3 +299,124 @@ pub fn check(seed: u64, cases: usize) -> Result<BTreeMap<String, usize>, String>
     }
     Ok(ops)
 }
+
+/// Runs `cases` random programs with branches both ways: conditional relative branches
+/// forward and backward (with their delay slots, any instructions in them), r5 writes (per
+/// quad, and lane 0 replicated) and rotations by r5, TLB writes between the blocks, and a random
+/// instruction budget (so blocks are entered after branches, at branch targets, with a branch
+/// pending, and runs stop inside loops). Returns how many stopped on the budget, or what
+/// differed.
+pub fn check_branches(seed: u64, cases: usize) -> Result<usize, String> {
+    use crate::asm::{branch, nop, R1, R2};
+    use crate::qpu::{op, waddr};
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let was = crate::jit::enabled();
+    let mut r = Rng(seed | 1);
+    let mut ram = vec![0u8; 0x2_0000];
+    let (mut budgets, mut with_blocks) = (0, 0);
+    for case in 0..cases {
+        let mut prog: Vec<I> = Vec::new();
+        let mut brs: Vec<usize> = Vec::new();
+        let n = 4 + r.below(40) as usize;
+        while prog.len() < n {
+            match r.below(12) {
+                0 => {
+                    brs.push(prog.len());
+                    prog.push(I(0));
+                }
+                1 => prog.push(I(separator())),
+                2 => {
+                    if r.below(2) == 0 {
+                        let mut i = nop().add(op::OR, waddr::R5, R1, R2);
+                        if r.below(2) == 0 {
+                            i = i.ws();
+                        }
+                        prog.push(i);
+                    } else {
+                        prog.push(nop().mul(op::FMUL, waddr::R0, R1, R2).small(48));
+                    }
+                }
+                _ => prog.push(I(random_inst(&mut r))),
+            }
+        }
+        let len = prog.len();
+        for &b in &brs {
+            let target = r.below(len as u64 + 1) as i64;
+            let off = 8 * (target - (b as i64 + 4));
+            prog[b] = branch(r.below(16) as u8, true, off as i32);
+        }
+        prog.extend_from_slice(&end());
+        let bts = bytes(&prog);
+        ram[0x1000..0x1000 + bts.len()].copy_from_slice(&bts);
+        for k in 0..256 {
+            let u = word(&mut r);
+            ram[0x8000 + 4 * k..0x8000 + 4 * k + 4].copy_from_slice(&u.to_le_bytes());
+        }
+        let mut q0 = Qpu::new();
+        for k in 0..32 {
+            q0.ra[k] = vector(&mut r);
+            q0.rb[k] = vector(&mut r);
+        }
+        for k in 0..6 {
+            q0.acc[k] = vector(&mut r);
+        }
+        (q0.z, q0.n, q0.c, q0.num) = (r.next() as u16, r.next() as u16, r.next() as u16, r.below(12) as u32);
+        q0.start(0x1000, 0x8000);
+        let setup = r.next() as u32 & 0x000f_ffff;
+        q0.vrd = crate::qpu::VpmGen { setup, addr: setup & 0xff, left: 16 };
+        let vpm: Vec<u32> = (0..128 * 16).map(|_| word(&mut r)).collect();
+        for t in 0..2 {
+            for _ in 0..r.below(4) {
+                q0.tmu[t].fifo.push_back(vector(&mut r));
+            }
+        }
+        let env_seed = r.next();
+        let budget = 1 + r.below(3000);
+        let mut out = Vec::new();
+        for on in [true, false] {
+            crate::jit::set_enabled(on);
+            let mut q = q0.clone();
+            let mut env = SeqEnv { seed: env_seed, n: 0, tile: 0, host: 0, vpm: vpm.clone() };
+            let mut code = Code::default();
+            let mut ram = ram.clone();
+            let mut m = Mem::new(&mut ram);
+            let stop = q.run(&mut code, &mut m, &mut env, budget);
+            if on && code.jit.runs() > 0 {
+                with_blocks += 1;
+            }
+            code.jit.clear();
+            let tmu = format!("{:?}", q.tmu);
+            let v = (env.vpm.clone(), format!("{:?} {:?}", q.vrd, q.vwr));
+            drop(m);
+            out.push((q, (env.n, env.tile, env.host), stop, tmu, v, ram));
+        }
+        crate::jit::set_enabled(was);
+        let ((a, na, sa, ta, va, ma), (b, nb, sb, tb, vb, mb)) = (&out[0], &out[1]);
+        let text = || prog.iter().map(|i| format!("{:016x} {}", i.0, crate::disasm::disasm(i.0))).collect::<Vec<_>>().join("\n");
+        if *sa == Stop::Budget {
+            budgets += 1;
+        }
+        if sa != sb {
+            return Err(format!("case {case}: stopped {sa:?} (jit) / {sb:?}\n{}", text()));
+        }
+        if a.ra != b.ra || a.rb != b.rb {
+            return Err(format!("case {case}: the register files differ\n{}", text()));
+        }
+        if a.acc != b.acc {
+            return Err(format!("case {case}: accumulators jit {:08x?}\n   interpreter {:08x?}\n{}", a.acc, b.acc, text()));
+        }
+        if (a.z, a.n, a.c) != (b.z, b.n, b.c) {
+            return Err(format!("case {case}: flags z n c jit {:04x} {:04x} {:04x}, interpreter {:04x} {:04x} {:04x}\n{}", a.z, a.n, a.c, b.z, b.n, b.c, text()));
+        }
+        if (a.unif, a.insns, a.pc, na) != (b.unif, b.insns, b.pc, nb) {
+            return Err(format!("case {case}: uniforms, instructions, pc or fetches differ\n{}", text()));
+        }
+        if ta != tb || va != vb || ma != mb {
+            return Err(format!("case {case}: the TMU's state, the VPM or memory differ\n{}", text()));
+        }
+    }
+    if simd_jit::available() && crate::jit::enabled() && with_blocks < cases / 2 {
+        return Err(format!("blocks ran in only {with_blocks} of {cases} programs"));
+    }
+    Ok(budgets)
+}

@@ -1,5 +1,6 @@
 // The QPU JIT in the browser build: the shared simd-jit backend against its IR (random blocks),
-// then the Raspberry Pi 3 front end against its interpreter (random QPU programs), in
+// then the Raspberry Pi 3 front end against its interpreter (random QPU programs, then programs
+// with branches and instruction budgets), in
 // web/wasm/sbc-emu.wasm (simd-jit/src/check.rs, vc4-3d/src/jit_check.rs).
 //   node tools/wasm-qpu-jit-check.mjs [cases] [seed]     (SBC_WASM picks another build)
 import fs from 'node:fs';
