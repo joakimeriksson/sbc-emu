@@ -520,7 +520,8 @@ impl Rtl8168 {
                 (Some([8, 0]), Some(17), _) => 1 << 18,
                 (Some([0x86, 0xdd]), _, Some(6)) => 1 << 17,
                 (Some([0x86, 0xdd]), _, Some(17)) => 1 << 18,
-                (Some([8, 0]), ..) => 3 << 17,
+                // other IP protocols: neither bit (r8168 reads bit 17 as TCP, so 3 << 17 would
+                // pass ICMP as checksummed TCP; r8169 sees no checksum either way)
                 _ => 0,
             };
             let d = dma.slice(at, 16).unwrap();
@@ -571,6 +572,11 @@ pub struct Rtl8111 {
 
 impl Rtl8111 {
     pub fn new(mac: [u8; 6]) -> Self {
+        Self { cfg: Self::config_space(), nic: Rtl8168::new(mac), msix: Self::msix_reset(), pending: 0, level: false, messages: 0 }
+    }
+
+    /// The configuration space as the chip comes out of reset.
+    fn config_space() -> crate::pci::Config {
         use crate::pci::Config;
         let mut c = Config::endpoint(0x10ec, 0x8168, 0x02_0000, 0x15);
         c.set16(0x06, 0x0010); // a capability list
@@ -612,11 +618,16 @@ impl Rtl8111 {
         c.writable(CAP_MSIX + 2, 2, (MSIX_ENABLE | MSIX_FUNCTION_MASK) as u32);
         c.set32(CAP_MSIX + 4, 4);
         c.set32(CAP_MSIX + 8, MSIX_PBA as u32 | 4);
+        c
+    }
+
+    /// The MSI-X table out of reset: every vector masked.
+    fn msix_reset() -> [u32; 4 * MSIX_VECTORS] {
         let mut msix = [0; 4 * MSIX_VECTORS];
         for k in 0..MSIX_VECTORS {
             msix[4 * k + 3] = 1; // masked
         }
-        Self { cfg: c, nic: Rtl8168::new(mac), msix, pending: 0, level: false, messages: 0 }
+        msix
     }
 
     fn master_enabled(&self) -> bool {
@@ -674,18 +685,29 @@ impl Rtl8111 {
         }
     }
 
-    /// The legacy INTA line (with neither MSI nor MSI-X enabled).
-    pub fn intx(&self) -> bool {
-        self.level
-            && self.msix_control() & MSIX_ENABLE == 0
-            && crate::pci::msi_target(&self.cfg, CAP_MSI).is_none()
-            && self.cfg.command() & 1 << 10 == 0
-    }
 }
 
 impl crate::pci::Function for Rtl8111 {
     fn config(&mut self) -> &mut crate::pci::Config {
         &mut self.cfg
+    }
+
+    /// The legacy INTA line (with neither MSI nor MSI-X enabled).
+    fn intx(&self) -> bool {
+        self.level
+            && self.msix_control() & MSIX_ENABLE == 0
+            && crate::pci::msi_target(&self.cfg, CAP_MSI).is_none()
+            && self.cfg.command() & crate::pci::CMD_INTX_DISABLE == 0
+    }
+
+    /// PERST#: the chip, its configuration space and its MSI-X table as at power-on (the MAC
+    /// address is the eFuse's, the cable stays plugged in).
+    fn reset(&mut self) {
+        self.nic.bus_reset();
+        self.cfg = Self::config_space();
+        self.msix = Self::msix_reset();
+        self.pending = 0;
+        self.level = false;
     }
 
     fn config_written(&mut self, _offset: usize, master: &mut dyn crate::pci::Master) {
@@ -813,6 +835,9 @@ fn offload(mut f: Vec<u8>, opts1: u32, opts2: u32) -> Vec<Vec<u8>> {
     if header < ip + 20 || header > f.len() {
         return vec![f];
     }
+    // the chip finds an IPv4 datagram's transport header itself: r8168 writes the offset only
+    // for IPv6 (r8169 always does)
+    let transport = if v4 && transport == 0 { header } else { transport };
     // the datagram ends where its header says (Ethernet padding may follow; a frame to be cut is
     // whole, whatever its length field says)
     let length = u16::from_be_bytes(if v4 { [f[ip + 2], f[ip + 3]] } else { [f[ip + 4], f[ip + 5]] }) as usize;
@@ -1025,6 +1050,26 @@ mod tests {
         assert_eq!((n.rx_frames, n.rx_queue.len()), (1, 1));
     }
 
+    /// The protocol bits of a received IPv4 packet's descriptor: TCP and UDP their own, any
+    /// other protocol neither (r8168 reads bit 17 as "TCP, checksum good").
+    #[test]
+    fn receive_protocol_bits() {
+        let mut ram = vec![0; 0x10000];
+        let mut n = started(&mut ram);
+        for (proto, bits) in [(6u8, 1u32 << 17), (17, 1 << 18), (1, 0)] {
+            descriptor(&mut ram, 0x2000, OWN | RING_END | 0x3fff, 0, BASE + 0x5000);
+            let mut f = tcp_frame(10);
+            f[..6].copy_from_slice(&MAC); // to us
+            f[23] = proto;
+            n.deliver(vec![f]);
+            n.service(&mut Dma { ram: &mut ram, base: BASE });
+            let opts1 = u32::from_le_bytes(ram[0x2000..0x2004].try_into().unwrap());
+            let opts2 = u32::from_le_bytes(ram[0x2004..0x2008].try_into().unwrap());
+            assert_eq!(opts1 & 3 << 17, bits, "protocol {proto}");
+            assert_eq!(opts2, 1 << 30, "IPv4");
+        }
+    }
+
     fn tcp_frame(payload: usize) -> Vec<u8> {
         let mut f = [&[2; 6][..], &MAC, &[8, 0, 0x45, 0]].concat();
         f.extend(((40 + payload) as u16).to_be_bytes());
@@ -1044,6 +1089,18 @@ mod tests {
     fn checksum_and_segmentation_offload() {
         let out = offload(tcp_frame(99), 0, 1 << 29 | 1 << 30 | 34 << 18);
         assert!(out.len() == 1 && valid(&out[0]));
+        // r8168's IPv4 descriptor: TxIPCS_C | TxTCPCS_C without the transport offset (the
+        // chip finds it from the IP header)
+        let out = offload(tcp_frame(99), 0, 1 << 29 | 1 << 30);
+        assert!(out.len() == 1 && valid(&out[0]), "r8168's IPv4 descriptor");
+        // and with IP options (IHL 6): the transport header after them
+        let mut opt = tcp_frame(20);
+        opt[14] = 0x46;
+        opt.splice(34..34, [1, 1, 1, 0]);
+        opt[16..18].copy_from_slice(&(24u16 + 20 + 20).to_be_bytes()); // IP with options, TCP, payload
+        let out = offload(opt, 0, 1 << 29 | 1 << 30).remove(0);
+        assert_eq!(sum(0, &out[14..38]), 0xffff);
+        assert_eq!(transport_checksum(&out[14..34], true, 6, &out[38..]), 0);
         let out = offload(tcp_frame(2500), 1 << 26 | 34 << 18, 1000 << 18);
         assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [1054, 1054, 554]);
         for (k, f) in out.iter().enumerate() {

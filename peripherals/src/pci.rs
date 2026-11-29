@@ -179,6 +179,9 @@ pub trait Function: Send {
     fn intx(&self) -> bool {
         false
     }
+    /// PERST# asserted (a fundamental reset): back to the power-on state. Cards whose driver
+    /// resets them by other means may keep their state.
+    fn reset(&mut self) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 

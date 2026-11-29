@@ -1,7 +1,9 @@
 //! The developer kit carrier's (P3768) onboard Gigabit Ethernet: a Realtek RTL8111H behind PCIe
 //! controller C8 (`0008:01:00.0`, as on the board), on sbc-net's virtual network (DHCP, DNS,
 //! ICMP; with NAT also TCP/UDP to the host's network). The image's `r8168` (NVIDIA's build of
-//! Realtek's driver) or mainline `r8169` drives it as `eth0`.
+//! Realtek's driver) drives it as `eth0`, with MSI-X (or MSI, or INTA on the "intr" SPI).
+//! Mainline's `r8169` drives the same model on the Jetson Nano; on the Orin it is untested
+//! (JetPack's kernel does not build it, and Alpine's lacks the Tegra234 PCIe host driver).
 
 use crate::{pcie, Machine, Soc};
 use peripherals::rtl8168::Rtl8111;
@@ -47,8 +49,9 @@ impl Soc {
             eth.next = now + if busy { 1_000_000 } else { 10_000_000 };
         }
         eth.receiving = receiving;
-        let msi = eth.pcie.msi_irq();
+        let (msi, intx) = (eth.pcie.msi_irq(), eth.pcie.intx_irq());
         self.gic.set_line((pcie::C8.msi_spi + 32) as usize, msi);
+        self.gic.set_line((pcie::C8.intr_spi + 32) as usize, intx);
     }
 
     /// When the network is next polled (while the NIC receives), or the NIC's timer is due.

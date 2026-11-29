@@ -104,7 +104,10 @@ up through the BPMP (power domain `pcie_x4ca`, core clock, APB and core resets, 
 controller state) and its two P2U PHYs (`phy@3f40000`, `phy@3f50000`), trains the link and
 enumerates `0008:01:00.0` (`10ec:8168` rev 15); JetPack's `r8168.ko` (NVIDIA's build of
 Realtek's vendor driver 8.051.02) takes it as `eth0`, with MSI-X through the DesignWare MSI
-controller. Mainline's `r8169` drives the same model. Behind the cable is the same virtual
+controller (MSI and the legacy INTA work too). Mainline's `r8169` drives the same NIC model on
+the Jetson Nano; on the Orin it is untested: JetPack's 5.15 kernel does not build it, and Alpine's
+kernel lacks the Tegra234 PCIe host driver. Asserting PERST# (unbinding the controller, suspend)
+resets the NIC, its configuration space and its MSI-X table. Behind the cable is the same virtual
 network as on the other boards (sbc-net: DHCP, DNS, ICMP), and `nat` relays the guest's TCP and
 UDP through the host's sockets. `--net local` keeps the network isolated. Without `--net` the
 cable is unplugged: the controller is not in the device tree. `--net` turns the BPMP on.

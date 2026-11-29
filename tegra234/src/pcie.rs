@@ -426,7 +426,14 @@ impl Pcie {
                 return; // write-one-to-clear, and nothing is pending
             }
             let v = merge(self.appl_read(o), addr, value, len);
+            let was = self.appl[(o / 4) as usize];
             self.appl[(o / 4) as usize] = v;
+            // PERST# asserted (the pin mux's PEX_RST cleared): the card resets
+            if o == APPL_PINMUX && was & APPL_PINMUX_PEX_RST != 0 && v & APPL_PINMUX_PEX_RST == 0 {
+                if let Some(card) = self.card.as_mut() {
+                    card.reset();
+                }
+            }
         } else if (i.dbi..i.dbi + DBI_SIZE).contains(&addr) {
             self.dbi_write((addr - i.dbi) as usize, value as u32, len.min(4));
         } else if (i.atu_dma..i.atu_dma + ATU_DMA_SIZE).contains(&addr) {
@@ -718,6 +725,30 @@ mod tests {
             c.service(port);
         });
         assert!(p.msi_irq());
+        assert!(!p.intx_irq(), "MSI-X on: no INTA");
+
+        // PERST# asserted and released: the card is as at power-on (its BARs, command,
+        // MSI-X control and table, its registers); the controller's iATU stays
+        p.write(C8.appl + APPL_PINMUX as u64, 0, 4, &mut ram);
+        p.write(C8.appl + APPL_PINMUX as u64, APPL_PINMUX_PEX_RST as u64, 4, &mut ram);
+        assert_eq!(p.read(config + 0x04, 2, &mut ram), 0, "command");
+        assert_eq!(p.read(config + 0x18, 4, &mut ram), 0x4, "BAR2");
+        assert_eq!(p.read(config + 0xb2, 2, &mut ram) & 0x8000, 0, "MSI-X off");
+        // without MSI or MSI-X a rising interrupt holds INTA, which the C8 "intr" SPI carries
+        p.write(config + 0x18, MEM_BUS, 4, &mut ram);
+        p.write(config + 0x20, MEM_BUS + 0x4000, 4, &mut ram);
+        p.write(config + 0x04, 0x6, 2, &mut ram);
+        assert_eq!(p.read(mem + 0x400c, 4, &mut ram), 1, "MSI-X vector 0 masked again");
+        assert_eq!(p.read(mem + 0x3c, 2, &mut ram), 0, "IntrMask cleared");
+        p.write(mem + 0x3c, 0x20, 2, &mut ram);
+        p.with_card(&mut ram, |c: &mut Rtl8111, port| {
+            c.nic.set_link(false);
+            c.nic.set_link(true);
+            c.service(port);
+        });
+        assert!(p.intx_irq());
+        p.write(config + 0x04, 0x6 | 1 << 10, 2, &mut ram);
+        assert!(!p.intx_irq(), "INTx disabled");
     }
 
     const RAM_BASE_FOR_TEST: u64 = crate::RAM_BASE;
