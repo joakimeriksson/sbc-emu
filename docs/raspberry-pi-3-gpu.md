@@ -55,11 +55,17 @@ browser build stays on one thread). The QPUs stay interpreted.
   tile starts from the buffer the previous tile's last store cleared; a worker clears its buffer
   before each tile, which is the same (the first tile of the queue starts from the buffer as it
   is). A tile list that stops the job (a halt, a bad packet) is found before the tiles are
-  handed out, and nothing after it is rendered, as on one thread.
+  handed out, and nothing after it is rendered, as on one thread. A tile list with a packet that
+  changes more than its own tile (the frame or tile buffer configuration, clear colours, tile
+  coordinates, loads, stores) would carry that into the next tile on one thread, so a queue
+  with such a list is rendered on one thread; the binner's lists have only primitives and GL
+  state. A semaphore wait in a tile list takes the semaphore when the job ends (nothing raises
+  it during a rendering job, so the order does not matter).
 - **Vertices:** before the tiles are rendered, their lists are scanned for the vertices they use,
   and all workers run the vertex shader over them in 128-vertex chunks (8 batches of 16) into a
   cache the render workers share. A binning job does the same for the coordinate shader over all
-  its draws before binning them (the binning itself stays on one thread). A vertex's outputs do
+  its draws before binning them (the binning itself stays on one thread); it collects at most
+  4M vertex indices (repeats dropped), and binning shades whatever is left as it goes. A vertex's outputs do
   not depend on the other vertices of its batch, so this gives the same outputs as one thread,
   which shades vertices as the primitives ask for them.
 - **No thread indices or shared VPM:** unlike the V3D 4.2, the VideoCore IV has no per-thread
@@ -138,8 +144,10 @@ fast path, 50 ms with 16 threads (Apple M5 Max, 18 cores, shared with other jobs
 
 **Replays** of glmark2's scenes captured in the guest (1 s of each at 1920x1080,
 `SBC_VC4_CAPTURE`, then `vc4-replay` with `SBC_VC4_THREADS=1` and `16`; whole replay including
-page restores, best of two, host load 16–17). Every frame and every job's statistics are the
-same with 1 and 16 threads:
+page restores, best of two, host load 16–17). Every frame, and every job's primitive and
+fragment counts, are the same with 1 and 16 threads. The QPU instruction counts are not: one
+thread shades a few vertices ahead of those used, to fill its 16-vertex batches (the build
+scene: 8,021,534 instructions on one thread, 7,649,251 on 16):
 
 | Scene | jobs | 1 thread | 16 threads | |
 |---|---|---|---|---|
