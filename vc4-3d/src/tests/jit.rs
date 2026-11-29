@@ -42,3 +42,36 @@ fn changed_code_is_not_run_again() {
         assert!(code.jit.runs() > 0);
     }
 }
+
+/// Two programs whose code shares a slot of the worker's table (32 KiB apart), run in turn:
+/// each miss finds the block by its address without lowering the run again.
+#[test]
+fn slot_misses_do_not_lower_again() {
+    use crate::asm::*;
+    use crate::mem::Mem;
+    use crate::qpu::{op, waddr, Code, Env, Qpu};
+    struct E;
+    impl Env for E {}
+    if !simd_jit::available() || !crate::jit::enabled() {
+        return;
+    }
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ram = vec![0u8; 0x2_0000];
+    for (at, o) in [(0x1000usize, op::ADD), (0x9000, op::SUB)] {
+        let mut p = vec![ldi(waddr::R0, 7), ldi(waddr::R1, 2), nop().add(o, waddr::R0, R0, R1), nop().add(op::ADD, waddr::R1, R0, R0)];
+        p.extend_from_slice(&end());
+        let b = bytes(&p);
+        ram[at..at + b.len()].copy_from_slice(&b);
+    }
+    let mut code = Code::default();
+    let before = crate::jit::LOWERED.with(|c| c.get());
+    for k in 0..100 {
+        let mut q = Qpu::new();
+        q.start(if k % 2 == 0 { 0x1000 } else { 0x9000 }, 0x8000);
+        q.run(&mut code, &mut Mem::new(&mut ram), &mut E, 1000);
+        assert_eq!(q.acc[1][0], if k % 2 == 0 { 18 } else { 10 }, "run {k}");
+    }
+    let lowered = crate::jit::LOWERED.with(|c| c.get()) - before;
+    assert!(lowered <= 4, "{lowered} runs lowered");
+    assert!(code.jit.runs() >= 100);
+}

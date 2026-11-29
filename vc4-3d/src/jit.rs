@@ -26,7 +26,7 @@ use crate::mem::Mem;
 use crate::qpu::{add_float_in, add_float_out, decode, op, raddr, sig, small_imm, waddr, Env, Inst, Kind, Qpu, V, ZERO};
 use simd_jit::{Bin, Builder, Id, Un};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Register numbers in the block's state: regfile A, regfile B, the accumulators r0..r5.
 const RA: u16 = 0;
@@ -746,56 +746,91 @@ fn run_of(mut word: impl FnMut(u32) -> Option<u64>) -> (Lower, usize, bool) {
     (l, n, false)
 }
 
-/// Compiled blocks by their instruction words (shared by all workers and jobs).
+/// Compiled blocks (shared by all workers and jobs): by their instruction words, and by address
+/// and first word with the words the lowering read there (so a slot-table miss at an address
+/// seen before only compares words: no lowering, no hashing of the words, a shared lock).
+#[derive(Default)]
+struct Tables {
+    by_words: HashMap<Key, Option<Arc<Block>>>,
+    by_pc: HashMap<(u32, u64), (Vec<u64>, Option<Arc<Block>>)>,
+}
 type Key = Vec<u64>;
-static CACHE: Mutex<Option<HashMap<Key, Option<Arc<Block>>>>> = Mutex::new(None);
-/// Blocks kept; past that the cache starts again.
+static CACHE: RwLock<Option<Tables>> = RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs lowered on this thread (to test that a miss at a known address does not lower).
+    pub(crate) static LOWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Blocks kept; past that the cache starts again (their code is freed once no worker holds
+/// them).
 const CACHE_MAX: usize = 1 << 14;
 
 /// The block at `pc`, compiled or from the cache; None if fewer than `MIN_INSNS` instructions
 /// there can be one.
 fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
-    let mut words = Vec::with_capacity(32);
-    // the run's length first (lowering is cheap next to compiling)
-    let (l, n, ends) = run_of(|k| {
+    let word = |mem: &mut Mem, k: u32| {
         let a = pc.wrapping_add(8 * k);
-        let w = mem.r32(a) as u64 | (mem.r32(a.wrapping_add(4)) as u64) << 32;
-        words.push(w);
+        mem.r32(a) as u64 | (mem.r32(a.wrapping_add(4)) as u64) << 32
+    };
+    let w0 = word(mem, 0);
+    // lowered here before and the words it read are still there: the same block
+    if let Some(t) = CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some((read, b)) = t.by_pc.get(&(pc, w0)) {
+            if read.iter().enumerate().all(|(k, &w)| word(mem, k as u32) == w) {
+                return b.clone();
+            }
+        }
+    }
+    // the run's length first (lowering is cheap next to compiling); no lock held from here to
+    // the end of compiling
+    #[cfg(test)]
+    LOWERED.with(|c| c.set(c.get() + 1));
+    let mut read = Vec::with_capacity(32);
+    let (l, n, ends) = run_of(|k| {
+        let w = word(mem, k);
+        read.push(w);
         Some(w)
     });
-    words.truncate(n);
-    if words.len() < MIN_INSNS {
-        return None;
-    }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = cache.get_or_insert_with(HashMap::new);
-    if let Some(b) = map.get(&words) {
-        return b.clone();
-    }
-    if map.len() >= CACHE_MAX {
-        map.clear();
-    }
-    let block = l.b.finish();
-    let code = simd_jit::Code::new(block);
-    if dump() {
-        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
-        for n in &code.block.ir {
-            let k = format!("{n:?}");
-            let k = match n {
-                simd_jit::Node::Un(op, _) => format!("Un {op:?}"),
-                simd_jit::Node::Bin(op, ..) => format!("Bin {op:?}"),
-                _ => k[..k.find('(').unwrap_or(k.len())].to_string(),
-            };
-            *kinds.entry(k).or_default() += 1;
+    let words: Key = read[..n].to_vec();
+    let found = if words.len() < MIN_INSNS {
+        Some(None)
+    } else {
+        CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.by_words.get(&words).cloned())
+    };
+    let b = match found {
+        Some(b) => b,
+        None => {
+            let block = l.b.finish();
+            let code = simd_jit::Code::new(block);
+            if dump() {
+                let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+                for n in &code.block.ir {
+                    let k = format!("{n:?}");
+                    let k = match n {
+                        simd_jit::Node::Un(op, _) => format!("Un {op:?}"),
+                        simd_jit::Node::Bin(op, ..) => format!("Bin {op:?}"),
+                        _ => k[..k.find('(').unwrap_or(k.len())].to_string(),
+                    };
+                    *kinds.entry(k).or_default() += 1;
+                }
+                let next = word(mem, words.len() as u32);
+                eprintln!("vc4 jit: block at {pc:#x}, {} instructions, {} nodes, {} bytes of code\n{}\n  {kinds:?}\n  then: {}", words.len(), code.block.ir.len(), code.code_bytes(),
+                          words.iter().map(|&w| format!("  {}", crate::disasm::disasm(w))).collect::<Vec<_>>().join("\n"), if ends { "the program's end".into() } else { crate::disasm::disasm(next) });
+            }
+            BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            code.compiled().then(|| Arc::new(Block { code, len: words.len() as u32, fetch: l.fetch, words: words.clone(), effects: l.effects, ends }))
         }
-        let a = pc.wrapping_add(8 * words.len() as u32);
-        let next = mem.r32(a) as u64 | (mem.r32(a.wrapping_add(4)) as u64) << 32;
-        eprintln!("vc4 jit: block at {pc:#x}, {} instructions, {} nodes, {} bytes of code\n{}\n  {kinds:?}\n  then: {}", words.len(), code.block.ir.len(), code.code_bytes(),
-                  words.iter().map(|&w| format!("  {}", crate::disasm::disasm(w))).collect::<Vec<_>>().join("\n"), if ends { "the program's end".into() } else { crate::disasm::disasm(next) });
+    };
+    let mut t = CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let t = t.get_or_insert_with(Tables::default);
+    if t.by_words.len() >= CACHE_MAX || t.by_pc.len() >= 2 * CACHE_MAX {
+        t.by_words.clear();
+        t.by_pc.clear();
     }
-    let b = code.compiled().then(|| Arc::new(Block { code, len: words.len() as u32, fetch: l.fetch, words: words.clone(), effects: l.effects, ends }));
-    BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    map.insert(words, b.clone());
+    // (another worker may have compiled the same words meanwhile: one block for them)
+    let b = if words.len() < MIN_INSNS { b } else { t.by_words.entry(words).or_insert(b).clone() };
+    t.by_pc.insert((pc, w0), (read, b.clone()));
     b
 }
 
