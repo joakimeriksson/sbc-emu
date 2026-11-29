@@ -19,7 +19,7 @@ mod mt;
 pub mod padctl;
 pub mod pcie;
 pub mod pmc;
-pub mod rtl8168;
+pub use peripherals::rtl8168;
 pub mod sdhci;
 pub mod smmu;
 pub mod sor;
@@ -78,7 +78,7 @@ const DEVICE_WINDOW: (u64, u64) = (0x0100_0000, RAM_BASE);
 const HIDREV: u32 = 2 << 16 | 0x21 << 8 | 1 << 4;
 
 /// The Cortex-A57 r1p1 (MIDR 0x411fd071); its GIC is memory-mapped (GICv2).
-pub const CORTEX_A57: CpuProfile = CpuProfile { midr: 0x411f_d071, gic_sysregs: false };
+pub const CORTEX_A57: CpuProfile = CpuProfile { midr: 0x411f_d071, gic_sysregs: false, csv3: false };
 pub const NCPU: usize = 4;
 
 /// Fuse values the kernel reads at boot (offset in the fuse block: 0x100 + the fuse's).
@@ -496,6 +496,10 @@ pub fn core_mpidr(k: usize) -> u64 {
 }
 
 pub struct Machine {
+    /// the host threads of `--threads multi`; first, so that they are stopped and joined before
+    /// the cores and the SoC they point into are dropped
+    #[cfg(not(target_arch = "wasm32"))]
+    mt: Option<mt::Mt>,
     pub cpus: Vec<Cpu>,
     pub state: Vec<CoreState>,
     pub soc: Soc,
@@ -513,8 +517,6 @@ pub struct Machine {
     /// run the cores on their own host threads (`--threads multi`: faster, not repeatable;
     /// `mt.rs`); a debugger's breakpoints, watchpoints and steps run on one thread
     pub multi: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    mt: Option<mt::Mt>,
 }
 
 impl Machine {

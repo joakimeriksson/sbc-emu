@@ -324,12 +324,15 @@ pub unsafe extern "C" fn sbc_boot_pi3_sd(model: u32, ram_mb: u32, sectors: f64) 
 }
 
 /// Resume a Raspberry Pi 3 snapshot made natively (`--board pi3b --model ...` with the same card
-/// image of `sectors` sectors, and `--display kms` when `sbc_kms` gave a mode). 0 on success.
+/// image of `sectors` sectors, its display as the card sets it up: KMS with the card's outputs
+/// when its `config.txt` loads `vc4-kms-v3d`, as `pi3_boot` does; a native `--display fb` run of
+/// such a card does not restore here). 0 on success.
 #[no_mangle]
 pub unsafe extern "C" fn sbc_restore_pi3(model: u32, ram_mb: u32, sectors: f64, snap: *const u8, len: usize) -> i32 {
     let model = pi3_model(model);
     let mut m = pi3_machine(model, ram_mb, WebDisk::card(sectors));
-    if KMS.with(|c| c.get()).0 > 0 { let (w, h) = pi3_monitor(); m.enable_kms(w, h, Default::default()); }
+    let boot = m.soc.sd.disk.as_mut().and_then(|d| bcm2837::boot::read_sd_boot(d.as_mut(), model).ok());
+    if let Some(b) = boot.filter(|b| b.kms) { let (w, h) = pi3_monitor(); m.enable_kms(w, h, b.outputs); }
     if m.restore(std::slice::from_raw_parts(snap, len)).is_err() { return -1; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::Pi3(Box::new(m), Pi3Boot { model, ram_mb, direct: None }), None)));
     0
@@ -518,22 +521,33 @@ pub unsafe extern "C" fn sbc_boot_nano(ram_mb: u32, unix: f64, k: *const u8, kle
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_orin_gpu_demo(k: *const u8, klen: usize) -> i32 {
     if klen == 0 { return -1; }
-    orin_boot(256, std::slice::from_raw_parts(k, klen), None, true)
+    orin_boot(256, std::slice::from_raw_parts(k, klen), None, true, false)
 }
 
-/// Boot a Tegra234 Linux Image and an optional initramfs with the GPU enabled.
+/// Boot a Tegra234 Linux Image and an optional initramfs with the GPU enabled (`--gpu on`, the
+/// production silicon path).
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_orin(ram_mb: u32, k: *const u8, klen: usize, i: *const u8, ilen: usize) -> i32 {
     if klen == 0 { return -1; }
     let kernel = std::slice::from_raw_parts(k, klen);
     let initrd = (ilen != 0).then(|| std::slice::from_raw_parts(i, ilen));
-    orin_boot(ram_mb, kernel, initrd, false)
+    orin_boot(ram_mb, kernel, initrd, false, false)
 }
 
-fn orin_boot(ram_mb: u32, kernel: &[u8], initrd: Option<&[u8]>, display: bool) -> i32 {
+/// `sbc_boot_orin` with the GPU on NVIDIA's QT pre-silicon platform (`--gpu qt`: no PMU, no
+/// devfreq), for initramfs images built before the silicon path.
+#[no_mangle]
+pub unsafe extern "C" fn sbc_boot_orin_qt(ram_mb: u32, k: *const u8, klen: usize, i: *const u8, ilen: usize) -> i32 {
+    if klen == 0 { return -1; }
+    let kernel = std::slice::from_raw_parts(k, klen);
+    let initrd = (ilen != 0).then(|| std::slice::from_raw_parts(i, ilen));
+    orin_boot(ram_mb, kernel, initrd, false, true)
+}
+
+fn orin_boot(ram_mb: u32, kernel: &[u8], initrd: Option<&[u8]>, display: bool, qt: bool) -> i32 {
     let Ok(ram_bytes) = usize::try_from(u64::from(ram_mb) << 20) else { return -1 };
     let Ok(mut m) = tegra234::Machine::new(ram_bytes, 1) else { return -1 };
-    m.enable_gpu();
+    if qt { m.enable_gpu_qt(); } else { m.enable_gpu(); }
     if display { m.enable_display(); }
     if tegra234::boot::boot_linux(&mut m, kernel, initrd, tegra234::boot::DEFAULT_CMDLINE).is_err() { return -1; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::JetsonOrinNano(Box::new(m)), Some(0.0))));
@@ -577,7 +591,8 @@ fn s31_run(m: &mut esp32s31::Machine, rx: &mut std::collections::VecDeque<u8>, b
 }
 
 /// Which board is running: 0 none, 1 the Pi 4, 2 the Tinker Board, 3 the Orange Pi One, 4 the
-/// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano.
+/// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano,
+/// 9 the Raspberry Pi 3.
 #[no_mangle]
 pub extern "C" fn sbc_board() -> u32 {
     with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(..) => 4, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(_) => 8 }).unwrap_or(0)

@@ -26,7 +26,9 @@ async function load(path) {
 }
 
 const [kernel, initrd, script, kind = "ioctl"] = process.argv.slice(2);
-assert.equal(ex.sbc_boot_orin(768, ...await load(kernel), ...await load(initrd)), 0, 'boot setup failed');
+// SBC_ORIN_GPU=qt (tests/gpu/orin/fixture.sh): NVIDIA's QT platform instead of silicon
+const boot = process.env.SBC_ORIN_GPU === 'qt' ? ex.sbc_boot_orin_qt : ex.sbc_boot_orin;
+assert.equal(boot(768, ...await load(kernel), ...await load(initrd)), 0, 'boot setup failed');
 assert.equal(ex.sbc_jit(1), 1, 'AArch64 JIT unavailable');
 
 let serial = '';

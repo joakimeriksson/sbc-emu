@@ -48,18 +48,28 @@ pub struct Mailbox {
     /// the firmware clocks GET_CLOCKS lists (ids), the ones `clk-raspberrypi` registers
     pub clocks: &'static [u32],
     /// the firmware's GPIO expander (`raspberrypi,firmware-gpio`, lines 128..135): output
-    /// levels as set, and the levels of its input lines (bit per line)
+    /// levels as set, the levels of its input lines, and which lines are outputs (bit per line)
     pub exp_gpio_out: u8,
     pub exp_gpio_in: u8,
-    exp_gpio_dir: u8,
+    pub exp_gpio_dir: u8,
+    /// firmware power domains (bit per id) the guest switched off since the machine last took
+    /// them: a block in such a domain loses its state (the Pi 3 resets its V3D, firmware domain 11)
+    pub domains_off: u32,
     /// the board's firmware runs VCHIQ (the Pi 3 machine models its services): `VCHIQ_INIT`
-    /// is accepted and its slot memory's bus address left in `vchiq_init` for the machine
+    /// is answered with success and its slot memory's bus address left in `vchiq_init` for the
+    /// machine, which takes the answer back with `vchiq_refuse` if the memory is not a slot
+    /// zero it understands (before the guest can read the reply)
     pub vchiq: bool,
     pub vchiq_init: Option<u32>,
+    /// where the last `VCHIQ_INIT`'s answer went in RAM
+    vchiq_answer: Option<usize>,
 }
 
 /// The firmware clocks the Pi 4's firmware lists: ARM (cpufreq: one operating point, 1.5 GHz),
 /// core (the HVS), V3D, M2MC (HDMI state machine), pixel-BVB (HDMI), and the audio clock.
+/// The property tag `VCHIQ_INIT`.
+const VCHIQ_INIT: u32 = 0x0004_8010;
+
 pub const PI4_CLOCKS: &[u32] = &[3, 4, 5, 13, 14, AUDIO_CLK];
 
 impl Mailbox {
@@ -70,8 +80,8 @@ impl Mailbox {
             rates: std::array::from_fn(|k| clock_rate(k as u32)),
             revision: BOARD_REVISION,
             clocks: PI4_CLOCKS,
-            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0,
-            vchiq: false, vchiq_init: None,
+            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0, domains_off: 0,
+            vchiq: false, vchiq_init: None, vchiq_answer: None,
             rd: VecDeque::new(),
             cfg: 0,
             fb: Framebuffer { base: fb_base, max_size: fb_max, allocated: false, width, height, vwidth: width, vheight: height,
@@ -107,6 +117,12 @@ impl Mailbox {
         }
     }
 
+    /// Turn the last `VCHIQ_INIT`'s success into a failure: a non-zero answer (the bus address
+    /// back), which Linux's `vchiq_platform_init` takes as `-ENXIO`.
+    pub fn vchiq_refuse(&mut self, ram: &mut [u8], bus: u32) {
+        if let Some(b) = self.vchiq_answer.take().and_then(|a| ram.get_mut(a..a + 4)) { b.copy_from_slice(&bus.max(1).to_le_bytes()); }
+    }
+
     /// Allocate the framebuffer as the firmware does before Linux starts.
     pub fn firmware_alloc(&mut self) { self.fb.allocated = true; }
 
@@ -124,6 +140,7 @@ impl Mailbox {
             let vals = p + 12;
             let mut v: Vec<u32> = (0..buflen / 4).map(|k| rd(ram, vals + 4 * k)).collect();
             let resp = self.tag(tag, &mut v);
+            if tag == VCHIQ_INIT && resp.is_some() { self.vchiq_answer = Some(vals); }
             match resp {
                 Some(n) => {
                     for (k, x) in v.iter().enumerate().take(buflen / 4) { wr(ram, vals + 4 * k, *x); }
@@ -194,7 +211,11 @@ impl Mailbox {
             0x0003_0003 => { let id = arg(v, 0); set(v, &[id, 1_200_000]) } // voltage (uV)
             0x0003_0046 => set(v, &[0]), // throttled: none
             0x0003_0030 => { let id = arg(v, 0); set(v, &[id, 1]) } // domain state
-            0x0003_8030 => { let id = arg(v, 0); let s = arg(v, 1); set(v, &[id, s]) }
+            0x0003_8030 => {
+                let (id, s) = (arg(v, 0), arg(v, 1));
+                if s & 1 == 0 && id < 32 { self.domains_off |= 1 << id; }
+                set(v, &[id, s])
+            }
             0x0003_0058 | 0x0003_8058 => set(v, &[0, 0]), // POE / misc: nothing attached
             // SET_SDHOST_CLOCK: the divider stays the driver's (the answer leaves the request as is)
             0x0003_8042 => v.len() * 4,
@@ -243,7 +264,7 @@ impl Mailbox {
             0x0003_0020 => set(v, &[arg(v, 0), 0]), // GET_DMA? -> none
             0x0006_0001 => set(v, &[0x7f35]), // DMA channel mask (firmware default)
             // VCHIQ_INIT: the slots' bus address; 0 back is success
-            0x0004_8010 if self.vchiq => { self.vchiq_init = Some(arg(v, 0)); set(v, &[0]) }
+            VCHIQ_INIT if self.vchiq => { self.vchiq_init = Some(arg(v, 0)); set(v, &[0]) }
             _ => return None,
         })
     }
@@ -343,5 +364,46 @@ impl Mailbox {
         f.rgb = r.bool()?; f.blank = r.bool()?;
         for v in f.palette.iter_mut() { *v = r.u32()?; }
         Ok(())
+    }
+    /// The state a guest sets through the firmware that `save_state` leaves out: the clock
+    /// rates and the GPIO expander. Boards whose snapshots carry it call these (the Pi 3: the
+    /// pixel valve's rate follows the pixel clock, which the guest sets once); the Pi 4's
+    /// snapshot layout does not include it.
+    pub fn save_firmware_state(&self, w: &mut emu_core::snap::W) {
+        w.tag("mbox-fw-v1");
+        for &r in &self.rates { w.u32(r); }
+        w.u8(self.exp_gpio_out); w.u8(self.exp_gpio_in); w.u8(self.exp_gpio_dir);
+    }
+    pub fn load_firmware_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        r.tag("mbox-fw-v1")?;
+        for x in self.rates.iter_mut() { *x = r.u32()?; }
+        self.exp_gpio_out = r.u8()?; self.exp_gpio_in = r.u8()?; self.exp_gpio_dir = r.u8()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(ram: &[u8], a: usize) -> u32 { u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()) }
+    fn w(ram: &mut [u8], a: usize, v: u32) { ram[a..a + 4].copy_from_slice(&v.to_le_bytes()); }
+
+    /// `VCHIQ_INIT` answers 0 (success) unless the machine takes it back: then the bus address,
+    /// which Linux treats as failure.
+    #[test]
+    fn vchiq_init_answer() {
+        for refuse in [false, true] {
+            let mut m = Mailbox::new(0x10_0000, 0x10_0000, 64, 64);
+            m.vchiq = true;
+            let mut ram = vec![0u8; 1 << 20];
+            let buf = 0x1000;
+            for (k, v) in [32, 0, VCHIQ_INIT, 4, 0, 0xc010_0000, 0].into_iter().enumerate() { w(&mut ram, buf + 4 * k, v); }
+            m.write(0x20, buf as u32 | 8, &mut ram);
+            assert_eq!(m.vchiq_init.take(), Some(0xc010_0000));
+            if refuse { m.vchiq_refuse(&mut ram, 0xc010_0000); }
+            assert_eq!(r(&ram, buf + 4), 0x8000_0000);
+            assert_eq!(r(&ram, buf + 20), if refuse { 0xc010_0000 } else { 0 });
+        }
     }
 }

@@ -400,6 +400,24 @@ mod tests {
         assert_eq!(r[0], 0xffff_ffff);
     }
 
+    /// A bilinear lookup at a coordinate far outside the texture (1e30, -1e30, infinities,
+    /// NaN): its texel neighbours wrap rather than overflow in a debug build.
+    #[test]
+    fn bilinear_at_huge_coordinates() {
+        let mut ram = vec![0u8; 1 << 20];
+        let base = 0x1_0000;
+        let lay = Layout::new(tiling::LT, 4, 4);
+        put_image(&mut ram, base, &lay, 4, 4, |_, _| 0xff12_3456);
+        let mut m = Mem::new(&mut ram);
+        for wrap in [WRAP_REPEAT, WRAP_CLAMP] {
+            let c = cfg(base, RGBA8888, 4, 4, 0, 0, false, wrap);
+            for v in [1e30f32, -1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 3e9, -3e9] {
+                lookup(&coords(v, v), &c, ALL_LANES, false, &mut m);
+                lookup(&coords(0.5, v), &c, ALL_LANES, false, &mut m);
+            }
+        }
+    }
+
     #[test]
     fn formats_expand_to_rgba8() {
         let mut ram = vec![0u8; 1 << 16];

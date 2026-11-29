@@ -34,6 +34,32 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+/// QEMU's `hostfwd` syntax, `tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT`: the host address to
+/// listen on (127.0.0.1 unless one is given) and the guest port. The guest address is ignored:
+/// there is one guest. Used by `--hostfwd` (Pi 4, Jetson Orin Nano), the Orin's
+/// `--usb-device-fwd` and the monitor's `hostfwd_add`.
+fn parse_hostfwd(spec: &str) -> Option<(std::net::SocketAddr, u16)> {
+    let (h, g) = spec.strip_prefix("tcp:")?.split_once('-')?;
+    let (ha, hp) = h.rsplit_once(':')?;
+    let gp = g.rsplit_once(':').map_or(g, |(_, p)| p).parse::<u16>().ok()?;
+    let host = format!("{}:{hp}", if ha.is_empty() { "127.0.0.1" } else { ha }).parse().ok()?;
+    Some((host, gp))
+}
+
+#[cfg(test)]
+mod hostfwd_tests {
+    #[test]
+    fn hostfwd_specs() {
+        let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert_eq!(super::parse_hostfwd("tcp::5000-:5000"), Some((local, 5000)));
+        assert_eq!(super::parse_hostfwd("tcp:127.0.0.1:5000-:80"), Some((local, 80)));
+        assert_eq!(super::parse_hostfwd("tcp:0.0.0.0:22-192.168.0.5:2222"), Some(("0.0.0.0:22".parse().unwrap(), 2222)));
+        assert_eq!(super::parse_hostfwd("udp::5000-:5000"), None);
+        assert_eq!(super::parse_hostfwd("tcp::x-:5000"), None);
+        assert_eq!(super::parse_hostfwd("tcp::5000"), None);
+    }
+}
+
 /// `sbc-emu 0.1.0`, with the git commit when built from a checkout (`sbc-emu 0.1.0 (1a2b3c4d5e)`)
 fn version() -> String {
     let v = env!("CARGO_PKG_VERSION");

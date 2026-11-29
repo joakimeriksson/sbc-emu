@@ -48,8 +48,24 @@ pub fn boot_linux(m: &mut Machine, kernel: &[u8], initrd: Option<&[u8]>, cmdline
     let cmdline = if cmdline.contains("8250.nr_uarts") { cmdline.to_string() } else { format!("8250.nr_uarts=1 {cmdline}") };
     let kms = m.soc.vc4.is_some();
     let dtb = crate::fdt::tree(&crate::fdt::BootInfo { model: m.model, ram: linux_ram, bootargs: &cmdline, initrd: initrd_range, fb, cpus: m.cpus.len() as u32,
-                                                       kms, v3d: kms && m.has_v3d(), outputs: m.soc.outputs, bluetooth: m.soc.bt.is_some() });
+                                                       kms, v3d: kms && m.has_v3d(), bluetooth: m.soc.bt.is_some(), outputs: m.soc.outputs });
     m.load(DTB, &dtb);
     m.boot_linux(entry, DTB);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Model;
+    use bcm2711::boot::parse_config;
+
+    #[test]
+    fn zero_2_w_sees_the_pi_zero_sections() {
+        let fw = Model::Zero2W.firmware();
+        for s in ["pi0", "pi0w", "pi02"] {
+            assert_eq!(parse_config(&format!("[{s}]\nkernel=z.img\n"), &fw).kernel, "z.img", "[{s}]");
+        }
+        assert_ne!(parse_config("[pi3]\nkernel=z.img\n", &fw).kernel, "z.img");
+        assert_ne!(parse_config("[pi0]\nkernel=z.img\n", &Model::B3.firmware()).kernel, "z.img");
+    }
 }

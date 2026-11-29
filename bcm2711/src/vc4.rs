@@ -124,7 +124,7 @@ const FRAME_NS: u64 = 16_666_667;
 /// how far behind an audio FIFO's consumer may fall before it counts as an underrun (ns)
 pub const MAX_CATCHUP_NS: u64 = 20_000_000;
 /// the BCM2835's HVS channel each pixel valve reads (PV0: 0, PV1: 2, PV2: 1)
-const PV_CHANNEL_2835: [usize; 3] = [0, 2, 1];
+const PV_CHANNEL_2835: [[usize; 1]; 3] = [[0], [2], [1]];
 /// a CEC message takes this long on the bus before its reply (ns)
 const CEC_REPLY_NS: u64 = 2_000_000;
 
@@ -407,12 +407,13 @@ impl Vc4 {
         (0..3).filter(|ch| c & (1 << (7 + step * ch)) != 0).fold(0, |m, ch| m | 1 << (8 + 8 * ch))
     }
 
-    /// The pixel valves that run, with the HVS channels they start frames on.
-    fn valves(&self) -> Vec<(usize, Vec<usize>)> {
+    /// The HVS channels pixel valve `n` starts frames on, if it runs.
+    fn valve_channels(&self, n: usize) -> Option<&'static [usize]> {
+        if !self.pv_running(n) { return None; }
         match self.gen {
             // PV2 starts a frame on every channel (one display, as before)
-            Gen::Bcm2711 => if self.pv_running(2) { vec![(2, vec![0, 1, 2])] } else { vec![] },
-            Gen::Bcm2835 => (0..3).filter(|&n| self.pv_running(n)).map(|n| (n, vec![PV_CHANNEL_2835[n]])).collect(),
+            Gen::Bcm2711 => (n == 2).then_some(&[0, 1, 2][..]),
+            Gen::Bcm2835 => Some(&PV_CHANNEL_2835[n][..]),
         }
     }
 
@@ -443,14 +444,15 @@ impl Vc4 {
         for n in 0..3 {
             if !self.pv_running(n) { self.next_vblank[n] = now + self.frame_ns(n); }
         }
-        for (n, chans) in self.valves() {
+        for n in 0..3 {
+            let Some(chans) = self.valve_channels(n) else { continue };
             if now < self.next_vblank[n] { continue; }
             let frame = self.frame_ns(n);
             let k = (now - self.next_vblank[n]) / frame + 1;
             self.next_vblank[n] += k * frame;
             if n == 2 { self.frames += k; }
             // a new frame starts: each channel takes the display list it was given
-            for ch in chans {
+            for &ch in chans {
                 if self.chan_on(ch) {
                     self.hvs[(DISPLACT0 + 4 * ch) / 4] = self.hvs[(DISPLIST0 + 4 * ch) / 4];
                     self.frcnt[ch] = self.frcnt[ch].wrapping_add(k as u32);
@@ -464,8 +466,10 @@ impl Vc4 {
     /// The next vblank the driver waits for, and CEC traffic due.
     pub fn next_event(&self) -> Option<u64> {
         let eof = self.eof_enabled() != 0;
-        let vb = self.valves().into_iter().filter(|(n, _)| self.pv[*n][PV_INTEN / 4] & PV_INT_VFP_START != 0 || eof).map(|(n, _)| self.next_vblank[n]).min();
-        let cec = (self.gen == Gen::Bcm2835 && !self.cec.rx.is_empty()).then_some(self.cec.rx_at.max(self.now + 1));
+        let vb = (0..3).filter(|&n| self.valve_channels(n).is_some() && (self.pv[n][PV_INTEN / 4] & PV_INT_VFP_START != 0 || eof)).map(|n| self.next_vblank[n]).min();
+        // a message waiting for a busy receiver is no deadline: the driver's register writes
+        // that free it make the machine look again
+        let cec = (self.gen == Gen::Bcm2835 && !self.cec.rx.is_empty() && !self.cec_rx_blocked()).then_some(self.cec.rx_at.max(self.now + 1));
         [vb, cec].into_iter().flatten().min()
     }
 
@@ -523,7 +527,8 @@ impl Vc4 {
             H_CPU_STATUS | H_CPU_MASK_STATUS => {}
             H_CEC_CNTRL_1 => self.cec_cntrl1(v),
             H_CEC_CNTRL_5 => {
-                if v & CEC_RX_SW_RESET != 0 { self.win[o / 4] &= !CEC_RX_CEC_INT; }
+                // a receiver held in reset acknowledges nothing: what the TV still had to say is lost
+                if v & CEC_RX_SW_RESET != 0 { self.win[o / 4] &= !CEC_RX_CEC_INT; self.cec.rx.clear(); }
                 self.win[o / 4] = (v & !CEC_RX_CEC_INT) | (self.win[o / 4] & CEC_RX_CEC_INT);
             }
             _ => self.win[o / 4] = v,
@@ -550,6 +555,7 @@ impl Vc4 {
             let len = (((v >> 16) & 0xf) + 1) as usize;
             let msg: Vec<u8> = (0..len).map(|i| (self.win[H_CEC_TX_DATA_1 / 4 + i / 4] >> (8 * (i % 4))) as u8).collect();
             let ack = self.cec.sent(&msg, self.now);
+            if self.win[H_CEC_CNTRL_5 / 4] & CEC_RX_SW_RESET != 0 { self.cec.rx.clear(); }
             n = (n & !CEC_TX_STATUS_GOOD) | CEC_TX_EOM | if ack { CEC_TX_STATUS_GOOD } else { 0 };
             // the transmit-done interrupt (RX_CEC_INT clear says it is not a reception)
             self.win[H_CEC_CNTRL_5 / 4] &= !CEC_RX_CEC_INT;
@@ -558,12 +564,17 @@ impl Vc4 {
         self.win[H_CEC_CNTRL_1 / 4] = n;
     }
 
+    /// Whether the receiver cannot take the TV's next message: an interrupt not yet handled, a
+    /// message not yet read, the receiver in reset, or a transmit in progress.
+    fn cec_rx_blocked(&self) -> bool {
+        self.win[H_CPU_STATUS / 4] & CPU_CEC != 0
+            || self.win[H_CEC_CNTRL_5 / 4] & (CEC_RX_CEC_INT | CEC_RX_SW_RESET) != 0
+            || self.win[H_CEC_CNTRL_1 / 4] & CEC_START_XMIT_BEGIN != 0
+    }
+
     /// The TV's next message reaches the receiver once it is free and the controller is idle.
     fn cec_tick(&mut self, now: u64) {
-        if self.cec.rx.is_empty() || now < self.cec.rx_at { return; }
-        let c5 = self.win[H_CEC_CNTRL_5 / 4];
-        if self.win[H_CPU_STATUS / 4] & CPU_CEC != 0 || c5 & (CEC_RX_CEC_INT | CEC_RX_SW_RESET) != 0 { return; }
-        if self.win[H_CEC_CNTRL_1 / 4] & CEC_START_XMIT_BEGIN != 0 { return; }
+        if self.cec.rx.is_empty() || now < self.cec.rx_at || self.cec_rx_blocked() { return; }
         let msg = self.cec.rx.pop_front().unwrap();
         let hex: Vec<String> = msg.iter().map(|b| format!("{b:02x}")).collect();
         self.cec.log.push(format!("{:x}->{:x}: {}", msg[0] >> 4, msg[0] & 0xf, hex.join(":")));
@@ -936,14 +947,22 @@ impl Vc4 {
         }
     }
 
-    /// A plane in two (Y, CbCr) or three (Y, Cb, Cr) planes, 4:2:0 or 4:2:2, converted with the
-    /// display list's colour-space words.
+    /// A plane in two (Y, CbCr) or three (Y, Cb, Cr) planes, 4:2:0, 4:2:2 or 4:4:4, converted
+    /// with the display list's colour-space words.
     fn draw_yuv(&self, ram: &[u8], p: &Plane, out: &mut [u8], w: usize, h: usize) {
         let vsub = if matches!(p.fmt, 8 | 9) { 2 } else { 1 };
         let pitch: [usize; 3] = std::array::from_fn(|j| (p.pitch[j] & 0xffff) as usize);
         let csc = Csc::from_words(p.csc);
         let swap = p.order & 1 != 0; // XYCRCB: Cr first
-        let (x0, y0, dw, dh, pw, ph) = (p.x0, p.y0, p.dw.max(1), p.dh.max(1), p.sw, p.sh);
+        // YUV444/YVU444 use the 4:2:2 three-plane format with full-width chroma planes (their
+        // pitch is the luma's) and twice the source width in the list (vc4_plane.c: "for
+        // YUV444 the hardware wants double the width")
+        let yuv444 = p.fmt == 10 && pitch[0] != 0 && pitch[1] >= pitch[0] && pitch[2] >= pitch[0];
+        let (mut sw, mut dw) = (p.sw, p.dw);
+        if yuv444 { sw /= 2; if p.unity { dw /= 2; } }
+        let hsub = if yuv444 { 1 } else { 2 };
+        let (x0, y0, dw, dh, pw, ph) = (p.x0, p.y0, dw.max(1), p.dh.max(1), sw, p.sh);
+        if pw == 0 { return; }
         for dy in 0..dh {
             let y = y0 + dy;
             if y >= h { break; }
@@ -953,7 +972,7 @@ impl Vc4 {
                 let x = x0 + dx;
                 if x >= w { break; }
                 let sx = dx * pw / dw;
-                let cx = sx / 2;
+                let cx = sx / hsub;
                 let get = |a: usize| ram.get(a).copied();
                 let Some(yv) = get(p.ptr[0] + ly * pitch[0] + sx) else { continue };
                 let (c1, c2) = if p.planes == 2 {
@@ -1376,6 +1395,29 @@ mod tests {
     }
 
     #[test]
+    fn bcm2835_yuv444_plane() {
+        // YUV444 (format 10, three full-size planes, as vc4_plane.c lists it): a 4x2 frame at 1:1,
+        // the list's source width doubled; Y = 128 everywhere, Cr = 255 only at column 3
+        let ctl0 = 1 << 30 | 10 | 1 << 4 | 16 << 24;
+        let dl = [ctl0, 0xff << 24, 1 << 30 | 2 << 16 | 8, 0, 0xc000_1000, 0xc000_1100, 0xc000_1200, 0, 0, 0, 4, 4, 4,
+                  0x00f0_0000, 0xe733_04a8, 0x0006_6604, 1 << 31];
+        let v = bcm2835_with(&dl, 8, 2);
+        let mut ram = vec![0u8; 0x2000];
+        ram[0x1000..0x1008].fill(128);
+        ram[0x1100..0x1108].fill(128);
+        ram[0x1200..0x1208].fill(128);
+        ram[0x1203] = 255;
+        ram[0x1207] = 255;
+        let mut out = Vec::new();
+        assert_eq!(v.render(&ram, &mut out), Some((8, 2)));
+        let px = |x: usize, y: usize| out[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        assert_eq!(px(2, 0), vec![130, 130, 130], "grey next to the red column");
+        let r = px(3, 1);
+        assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
+        assert_eq!(px(4, 0), vec![0, 0, 0], "the plane is 4 pixels wide");
+    }
+
+    #[test]
     fn bcm2835_frame_rate_from_the_mode() {
         let mut v = Vc4::bcm2835(1920, 1080);
         // 1024x768@60: 1344 x 806 at 65 MHz
@@ -1387,6 +1429,73 @@ mod tests {
         assert_eq!(v.frame_ns(2), 1344 * 806 * 1_000_000_000 / 65_000_000);
         v.pixel_hz = 0;
         assert_eq!(v.frame_ns(2), FRAME_NS);
+    }
+
+    /// The vc4 driver sends `msg` on the CEC bus and handles the transmit interrupt; whether
+    /// it was acknowledged.
+    fn cec_send(v: &mut Vc4, msg: &[u8]) -> bool {
+        for (i, b) in msg.iter().enumerate() {
+            let o = H_CEC_TX_DATA_1 + 4 * (i / 4);
+            let w = v.hdmi_read(o as u64) & !(0xff << (8 * (i % 4))) | (*b as u32) << (8 * (i % 4));
+            v.hdmi_write(o as u64, w);
+        }
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64) & !(CEC_START_XMIT_BEGIN | 0xf << 16);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | (msg.len() as u32 - 1) << 16 | CEC_START_XMIT_BEGIN);
+        let good = v.hdmi_read(H_CEC_CNTRL_1 as u64) & CEC_TX_STATUS_GOOD != 0;
+        // the driver's interrupt handler
+        assert!(v.hdmi_read(H_CPU_STATUS as u64) & CPU_CEC != 0);
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_START_XMIT_BEGIN);
+        v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
+        good
+    }
+
+    #[test]
+    fn cec_reply_to_a_disabled_adapter_is_dropped() {
+        // a query, then the adapter is disabled before the TV answers (vc4_hdmi_cec_disable:
+        // the CEC interrupt masked, transmitter and receiver held in reset)
+        let mut v = Vc4::bcm2835(1920, 1080);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]), "Give OSD Name");
+        v.hdmi_write(H_CPU_MASK_SET as u64, CPU_CEC);
+        let c5 = v.hdmi_read(H_CEC_CNTRL_5 as u64);
+        v.hdmi_write(H_CEC_CNTRL_5 as u64, c5 | CEC_TX_SW_RESET | CEC_RX_SW_RESET);
+        // the answer is lost, and nothing is left to wait for: no deadline every nanosecond
+        for s in 5..8 {
+            v.tick(s * 1_000_000_000);
+            assert_eq!(v.next_event(), None, "at {s} s");
+        }
+        assert!(!v.irq_hdmi());
+        // enabled again: the receiver takes the next answer
+        v.hdmi_write(H_CEC_CNTRL_5 as u64, c5);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]));
+        assert!(v.next_event().is_some());
+        v.tick(9_000_000_000);
+        assert!(v.irq_hdmi());
+    }
+
+    #[test]
+    fn cec_reply_waits_for_a_busy_receiver_without_a_deadline() {
+        // two answers queued; the first is not read yet: the second waits, with no deadline,
+        // until the driver frees the receiver
+        let mut v = Vc4::bcm2835(1920, 1080);
+        v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
+        assert!(cec_send(&mut v, &[0x40, 0x46]));
+        assert!(cec_send(&mut v, &[0x40, 0x9f]));
+        v.tick(10_000_000);
+        assert!(v.irq_hdmi());
+        v.tick(20_000_000);
+        assert_eq!(v.next_event(), None);
+        // the driver's receive handler
+        let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | CEC_CLEAR_RECEIVE_OFF);
+        v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_CLEAR_RECEIVE_OFF);
+        v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
+        assert_eq!(v.next_event(), Some(20_000_001));
+        v.tick(20_000_001);
+        assert!(v.irq_hdmi());
+        assert_eq!(v.hdmi_read(H_CEC_RX_DATA_1 as u64) >> 8 & 0xff, 0x9e, "CEC Version");
     }
 
     #[test]
@@ -1445,22 +1554,7 @@ mod tests {
     #[test]
     fn cec_tv_answers() {
         let mut v = Vc4::bcm2835(1920, 1080);
-        let send = |v: &mut Vc4, msg: &[u8]| {
-            for (i, b) in msg.iter().enumerate() {
-                let o = H_CEC_TX_DATA_1 + 4 * (i / 4);
-                let w = v.hdmi_read(o as u64) & !(0xff << (8 * (i % 4))) | (*b as u32) << (8 * (i % 4));
-                v.hdmi_write(o as u64, w);
-            }
-            let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64) & !(CEC_START_XMIT_BEGIN | 0xf << 16);
-            v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 | (msg.len() as u32 - 1) << 16 | CEC_START_XMIT_BEGIN);
-            let good = v.hdmi_read(H_CEC_CNTRL_1 as u64) & CEC_TX_STATUS_GOOD != 0;
-            // the driver's interrupt handler
-            assert!(v.hdmi_read(H_CPU_STATUS as u64) & CPU_CEC != 0);
-            let c1 = v.hdmi_read(H_CEC_CNTRL_1 as u64);
-            v.hdmi_write(H_CEC_CNTRL_1 as u64, c1 & !CEC_START_XMIT_BEGIN);
-            v.hdmi_write(H_CPU_CLEAR as u64, CPU_CEC);
-            good
-        };
+        let send = cec_send;
         v.hdmi_write(H_CPU_MASK_CLEAR as u64, CPU_CEC);
         assert!(send(&mut v, &[0x40]), "the TV acknowledges a poll");
         assert!(!send(&mut v, &[0x44]), "logical address 4 is free");

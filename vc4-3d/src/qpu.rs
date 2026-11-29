@@ -445,6 +445,20 @@ pub struct Tmu {
     pub fifo: VecDeque<V>,
 }
 
+/// Results a TMU's FIFO holds. The hardware's is a few entries deep, and a shader that
+/// requests more without reading them stalls; here the oldest result is dropped instead.
+pub const TMU_FIFO: usize = 16;
+
+impl Tmu {
+    fn push(&mut self, r: V) {
+        if self.fifo.len() >= TMU_FIFO {
+            crate::log_first("vc4: TMU requests overflow the result FIFO (no LOAD_TMU)");
+            self.fifo.pop_front();
+        }
+        self.fifo.push_back(r);
+    }
+}
+
 /// A generic VPM read or write setup and where it has got to.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct VpmGen {
@@ -767,7 +781,7 @@ impl Qpu {
         if reg == 0 && self.tmu[t].writes == 0 {
             // only S written: a direct memory read (32-bit word per lane)
             let r: V = std::array::from_fn(|i| if mask >> i & 1 != 0 { mem.r32(vals[i] & !3) } else { 0 });
-            self.tmu[t].fifo.push_back(r);
+            self.tmu[t].push(r);
             return;
         }
         let u = self.uniform(mem);
@@ -781,7 +795,7 @@ impl Qpu {
             tm.writes = 0;
             tm.ncfg = 0;
             let r = crate::tmu::lookup(&req, &cfg[..n], mask, env.fragment(), mem);
-            self.tmu[t].fifo.push_back(r);
+            self.tmu[t].push(r);
         }
     }
 

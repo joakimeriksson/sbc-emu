@@ -20,6 +20,9 @@ use crate::tlb::{Frame, TileBuffer};
 use std::sync::Arc;
 
 pub const FS_BUDGET: u64 = 1 << 20;
+/// The largest point size and line width drawn, in pixels: more than any frame, and small
+/// enough that a primitive's corners (1/16 pixel) stay within i32.
+const MAX_SIZE: f32 = 16384.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderOut {
@@ -166,7 +169,7 @@ impl Env for FragEnv<'_> {
             return (v, c);
         }
         let vk = (k - p.hw) as usize;
-        if self.flat >> k & 1 != 0 {
+        if k < 32 && self.flat >> k & 1 != 0 {
             return (v, [fo(p.flat_src.get(vk).copied().unwrap_or(0.0)); 16]);
         }
         // (v - C) / W at the lane with C the third vertex's value: the shader multiplies by W
@@ -371,7 +374,7 @@ impl<'a, 'm> Render<'a, 'm> {
                 let (a, b) = (verts[0], verts[1]);
                 let (dx, dy) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
                 if dx == 0.0 && dy == 0.0 { return; }
-                let hw = self.st.line_width.max(1.0) * 8.0;
+                let hw = self.st.line_width.max(1.0).min(MAX_SIZE) * 8.0;
                 let (nx, ny) = if dx.abs() >= dy.abs() { (0.0, hw) } else { (hw, 0.0) };
                 let c = |v: SVert, sx: f32, t: f32| SVert { x: v.x + (sx * nx) as i32, y: v.y + (sx * ny) as i32, aux: [t, 0.0], ..v };
                 let q = [c(a, -1.0, 0.0), c(b, -1.0, 1.0), c(b, 1.0, 1.0), c(a, 1.0, 0.0)];
@@ -384,7 +387,7 @@ impl<'a, 'm> Render<'a, 'm> {
             _ => {
                 let a = verts[0];
                 let size = if ps != 0 { f32::from_bits(outs[0][3]) } else { self.st.point_size };
-                let h = (size.max(0.125) * 8.0) as i32;
+                let h = (size.max(0.125).min(MAX_SIZE) * 8.0) as i32;
                 let c = |sx: i32, sy: i32| SVert { x: a.x + sx * h, y: a.y + sy * h, aux: [(sx + 1) as f32 * 0.5, (sy + 1) as f32 * 0.5], ..a };
                 let q = [c(-1, -1), c(1, -1), c(1, 1), c(-1, 1)];
                 for tri in [[0usize, 1, 2], [0, 2, 3]] {
