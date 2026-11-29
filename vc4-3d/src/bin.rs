@@ -201,11 +201,13 @@ impl Binner<'_> {
 
 /// Screen-pixel bounding box (inclusive) of positions in 1/16 pixel, grown by `pad` pixels.
 fn bbox(pts: &[(i32, i32)], pad: f32) -> (i32, i32, i32, i32) {
-    let p16 = (pad * 16.0).ceil() as i32 + 16;
-    let x0 = pts.iter().map(|p| p.0).min().unwrap() - p16;
-    let x1 = pts.iter().map(|p| p.0).max().unwrap() + p16;
-    let y0 = pts.iter().map(|p| p.1).min().unwrap() - p16;
-    let y1 = pts.iter().map(|p| p.1).max().unwrap() + p16;
+    // (a guest's point size or line width can be anything: limit it to a size that covers
+    // any frame, so the sums stay within i32)
+    let p16 = ((pad * 16.0).ceil() as i32).clamp(-(1 << 20), 1 << 20) + 16;
+    let x0 = pts.iter().map(|p| p.0).min().unwrap().saturating_sub(p16);
+    let x1 = pts.iter().map(|p| p.0).max().unwrap().saturating_add(p16);
+    let y0 = pts.iter().map(|p| p.1).min().unwrap().saturating_sub(p16);
+    let y1 = pts.iter().map(|p| p.1).max().unwrap().saturating_add(p16);
     (x0.div_euclid(16), y0.div_euclid(16), x1.div_euclid(16), y1.div_euclid(16))
 }
 

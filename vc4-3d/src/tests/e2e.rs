@@ -589,6 +589,41 @@ fn points_and_lines() {
     assert!(green.iter().all(|&(_, y)| y == 40));
 }
 
+/// Guest sizes beyond any frame (point size and line width 1e30, NaN) and a fragment shader
+/// that reads more than 32 varyings: no overflow in debug builds; a huge point covers the
+/// frame, a huge line the frame's height along its length.
+#[test]
+fn huge_sizes_and_many_varyings_do_not_overflow() {
+    let (w, h) = (64, 64);
+    let f = |v: f32| v.to_le_bytes();
+    for (packet, size, mode) in [(cl::POINT_SIZE, 1e30f32, cl::PRIM_POINTS), (cl::LINE_WIDTH, 1e30, cl::PRIM_LINES), (cl::POINT_SIZE, f32::NAN, cl::PRIM_POINTS),
+                                 (cl::LINE_WIDTH, f32::NAN, cl::PRIM_LINES), (cl::POINT_SIZE, -1e30, cl::PRIM_POINTS), (cl::POINT_SIZE, f32::INFINITY, cl::PRIM_POINTS)] {
+        let mut s = Scene::new(w, h);
+        s.begin(ALL_FACES);
+        let b = f(size);
+        s.state(&[packet, b[0], b[1], b[2], b[3]]);
+        let verts = [vx(px(w, h, 20.0, 20.5, 0.0)), vx(px(w, h, 40.0, 20.5, 0.0))];
+        s.draw(&verts[..if mode == cl::PRIM_POINTS { 1 } else { 2 }], 0, &flat_fs(false), &[RED], mode, None);
+        s.run();
+        if size > 1e29 {
+            // a point covers everything; a horizontal line widens vertically, over its length
+            let lit = |x: u32| mode == cl::PRIM_POINTS || (20..40).contains(&x);
+            for y in 0..h { for x in 0..w {
+                assert_eq!(s.pixel(x, y), if lit(x) { RED } else { s.clear }, "size {size}: pixel {x},{y}\n{}", s.dump());
+            } }
+        }
+    }
+    // a fragment shader reading 40 varyings from a record that has none
+    let mut fs: Vec<I> = (0..40).map(|_| mov(waddr::R0, A).ra(raddr::VARY)).collect();
+    fs.push(mov(waddr::TLB_COLOR_ALL, A).ra(raddr::UNIF));
+    let mut s = Scene::new(w, h);
+    s.begin(ALL_FACES);
+    s.state(&[cl::FLAT_SHADE_FLAGS, 0xff, 0xff, 0xff, 0xff]);
+    s.draw(&rect(w, h, 0.0, 0.0, 64.0, 64.0, 0.5), 0, &fs_end(fs), &[GREEN], cl::PRIM_TRIANGLES, None);
+    s.run();
+    assert_eq!(s.pixel(10, 10), GREEN);
+}
+
 #[test]
 fn multisample_resolve() {
     let (w, h) = (64, 64);
