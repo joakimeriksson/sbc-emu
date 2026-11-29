@@ -45,8 +45,8 @@ serial port is served between slices of about 10 ms; a slice ends early when the
 drained the rover UART's receive FIFO or written to it, so the link keeps its rate. A
 debugger's breakpoints, watchpoints and single steps run on one thread.
 
-Six CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Max
-(`--threads single` / `multi`):
+CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Max (6 performance
+and 12 efficiency cores) with nothing else running (`--threads single` / `multi`):
 
 | Guest work | single | multi |
 |---|---|---|
@@ -56,7 +56,12 @@ Six CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Ma
 | six of them at once | 15.18 | 5.51 |
 
 The shell loops scale less: they make the kernel shoot down TLB entries about 4,000 times a
-second, and each shootdown waits until every running core has applied it.
+second, and each shootdown waits until every running core has applied it. The gain depends on
+free host cores: on the same Mac with other builds running (load average around 20), six parallel
+jobs ran 2.5 to 3 times faster with `multi`, not 5.7 times. A core spinning in WFE and a core
+waiting for a shootdown keep their host thread busy: six shell loops used 25 s of host CPU in
+5.9 s. An idle guest costs little CPU but not nothing: with `multi`, the devices are served every
+500 µs, about 2,000 host wake-ups a second even while every core sleeps in WFI.
 
 The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GPU probe and
 power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
@@ -92,8 +97,9 @@ that image's own kernel (`/boot/Image` on its `APP` partition) with
 `console=ttyAMA0` and `earlycon=pl011,mmio32,0x031d0000` for the console.
 
 Such images are often cut short after their last partition: the GPT describes the original disk,
-which can be larger than the file. Linux rejects a GPT whose backup header lies past the end of
-the disk, so sbc-emu presents the drive at the size the GPT gives. The extra sectors read as zeros.
+which can be larger than the file. Linux rejects a GPT whose usable area (`LastUsableLBA`) runs past
+the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
+backup partition entries and the backup header. The extra sectors read as zeros.
 
 ## Network
 
@@ -104,7 +110,13 @@ driver. It is the same virtual network as on the other boards (sbc-net: DHCP, DN
 isolated. Without `--net` no adapter is plugged in.
 
 `--hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT` (QEMU's syntax, repeatable) forwards a
-host TCP port to the guest. It needs `--net nat`.
+host TCP port to the guest. It needs `--net nat`. The port is bound once for the whole run, so it
+keeps working after the guest reboots.
+
+Once the guest has configured the adapter, the emulator polls the network every millisecond with
+`nat` (every 10 ms with `local`), like the other boards do. An idle guest therefore wakes the
+emulator about 1000 times a second; so does an adapter that `cdc_ether` bound while `eth0` stays
+down, because its pending link notifications keep the USB controller polling it.
 
 The adapter's MAC address is universally administered, so Linux names it `eth0` with
 `net.ifnames=0`, or `enx001de15b0e01` with predictable names. The kernel needs `cdc_ether`; the
@@ -122,13 +134,19 @@ A web server listening on the guest's port 5000 then answers at `http://127.0.0.
 
 `--usb-serial HOST:PORT` plugs a USB serial port into the board: a CDC-ACM device, which Linux's
 `cdc-acm` driver shows as `/dev/ttyACM0`. USB lidars, GPS receivers and microcontroller boards
-present themselves this way. The emulator connects to HOST:PORT over TCP, retrying every second
-until a peer listens. What the peer sends, the guest reads from the port; what the guest writes
-goes to the peer. A peer that goes away leaves the port idle, and the emulator reconnects.
+present themselves this way. The emulator connects to HOST:PORT over TCP in the background,
+retrying every second until a peer listens; the board runs on meanwhile. What the peer sends, the
+guest reads from the port; what the guest writes goes to the peer. A peer that goes away leaves the
+port idle, and the emulator reconnects.
 
 The guest's line coding (baud rate, framing) is kept and reported back, but it does not pace the
-bytes: they arrive as the peer sends them. A guest that has not opened the port loses what the peer
-sends meanwhile, as a real device's output is lost before the host listens.
+bytes: they arrive as the peer sends them. While no program has the port open (`cdc-acm` drops DTR
+on the last close), what the peer sends is lost, as a real device's output is when nobody reads it;
+so are the unread bytes when the port is closed. While the port is open, the emulator holds up to
+64 KiB for the guest and reads no more from the peer until the guest has read some, so TCP holds a
+faster peer back instead of losing its bytes. The other way, what the guest writes waits in the
+emulator (up to 64 KiB in the port and 64 KiB more for the socket) for a slow peer; only beyond that
+are bytes lost, as the emulated port cannot refuse them.
 
 ## USB device-mode port (a PC on the USB-C cable)
 
@@ -144,7 +162,9 @@ disk), and its runtime script serves DHCP on the bridge. On the robot you reach 
   board's SSH server through its USB gadget.
 - `--usb-device-serial HOST:PORT` listens for a terminal on the gadget's serial port (the
   board's `/dev/ttyGS0`, where JetPack runs a login): `nc 127.0.0.1 PORT` is the PC's
-  `/dev/ttyACM0`. One client at a time.
+  `/dev/ttyACM0`. One client at a time. The PC reads the port only while a client is
+  attached and keeps up with it, so the board's output waits in the gadget until then and
+  none of it is lost (the login prompt shows up when you connect).
 
 Both imply `--usb-device on`, which needs BPMP (on by default with it). An unmodified
 JetPack 6 image (Waveshare's UGV Rover image, L4T R36.3) comes up as on the robot:
