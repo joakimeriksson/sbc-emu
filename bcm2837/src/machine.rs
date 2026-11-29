@@ -218,7 +218,10 @@ impl Soc {
             AUX..=0x3f21_50ff => self.aux.write(a - AUX, v),
             MBOX..=0x3f00_b8bf => {
                 self.mbox.write(a - MBOX, v, &mut self.ram);
-                if let Some(base) = self.mbox.vchiq_init.take() { self.vchiq.init(&mut self.ram, base); }
+                if let Some(base) = self.mbox.vchiq_init.take() {
+                    // the property's answer: an error if the memory is not a slot zero
+                    if !self.vchiq.init(&mut self.ram, base) { self.mbox.vchiq_refuse(&mut self.ram, base); }
+                }
             }
             VCHIQ..=0x3f00_b87f => self.vchiq.write(a - VCHIQ, v, &mut self.ram, self.now),
             ARMCTRL..=0x3f00_b3ff => self.armctrl.write(a - ARMCTRL, v),
