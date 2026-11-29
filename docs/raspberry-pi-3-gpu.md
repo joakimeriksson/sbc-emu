@@ -97,7 +97,10 @@ Raspberry Pi OS Lite (trixie, kernel 6.18.50, Mesa 26.2.6) with Mesa, kmscube, g
 **Bring-up and kmscube** (`scripts/rpi3-v3d.txt`, from the first boot, saves `out/rpi3-v3d.snap`):
 `vc4-drm soc:gpu: bound 3fc00000.v3d (ops vc4_v3d_ops [vc4])`; `eglinfo` on GBM: `OpenGL ES
 profile renderer: VC4 V3D 2.1`, `OpenGL ES 2.0 Mesa 26.2.6`; kmscube's lit cube on HDMI,
-600 frames at 58.8 fps (guest time; each 1080p frame takes about 14 ms of host time).
+600 frames at 58.8 fps. That is a guest-time rate that follows the host's speed: each frame's
+done interrupt waits for the host time its jobs took (about 14 ms per 1080p frame on an otherwise
+idle M-series Mac; 32 fps on the same Mac with other builds running). With `SBC_GPU_TIME=0` the
+interrupts come at once and the rate no longer depends on the host.
 
 ![kmscube on the emulated VideoCore IV](img/rpi3-kmscube.png)
 
