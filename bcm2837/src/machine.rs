@@ -57,6 +57,8 @@ pub const HD: u64 = 0x3f80_8000;
 pub const HDMI: u64 = 0x3f90_2000;
 /// the VideoCore IV 3D block (`brcm,vc4-v3d`): its model is the `vc4-3d` crate's
 pub const V3D: u64 = 0x3fc0_0000;
+/// the V3D's firmware power domain (`RPI_POWER_DOMAIN_V3D`)
+pub const POWER_DOMAIN_V3D: u32 = 10;
 /// the ARM-local block: the per-core interrupt controller and mailboxes
 pub const LOCAL: u64 = 0x4000_0000;
 /// ARM-side interrupt numbers (bank 0)
@@ -201,7 +203,13 @@ impl Soc {
         match a {
             UART0..=0x3f20_1fff => self.uart.write(a - UART0, v),
             AUX..=0x3f21_50ff => self.aux.write(a - AUX, v),
-            MBOX..=0x3f00_b8bf => self.mbox.write(a - MBOX, v, &mut self.ram),
+            MBOX..=0x3f00_b8bf => {
+                self.mbox.write(a - MBOX, v, &mut self.ram);
+                // the V3D's power domain off resets the block, as on the hardware: the overflow
+                // memory (BPOA/BPOS) is gone, OUTOMEM pending again for the next client, a job in
+                // flight dropped (vc4's runtime suspend and its GPU reset both switch it off)
+                if std::mem::take(&mut self.mbox.domains_off) & 1 << POWER_DOMAIN_V3D != 0 { self.v3d.reset(); }
+            }
             ARMCTRL..=0x3f00_b3ff => self.armctrl.write(a - ARMCTRL, v),
             USB..=0x3f98_ffff => self.usb.write_bus(a - USB, v, &mut self.ram, &mut TreeBus { tree: &mut self.tree, devs: &mut self.devs }),
             RNG..=0x3f10_400f => self.rng.write(a - RNG, v),

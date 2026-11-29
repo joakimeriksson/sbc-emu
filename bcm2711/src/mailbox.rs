@@ -52,6 +52,9 @@ pub struct Mailbox {
     pub exp_gpio_out: u8,
     pub exp_gpio_in: u8,
     exp_gpio_dir: u8,
+    /// firmware power domains (bit per id) the guest switched off since the machine last took
+    /// them: a block in such a domain loses its state (the Pi 3 resets its V3D, domain 10)
+    pub domains_off: u32,
 }
 
 /// The firmware clocks the Pi 4's firmware lists: ARM (cpufreq: one operating point, 1.5 GHz),
@@ -66,7 +69,7 @@ impl Mailbox {
             rates: std::array::from_fn(|k| clock_rate(k as u32)),
             revision: BOARD_REVISION,
             clocks: PI4_CLOCKS,
-            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0,
+            exp_gpio_out: 0, exp_gpio_in: 0, exp_gpio_dir: 0, domains_off: 0,
             rd: VecDeque::new(),
             cfg: 0,
             fb: Framebuffer { base: fb_base, max_size: fb_max, allocated: false, width, height, vwidth: width, vheight: height,
@@ -189,7 +192,11 @@ impl Mailbox {
             0x0003_0003 => { let id = arg(v, 0); set(v, &[id, 1_200_000]) } // voltage (uV)
             0x0003_0046 => set(v, &[0]), // throttled: none
             0x0003_0030 => { let id = arg(v, 0); set(v, &[id, 1]) } // domain state
-            0x0003_8030 => { let id = arg(v, 0); let s = arg(v, 1); set(v, &[id, s]) }
+            0x0003_8030 => {
+                let (id, s) = (arg(v, 0), arg(v, 1));
+                if s & 1 == 0 && id < 32 { self.domains_off |= 1 << id; }
+                set(v, &[id, s])
+            }
             0x0003_0058 | 0x0003_8058 => set(v, &[0, 0]), // POE / misc: nothing attached
             // ---- framebuffer
             0x0004_0001 => {
