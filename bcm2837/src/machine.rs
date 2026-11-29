@@ -112,8 +112,8 @@ pub const EXP_PWR_LED: u8 = 2;
 pub const EXP_LAN_RUN: u8 = 3;
 
 /// What hangs off the root port, by model: the 3B+'s LAN7515 (a 4-port hub, behind its port 1
-/// a 3-port hub with the LAN7800 on its port 1), the 3B's LAN9514 hub (its Ethernet is not
-/// modelled), or nothing but the keyboard (3A+, Zero 2 W). The keyboard and the tablet sit on
+/// a 3-port hub with the LAN7800 on its port 1), the 3B's LAN9514 (a 5-port hub with the
+/// LAN9500 Ethernet on its port 1), or nothing but the keyboard (3A+, Zero 2 W). The keyboard and the tablet sit on
 /// USB-A ports, full speed, so they are reached through the hub's transaction translator.
 pub fn usb_tree(model: Model, devs: &mut Devices) -> UsbTree {
     let mut t = UsbTree::new();
