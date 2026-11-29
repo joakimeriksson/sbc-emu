@@ -37,7 +37,10 @@ host time the job took, scaled by `SBC_GPU_TIME` (default 1) and capped at 50 ms
 kernel's hang check), or as soon as the GPU thread has finished. While a job runs on the GPU
 thread, CTnCA reads move, so the kernel's hang check sees progress. Snapshots keep the registers,
 pending interrupts, the clear values and a binning job waiting for memory (or finished on the GPU
-thread but not collected yet).
+thread but not collected yet). When the firmware switches the V3D's power domain off (vc4
+runtime-suspends the block 40 ms after its last job, and its GPU reset power-cycles it), the
+block is reset as on the hardware: the overflow memory is forgotten and OUTOMEM is pending again
+for the next client.
 
 ## Tests
 
