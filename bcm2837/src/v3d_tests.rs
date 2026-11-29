@@ -72,12 +72,14 @@ fn v3d_power_domain_off_resets_it() {
     m.soc.write32(V3D + vc4_3d::BPOS as u64, 0x8_0000).unwrap();
     m.soc.write32(V3D + vc4_3d::INTENA as u64, vc4_3d::INT_FRDONE | vc4_3d::INT_FLDONE).unwrap();
     assert_eq!(reg(&mut m, vc4_3d::INTCTL) & vc4_3d::INT_OUTOMEM, 0);
-    // another domain (HDMI, 5) off and the V3D's on: nothing changes
-    firmware(&mut m, 0x0003_8030, 5, 0);
-    firmware(&mut m, 0x0003_8030, crate::machine::POWER_DOMAIN_V3D, 1);
-    assert_eq!(reg(&mut m, vc4_3d::BPOS), 0x8_0000);
-    // SET_DOMAIN_STATE(V3D, off)
+    // another domain off (HDMI: 6, and 10, H.264, the V3D's device-tree index) and the V3D's
+    // on: nothing changes
+    firmware(&mut m, 0x0003_8030, 6, 0);
     firmware(&mut m, 0x0003_8030, crate::machine::POWER_DOMAIN_V3D, 0);
+    firmware(&mut m, 0x0003_8030, crate::machine::FW_DOMAIN_V3D, 1);
+    assert_eq!(reg(&mut m, vc4_3d::BPOS), 0x8_0000);
+    // SET_DOMAIN_STATE(V3D, off): raspberrypi-power sends the device-tree index + 1
+    firmware(&mut m, 0x0003_8030, crate::machine::FW_DOMAIN_V3D, 0);
     assert_eq!((reg(&mut m, vc4_3d::BPOA), reg(&mut m, vc4_3d::BPOS)), (0, 0));
     assert_eq!(reg(&mut m, vc4_3d::INTENA), 0);
     assert_ne!(reg(&mut m, vc4_3d::INTCTL) & vc4_3d::INT_OUTOMEM, 0);
