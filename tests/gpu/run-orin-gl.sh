@@ -11,7 +11,9 @@ cd "$(dirname "$0")/../.."
 fixture=cache/jetson-r3644
 emulator=${SBC_EMU:-target/release/sbc-emu}
 suites=${*:-gles2test gltest}  # gles32test hangs after compute_ssbo; name it to run it
+. tests/gpu/orin/fixture.sh
 test -s "$fixture/egl-initramfs.cpio.gz" || sh tests/gpu/run-orin-egl.sh > /dev/null
+check_orin_initramfs "$fixture/egl-initramfs.cpio.gz"
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 debs="$fixture/userspace-debs"
@@ -134,7 +136,7 @@ for suite in $suites; do
 done
 printf 'quit\n' >> "$work/gl.txt"
 
-"$emulator" run --board jetson-orin-nano-4gb --gpu on --kernel "$fixture/Image" \
+"$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" --kernel "$fixture/Image" \
     --initrd "$work/initramfs.cpio.gz" --script "$work/gl.txt" --timeout "${SBC_GL_TIMEOUT:-1800}" \
     > "$work/boot.log" 2>&1 || {
         cp "$work/boot.log" "$fixture/gl-boot.log"

@@ -413,7 +413,14 @@ Approximations: ELPG is accepted and reported allowed, but graphics is never pow
 idle filter), so the residency statistics stay at zero. PERFMON's load reads 100 % for a sample
 in which work was submitted and 0 % otherwise (the engines run each submission to completion
 when it is rung). The fixture's initramfs loads `governor_pod_scaling.ko` before nvgpu, as
-JetPack does: nvgpu's devfreq setup fails without its governor.
+JetPack does: nvgpu's devfreq setup fails without its governor, and with `--gpu on` the
+power-on (`echo 1 > /dev/nvgpu/igpu0/power`) then hangs with no console output. A fixture
+built before the silicon path lacks the module: rebuild it with
+`scripts/jetson-orin-nano-gpu-fixture.sh` (and delete a stale `egl-initramfs.cpio.gz`). The
+`tests/gpu/run-orin-*.sh` scripts check for the module and stop with that advice. To run an
+old fixture anyway, use `--gpu qt`, or `SBC_ORIN_GPU=qt` for the test scripts (it also selects
+the QT platform in the WebAssembly runs, `sbc_boot_orin_qt`); the probe and power scripts skip
+modules the initramfs does not have.
 
 ### JetPack EGL and OpenGL ES
 
