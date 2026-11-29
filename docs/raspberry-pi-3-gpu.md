@@ -148,7 +148,7 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 
 ## Tests
 
-`cargo test -p vc4-3d` (59 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
+`cargo test -p vc4-3d` (62 tests) and `cargo test -p bcm2837` (`v3d_on_the_bus`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
   (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
@@ -171,7 +171,11 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
   interrupts after host time; jobs on the GPU thread (`--threads multi`); a snapshot while waiting
   for memory; identification as Mesa reads it;
   capture and replay; the same memory, byte for byte, with 1, 2, 5 and 16 render threads
-  (`threads_render_the_same`); the QPU fast path against the general path.
+  (`threads_render_the_same`), also with tile lists that change the clear colours and wait on
+  the semaphore (`tile_lists_with_job_state`); NV shader state without varyings; the QPU fast
+  path against the general path.
+- The binning pre-pass: thousands of large draws of the same vertices, and more distinct
+  vertices than its bound (`draws_hold_a_bounded_index_list`).
 - The machine: the registers at 0x3fc0_0000, a job writing RAM through the 0xc000_0000 alias, the
   interrupt at the ARM-side controller and its acknowledgement, a snapshot round trip.
 
