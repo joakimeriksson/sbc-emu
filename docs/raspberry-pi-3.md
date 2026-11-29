@@ -30,7 +30,7 @@ its audio service behind the headphone card. Wi-Fi, Bluetooth and the 3D GPU are
 | Composite video (`dtoverlay=vc4-kms-v3d,composite`) | the VEC on pixel valve 2's other output: `Composite-1` (status `unknown`, as on a real Pi: composite has no load detection) next to `HDMI-A-1`, with the driver's TV standards (NTSC, NTSC-J, NTSC-443, PAL, PAL-M, PAL-N, PAL-60, SECAM, monochrome); `sdtv_mode` becomes the firmware's `video=Composite-1:…` option; the console on composite when no monitor is on HDMI; the 720×576 (PAL) or 720×480 (NTSC) frame over VNC and in screenshots | `scripts/rpi3-composite.txt`: `kmsprint` lists `Composite-1`; PAL: `720x576i@50.00`, `VEC_CONFIG0 = 0x00000001`, `kmstest --flip` at 50.00 fps, its pattern on screen; NTSC: `720x480i@59.94`, `VEC_CONFIG0 = 0x00000040`, 59.94 fps |
 | VCHIQ (`brcm,bcm2836-vchiq`) | the VideoCore's side of the message queue: `VCHIQ_INIT` through the mailbox, the slot protocol (messages, slot recycling both ways, events and both doorbells), services opened by four-character code, bulk transfers through page lists (with the fragments for unaligned receives); `vchiq`, `vc-sm-cma`, `bcm2835-mmal-vchiq`, `bcm2835-codec`, `bcm2835-isp` and `snd-bcm2835` bind on the unmodified image | `scripts/rpi3-vchiq.txt`: the drivers' probe messages, no failures in `dmesg`; the slot protocol and MMAL messages also in unit tests (`cargo test -p bcm2837`) |
 | Media devices (`bcm2835-codec`, `bcm2835-isp`) | `v4l2-ctl --list-devices`: `bcm2835-codec-decode` with `/dev/video10` (decode), 11 (encode), 12 (ISP), 18 (image effects), 31 (JPEG encode), two `bcm2835-isp` instances (`/dev/video13`–`16`, `20`–`23`), `/dev/vcsm-cma`; the decoder's input formats are H.264 only (no MPEG-2 or VC-1: no licence key) | `scripts/rpi3-vchiq.txt`, which also decodes a 320×240 stream written with `printf` (a grey intra picture, three skipped ones) to four YU12 pictures with either decoder: grey with the `h264` feature, the stand-in's bars without |
-| Video decode ([`h264` feature](#video-decode)) | H.264 Baseline, Main and High profile, progressive and interlaced (field pictures, PAFF, MBAFF), decoded on the host by the `rust_h264` crate (`bcm2837/src/h264.rs`; [evaluation](h264-decoder-eval.md)): the stream in whatever pieces the guest queues, pictures in display order with their timestamps through reordering, the coded size and cropping on the output port as the firmware gives them (1920×1088, 1920×1080 visible), announced when the first picture starts (before reordering lets it out), key frames flagged. Without the feature a stand-in (`video::TestPatternDecoder`) turns every coded picture into colour bars of the stream's size | `scripts/rpi3-h264.txt`: `v4l2-ctl` decodes our 320×240 High-profile stream (CABAC, 8×8 transforms, weighted prediction, B-pyramid) to YU12 with FFmpeg's MD5; a 1080p High-profile stream bit-exact too; played by `tools/rpi3-h264-play.c` on an HVS YUV420 plane straight from the decoder's buffers: 300 pictures at 29.96 fps, none late. 176 JVT conformance streams identical to FFmpeg (`cargo test --release -p bcm2837 --features h264 --test h264_conformance`, with the streams fetched) |
+| Video decode ([`h264` feature](#video-decode)) | H.264 Baseline, Main and High profile, progressive and interlaced (field pictures, PAFF, MBAFF), decoded on the host by the `rust_h264` crate (`bcm2837/src/h264.rs`; [evaluation](h264-decoder-eval.md)): the stream in whatever pieces the guest queues, pictures in display order with their timestamps through reordering, the coded size and cropping on the output port as the firmware gives them (1920×1088, 1920×1080 visible), announced when the first picture starts (before reordering lets it out), key frames flagged. Without the feature a stand-in (`video::TestPatternDecoder`) turns every coded picture into colour bars of the stream's size | `scripts/rpi3-h264.txt`: `v4l2-ctl` decodes our 320×240 High-profile stream (CABAC, 8×8 transforms, weighted prediction, B-pyramid) to YU12 with FFmpeg's MD5; a 1080p High-profile stream bit-exact too; played by `tools/rpi3-h264-play.c` on an HVS YUV420 plane straight from the decoder's buffers: 300 pictures at 29.96 fps, none late. 176 JVT conformance streams identical to FFmpeg (`cargo test --release -p bcm2837 --features h264 --test h264_conformance -- --ignored`, with the streams fetched; CI does not have them) |
 | ISP | `ril.isp`: YUV 4:2:0 (I420, YV12, NV12, NV21), 4:2:2 packed and RGB (RGB24, BGR24, RGBA, BGRA, RGB565) in and out, bilinear scaling | `v4l2-ctl` on `/dev/video12`: a red 64×32 RGB24 picture to a 32×16 YU12 one, Y = 82 (BT.601 red) |
 | Headphone audio (`dtparam=audio=on`) | the firmware's audio service (`AUDS`): the `bcm2835 Headphones` card; the data played at the configured rate in guest time, each write reported back once played; `--audio-out FILE.wav` | `speaker-test -D plughw:CARD=Headphones,DEV=0 -t sine -f 440 -c 2 -r 48000`: the WAV holds a 440 Hz tone, 3.000 s per channel at 48 kHz |
 | Hot-plug | GPIO 28 (active low; the 3B's line 4 of the firmware's GPIO expander), polled by the driver; the `hdmi disconnect`/`hdmi connect` script commands | `HDMI-A-1` `disconnected`, then `connected` again |
@@ -141,8 +141,9 @@ Where the model differs from a real 3B+:
   stream's size for each coded picture). It runs on the emulator's thread when the guest queues
   a buffer (1080p at about 85 pictures per second of host time natively, 45 in WebAssembly).
   Not decoded: flexible macroblock ordering, arbitrary slice order and SP/SI slices (Extended
-  profile, which the Pi's decoder does not offer either); High 10 and 4:2:2 streams come out
-  converted to 8-bit 4:2:0 (the Pi's own decoder handles 8-bit 4:2:0 only). Pictures wait for
+  profile, which the Pi's decoder does not offer either). Streams the Pi's decoder does not take
+  are refused (no pictures, the input buffers come back): High 10, 4:2:2 and 4:4:4, and pictures
+  larger than 1920 on either side (`bcm2835-codec`'s limit). Pictures wait for
   reordering as long as the stream's VUI says (`max_num_reorder_frames`; libx264 and most
   encoders write it), otherwise as many as the level's DPB holds (up to 16): a clip shorter
   than that comes out only at its end, and `v4l2-ctl`, which stops the decoder when its file
@@ -226,6 +227,12 @@ cargo test --release -p bcm2837 --features h264
 
 Without the feature `/dev/video10` still works, with the stand-in decoder's test pictures. How
 the decoder was chosen, and its conformance results: [H.264 decoder evaluation](h264-decoder-eval.md).
+The conformance suite needs the JVT bitstreams, which are not in git; its test is ignored unless
+asked for (`-- --ignored`), so CI runs only the unit tests and our two small streams.
+
+A stream that makes the decoder panic is contained natively (the decoder starts again at the next
+parameter sets), but not in WebAssembly: the browser build aborts on a panic, so there a corrupt
+stream from the guest would stop the emulator. The browser build does not enable the feature.
 
 ## What does not work yet
 
@@ -236,8 +243,9 @@ the decoder was chosen, and its conformance results: [H.264 decoder evaluation](
   the receive filters (perfect, hash, VLAN) are not applied: every frame from the network is
   delivered.
 - No VideoCore IV 3D (the device tree's V3D node waits for its model), no DSI or DPI displays.
-- H.264 decode only with the `h264` feature; no video or JPEG encoder, no camera, no
-  `vcgencmd`.
+- H.264 decode only with the `h264` feature, and in WebAssembly a decoder panic (a corrupt
+  stream) would stop the emulator, so the browser build leaves it off; no video or JPEG encoder,
+  no camera, no `vcgencmd`.
 - No Wi-Fi or Bluetooth (the PL011 is a plain serial port), no `sdhost`.
 - No I²C on the header, no SPI, PCM/I²S or system timer in the device tree; the GPIO block has no
   pull-up/down state (`GPPUD`) and nothing on the header pins.

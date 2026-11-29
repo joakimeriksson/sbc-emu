@@ -62,7 +62,21 @@ fn skip_hrd(b: &mut Bits) -> Option<()> {
     Some(())
 }
 
-/// Parse an SPS RBSP (after the NAL header byte).
+/// The largest picture side the decoder takes: the capture limit of `bcm2835-codec`
+/// (1920x1920); the VideoCore IV's decoder itself stops at 1080p-class levels. Larger streams
+/// would only make the host allocate (`rust_h264` has no limit of its own).
+pub const MAX_SIDE: u32 = 1920;
+
+/// The SPS id of an SPS RBSP, whether or not `parse_sps` takes the rest.
+fn sps_id(rbsp: &[u8]) -> Option<u32> {
+    let mut b = Bits::new(rbsp);
+    b.bits(24)?;
+    b.ue()
+}
+
+/// Parse an SPS RBSP (after the NAL header byte). None for a stream the Pi's decoder does not
+/// take: larger than `MAX_SIDE`, more than 8 bits a sample, or chroma other than 4:2:0 (or
+/// none); the units of such a stream are not decoded at all.
 pub fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
     let mut b = Bits::new(rbsp);
     let profile = b.bits(8)?;
@@ -73,8 +87,8 @@ pub fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
     if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
         chroma_format = b.ue()?;
         if chroma_format == 3 { b.bit()?; }
-        b.ue()?;
-        b.ue()?;
+        // bit_depth_luma_minus8, bit_depth_chroma_minus8
+        if b.ue()? != 0 || b.ue()? != 0 || chroma_format > 1 { return None; }
         b.bit()?;
         if b.bit()? == 1 {
             for k in 0..if chroma_format == 3 { 12 } else { 8 } {
@@ -97,7 +111,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Option<SpsInfo> {
     b.bit()?; // direct_8x8_inference_flag
     let h_mbs = h_map * (2 - frame_mbs_only);
     let (width, height) = (w_mbs * 16, h_mbs * 16);
-    if width > 8192 || height > 8192 { return None; }
+    if width > MAX_SIDE || height > MAX_SIDE { return None; }
     let mut visible = (width, height);
     if b.bit()? == 1 {
         let (l, r, t, bo) = (b.ue()?, b.ue()?, b.ue()?, b.ue()?);
@@ -242,11 +256,25 @@ impl H264Decoder {
         let mut meta = Meta { pts: None, keyframe: false, sps: None };
         match t {
             7 => {
-                if let Some(s) = parse_sps(&unescape(&unit[4..])) {
-                    self.sps.retain(|o| o.id != s.id);
-                    self.sps.push(s);
-                    self.params.retain(|o| (o.0, o.1) != (7, s.id));
-                    self.params.push((7, s.id, unit.to_vec()));
+                let rbsp = unescape(&unit[4..]);
+                match parse_sps(&rbsp) {
+                    Some(s) => {
+                        self.sps.retain(|o| o.id != s.id);
+                        self.sps.push(s);
+                        self.params.retain(|o| (o.0, o.1) != (7, s.id));
+                        self.params.push((7, s.id, unit.to_vec()));
+                    }
+                    None => {
+                        // a stream the decoder does not take (too large, not 8-bit 4:2:0) or a
+                        // broken SPS: it never reaches the decoder, and the slices that refer
+                        // to its id are dropped until a good SPS of that id comes
+                        if let Some(id) = sps_id(&rbsp) {
+                            self.sps.retain(|o| o.id != id);
+                            self.params.retain(|o| (o.0, o.1) != (7, id));
+                        }
+                        self.errors += 1;
+                        return;
+                    }
                 }
             }
             8 => {
@@ -283,7 +311,10 @@ impl H264Decoder {
                 let _slice_type = b.ue();
                 let pps = b.ue();
                 let sps_id = pps.and_then(|p| self.pps.iter().find(|o| o.0 == p)).map(|o| o.1);
-                meta.sps = sps_id.and_then(|i| self.sps.iter().find(|s| s.id == i)).copied().or(self.sps.last().copied());
+                meta.sps = sps_id.and_then(|i| self.sps.iter().find(|s| s.id == i)).copied();
+                // a slice without a parameter set we took is not decoded: the decoder may hold
+                // an SPS for it that `parse_sps` refused
+                if meta.sps.is_none() { return; }
                 if first_mb == Some(0) {
                     // the timestamp of the buffer this picture starts in
                     while let Some(&(o, p)) = self.marks.front() {
@@ -572,6 +603,55 @@ mod tests {
         drain(&mut d, &mut pics);
         assert_eq!(pics.len(), 30);
         assert_eq!(fnv(&pics), FNV);
+    }
+
+    /// An SPS larger than `MAX_SIDE` after a good one: it does not reach the decoder, and the
+    /// slices that refer to it are dropped instead of decoded at its size.
+    #[test]
+    fn oversize_sps_is_not_decoded() {
+        let mut d = H264Decoder::default();
+        let mut pics = Vec::new();
+        d.push(STREAM, None);
+        d.flush();
+        drain(&mut d, &mut pics);
+        assert_eq!((pics.len(), d.errors), (30, 0));
+        // SPS id 0, 12288 x 64, and three slices of PPS 0 (the good stream's, which names SPS 0)
+        d.push(&crate::video::tests::stream(12288, 64, 3), None);
+        d.flush();
+        pics.clear();
+        drain(&mut d, &mut pics);
+        assert!(pics.is_empty());
+        assert_eq!(d.errors, 1, "the SPS refused; its slices never reach the decoder");
+        assert!(d.sps.iter().all(|s| s.id != 0) && d.params.iter().all(|p| p.0 != 7));
+        // the good stream again, with its own SPS: it decodes
+        d.push(STREAM, None);
+        d.flush();
+        drain(&mut d, &mut pics);
+        assert_eq!(fnv(&pics), FNV);
+        // the sizes up to the limit are taken
+        let st = crate::video::tests::stream(MAX_SIDE, MAX_SIDE, 0);
+        assert!(parse_sps(&unescape(&st[5..])).is_some());
+        let st = crate::video::tests::stream(MAX_SIDE + 16, 64, 0);
+        assert!(parse_sps(&unescape(&st[5..])).is_none());
+    }
+
+    /// High 10 and 4:2:2 streams are refused, as the Pi's decoder refuses them; 8-bit 4:2:0
+    /// and monochrome High streams are taken.
+    #[test]
+    fn high_bit_depth_and_422_are_refused() {
+        let sps = |chroma: u32, depth: u32| {
+            let mut w = crate::video::tests::BitWriter::new();
+            w.put(if depth > 0 { 110 } else { 122 }, 8); w.put(0, 8); w.put(40, 8);
+            w.ue(0); w.ue(chroma); w.ue(depth); w.ue(depth); w.put(0, 1); w.put(0, 1);
+            w.ue(0); w.ue(0); w.ue(0); w.ue(1); w.put(0, 1);
+            w.ue(19); w.ue(14); w.put(1, 1); w.put(1, 1); w.put(0, 1); w.put(0, 1);
+            parse_sps(&w.finish())
+        };
+        assert_eq!(sps(1, 0).map(|s| (s.width, s.height)), Some((320, 240)));
+        assert!(sps(0, 0).is_some(), "monochrome");
+        assert!(sps(1, 2).is_none(), "High 10");
+        assert!(sps(2, 0).is_none(), "4:2:2");
+        assert!(sps(3, 0).is_none(), "4:4:4");
     }
 
     #[test]

@@ -2,10 +2,11 @@
 //! (`video::decoder_for(H264)`, feature `h264`), checked against the MD5 of FFmpeg's decode of
 //! each stream (`tests/data/h264-conformance.txt`). The bitstreams are not in git: fetch them
 //! as `docs/h264-decoder-eval.md` says, into `cache/h264-conformance/` (one directory per
-//! stream, as the zip files unpack) or set `H264_CONFORMANCE` to where they are. Streams that
-//! are missing are skipped; with none present the test passes with a note.
+//! stream, as the zip files unpack) or set `H264_CONFORMANCE` to where they are. The test is
+//! `#[ignore]`d, so `cargo test` (and CI, which has no streams) does not run it; run it with
+//! `--ignored`. Streams that are missing are skipped, but with none present it fails.
 //!
-//!   cargo test --release -p bcm2837 --features h264 --test h264_conformance -- --nocapture
+//!   cargo test --release -p bcm2837 --features h264 --test h264_conformance -- --ignored --nocapture
 
 use std::path::{Path, PathBuf};
 
@@ -89,6 +90,7 @@ fn md5_known_answer() {
 }
 
 #[test]
+#[ignore = "needs the conformance bitstreams (docs/h264-decoder-eval.md); run with --ignored"]
 fn conformance_streams_match_ffmpeg() {
     let root = root();
     let (mut ran, mut failed, mut missing) = (0, Vec::new(), 0);
@@ -115,10 +117,7 @@ fn conformance_streams_match_ffmpeg() {
         if !ok { failed.push(name.to_string()); }
         ran += 1;
     }
-    if ran == 0 {
-        println!("no conformance bitstreams under {} ({missing} listed): skipped (docs/h264-decoder-eval.md says how to fetch them)", root.display());
-    } else {
-        println!("{ran} streams decoded, {} failed, {missing} not present", failed.len());
-    }
+    assert!(ran > 0, "no conformance bitstreams under {} ({missing} listed): docs/h264-decoder-eval.md says how to fetch them", root.display());
+    println!("{ran} streams decoded, {} failed, {missing} not present", failed.len());
     assert!(failed.is_empty(), "streams that differ from FFmpeg: {failed:?}");
 }

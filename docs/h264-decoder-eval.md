@@ -106,11 +106,11 @@ for n in $(grep -v '^#' ../../bcm2837/tests/data/h264-conformance.txt | cut -d' 
   mkdir -p $n && unzip -qo -j $n.zip -x '*.yuv' -d $n && rm $n.zip
 done
 cd ../..
-cargo test --release -p bcm2837 --features h264 --test h264_conformance -- --nocapture
+cargo test --release -p bcm2837 --features h264 --test h264_conformance -- --ignored --nocapture
 ```
 
-(`H264_CONFORMANCE=DIR` points the test elsewhere.) Without the files the test passes with a
-note; with them it decodes each stream through `video::decoder_for(H264)` and compares the MD5 of
+(`H264_CONFORMANCE=DIR` points the test elsewhere.) The test is ignored unless `--ignored` is
+given, and fails if it finds no streams; with them it decodes each stream through `video::decoder_for(H264)` and compares the MD5 of
 all its pictures with FFmpeg's (176 streams, about 25 s in a release build). The unit tests in
 `bcm2837/src/h264.rs` run without downloads: our own 96×64 High-profile stream
 (`bcm2837/tests/data/h264-high-96x64.264`) in pieces of 1 to 4096 bytes, timestamps through
