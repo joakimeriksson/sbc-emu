@@ -68,7 +68,8 @@ power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
 
 ## USB
 
-`--usb-drive IMAGE` plugs a USB stick into the board, and `--camera` plugs in a webcam.
+`--usb-drive IMAGE` plugs a USB stick into the board, `--camera` plugs in a webcam
+([its modes](#webcam-modes)) and `--usb-audio` a sound card ([below](#usb-sound-card)).
 `--camera-source SPEC` gives the webcam pictures from the host, as on the
 [Jetson Nano](jetson-nano.md). The drive is copy-on-write: each boot starts from the image.
 
@@ -82,53 +83,263 @@ power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
 ```sh
 printf SBC_EMU_USB_DRIVE > /tmp/usb.img && truncate -s 64m /tmp/usb.img
 target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --uart-driver tegra \
-  --usb-drive /tmp/usb.img --camera \
+  --usb-drive /tmp/usb.img --camera --usb-audio \
   --kernel cache/jetson-r3644/Image --initrd cache/jetson-orin-nano/initramfs.cpio.gz \
   --script scripts/jetson-orin-nano-usb.txt --timeout 300
 ```
 
-The script reads the drive's first bytes through `/dev/sda` and finds the camera in sysfs.
+The script reads the drive's first bytes through `/dev/sda`, finds the camera in sysfs and the
+sound card in `/proc/asound/cards`.
+
+The root hub has five USB 2.0 ports, one device each (there is no hub model): the drive on port 1,
+the camera on 2, the Ethernet adapter on 3, the serial port on 4 and the sound card on 5. Its four
+USB 3.0 ports stay empty.
+
+### Webcam modes
+
+The webcam offers what a common USB 2.0 webcam does, and Linux's `uvcvideo` negotiates the mode
+with the camera's probe and commit controls (an unknown format or frame becomes the default, an
+interval the nearest offered):
+
+| Format | Sizes | Frames a second |
+|---|---|---|
+| YUYV (format 1, the default) | 640×480 (the default), 320×240 | 30, 15 |
+| YUYV | 1280×720 | 10, 5 (what a real one fits in USB 2.0) |
+| MJPEG (format 2) | 640×480, 320×240, 1280×720 | 30, 15 |
+
+The frames come at the mode's rate in guest time, over one bulk endpoint. MJPEG frames are baseline
+JPEG (4:2:2, quality 85), made by a small encoder in `emu-core/src/jpeg.rs` that also runs in the
+browser build. `--camera-source` feeds every mode: ffmpeg scales the host's pictures to a 1280×960
+source picture, which the camera scales down for the 4:3 sizes and crops to its middle rows for
+1280×720, as a webcam's sensor does. OpenCV's V4L2 backend (`cv2.VideoCapture`) prefers YUYV; ask
+for MJPEG with `CAP_PROP_FOURCC`, or in GStreamer with `image/jpeg` caps.
+
+### USB sound card
+
+`--usb-audio` plugs in a USB sound card: USB Audio Class 1.0 at full speed, which the JetPack
+kernel's built-in `snd-usb-audio` runs. It has a stereo speaker output and a mono microphone input,
+16-bit, at 48, 44.1 or 16 kHz, each on an isochronous endpoint with a sampling-rate control, and
+mute and volume controls (ALSA's `Speaker Playback` and `Mic Capture`).
+
+- `--audio-out FILE.wav` keeps what the guest plays, with the speaker's mute and volume applied,
+  as 48 kHz stereo whatever rate the guest plays at (any other path gets raw 16-bit little-endian
+  48 kHz stereo, for a named pipe and a live player).
+- `--audio-in FILE.wav` (16-bit PCM, any rate, mixed to mono) is what the microphone hears: from
+  its beginning each time the guest starts recording (selects the streaming interface), then
+  silence; silence without it.
+
+The descriptors follow the cheap "USB PnP Audio Device" dongles (Solid State System's SSS1629 and
+C-Media's CM108 have this shape): an AudioControl interface with USB streaming → feature unit →
+speaker and microphone → feature unit → USB streaming, then one AudioStreaming interface each way,
+alternate setting 0 empty and 1 streaming; the speaker endpoint is adaptive, the microphone's
+asynchronous, both every 1 ms frame. The dongles' HID buttons and microphone monitor mixer are left
+out. The strings are those of the dongle on Waveshare's UGV Rover, which their `audio_ctrl.py`
+names in its PulseAudio sink (`alsa_output.usb-Solid_State_System_Co._Ltd._USB_PnP_Audio_Device_000000000000-00.analog-stereo`);
+ALSA calls the card `Device`. The vendor and product IDs are sbc-emu's (`1209:0007`), so no
+vendor quirk in `snd-usb-audio` applies.
+
+Isochronous transfers are the xHCI core's (`peripherals/src/xhci.rs`): an isochronous endpoint
+runs one TD per service interval of guest time from its first doorbell (Start Isoch ASAP), each
+with its transfer event, so the guest plays and records in real (guest) time. A ring that runs
+dry stops the endpoint's schedule until the next doorbell. Other endpoints work as before.
+
+**The ALSA card number.** Waveshare's `ugv_jetson/asound.conf` makes card 3 the default
+(`pcm.!default {type hw card 3}`). The image's saved mixer state (`/var/lib/alsa/asound.state`,
+from a robot) has four cards: `HDA` (the Orin's HDMI/DP audio) and `APE` (its audio processing
+engine), which NVIDIA's device tree gives every Orin Nano, and two USB ones, `Camera` (the
+webcam's microphone) and `Device` (the dongle, with the controls modelled here). The dongle being
+card 3 fits HDA and APE taking 0 and 1 and the webcam 2. The emulated Orin has neither the HDA nor the APE (NVIDIA's device tree nodes and
+their drivers are not modelled) and the webcam has no microphone, so the dongle is card 0. To
+give it the robot's number without changing the image, add `snd_usb_audio.index=3` to `--append`
+(`snd-usb-audio` is built into the kernel, so the module option is a kernel parameter).
+
+```sh
+target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --threads multi --uart-driver tegra \
+  --usb-drive UGV_Rover_jetson_ros2.img --kernel Image \
+  --append "... root=PARTUUID=... net.ifnames=0 snd_usb_audio.index=3" \
+  --camera --usb-audio --audio-out out.wav --audio-in mic.wav
+```
+
+On Waveshare's image (`UGV_Rover_jetson_ros2.img`, unmodified) this gives:
+
+- `aplay -l` and `arecord -l`: `card 3: Device [USB PnP Audio Device], device 0: USB Audio`.
+- PulseAudio's default sink is the one `audio_ctrl.py` sets,
+  `alsa_output.usb-Solid_State_System_Co._Ltd._USB_PnP_Audio_Device_000000000000-00.analog-stereo`,
+  with the profile `output:analog-stereo+input:mono-fallback`.
+- Their `app.py`, started from cron, plays its `robot_started` sound into `out.wav`; so does a
+  plain `aplay x.wav` (through PulseAudio, which holds the card: `aplay -D plughw:3` reports it busy
+  while PulseAudio plays).
+- `arecord -D plughw:3,0 -f S16_LE -r 48000 -c 1 -d 3 y.wav` records `mic.wav`.
+- Their camera code (`cv2.VideoCapture(-1)` at 640x480) gets YUYV frames; `app.py`'s
+  `/video_feed` streams them. With `app.py` stopped, `gst-device-monitor-1.0 Video/Source` lists
+  the modes above, `gst-launch-1.0 v4l2src ! image/jpeg,width=1280,height=720 ! ...` and OpenCV
+  with `CAP_PROP_FOURCC` `MJPG` grab 1280x720 JPEG frames. The image has neither `v4l2-ctl` nor
+  `ffmpeg`.
 
 ### Booting a full JetPack image from the drive
 
 The drive can hold a whole JetPack root filesystem, such as a vendor's ready-made image. Boot
 that image's own kernel (`/boot/Image` on its `APP` partition) with
-`root=PARTUUID=<APP's PARTUUID> rootwait rootfstype=ext4`. A JetPack 6 kernel needs
-`console=ttyAMA0` and `earlycon=pl011,mmio32,0x031d0000` for the console.
+`root=PARTUUID=<APP's PARTUUID> rootwait rootfstype=ext4`. The image's own command line
+(extlinux.conf's `APPEND`, without UEFI's `${cbootargs}`) works unchanged: its
+`console=ttyTCU0,115200` is the [Tegra Combined UART](#console-ttytcu0). `console=ttyAMA0` with
+`earlycon=pl011,mmio32,0x031d0000` still works too, and shows the kernel's first messages
+earlier.
+
+On a real Orin, `${cbootargs}` is what UEFI (L4TLauncher) puts there from the device tree's
+`/chosen/bootargs`; on JetPack 6 that adds no console or earlycon, only firmware bookkeeping such
+as `bl_prof_dataptr=`/`bl_prof_ro_ptr=` (the boot profiler's carve-outs), which sbc-emu does not
+have.
 
 Such images are often cut short after their last partition: the GPT describes the original disk,
 which can be larger than the file. Linux rejects a GPT whose usable area (`LastUsableLBA`) runs past
 the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
 backup partition entries and the backup header. The extra sectors read as zeros.
 
+## Console: ttyTCU0
+
+JetPack's kernels name `console=ttyTCU0`: the Tegra Combined UART. The CPUs reach the debug UART
+only through the always-on cluster's firmware (SPE), over HSP shared mailboxes. sbc-emu models that
+link as NVIDIA's device tree wires it (`tegra234/src/tcu.rs`): the AON HSP (`0x0c150000`, shared
+interrupts 1–4 on SPIs 133–136) and TOP0's shared mailboxes and shared interrupts 0–7 (SPIs
+120–127). Linux's built-in `tegra-tcu` driver sends up to three bytes per message on AON shared
+mailbox 1; the firmware side takes each at once and clears the mailbox. Typed bytes go back three at
+a time on TOP0 shared mailbox 0, as the guest empties it.
+
+Both HSP drivers work: mainline's Tegra234 entry enables interrupts only through the shared
+`HSP_INT_IE` registers and never writes the mailboxes' own enables, which come out of reset set;
+NVIDIA's 5.15 kernel sets those too (FULL for its receive mailbox, EMPTY off for its transmit one).
+
+TOP0's HSP node (`hsp@3c00000`) is in the device tree on every boot, with or without `--bpmp`.
+Without BPMP its doorbells have no peer: Linux's `tegra-hsp` probes and registers doorbell
+channels, and a driver that rings one waits for an answer that never comes.
+
+TCU output reaches the same host console as the SBSA UART's (`ttyAMA0`), so the terminal and
+`--script`'s `wait-serial`/`serial` work with either. Input goes to the TCU when the last serial
+`console=` on the kernel command line is `ttyTCU…`, else to the SBSA UART. Without `earlycon` the
+kernel log appears once the TCU driver registers (about 0.4 s into boot), from the start.
+
+## PMC scratch registers
+
+The PMC's scratch window (`0x0c390000`, 64 KiB) is modelled as plain registers, all zero at
+power-on. Unlike the board's retention registers they are also zero again after a guest reboot:
+the emulator builds a new machine for it. Nothing in the emulator acts on their values. NVIDIA's `nvbootctrl` maps it through `/dev/mem`: SCRATCH `0x3cc` holds the bootloader
+slots' status, `0x3a4`/`0x3a8` the rootfs A/B state (`nvbootctrl verify` clears `0x3a8`). Without it
+`nv-l4t-bootloader-config.service` died with a bus error. The rest of the PMC is not modelled.
+
+`nvbootctrl dump-slots-info` and `get-current-slot` still fail: they read UEFI variables
+(`BootChainFwCurrent`, `BootChainFwStatus`, `RootfsRedundancyLevel`, … in NVIDIA's GUID
+`781e084c-a330-417c-b678-38e696380cb9`) from `/sys/firmware/efi/efivars`, and the ESRT
+(`/sys/firmware/efi/esrt`) for the firmware version. Those need UEFI runtime services, which a
+direct kernel boot does not have. The bootloader's QSPI flash is not used by `nvbootctrl` on
+JetPack 6 (UEFI owns it) and is not modelled.
+
 ## Network
 
-The Orin Nano's own Ethernet port is not modelled. `--net nat` plugs a USB Ethernet adapter into
-the board instead: a CDC-ECM device, which Linux's `cdc_ether` driver runs without a vendor
-driver. It is the same virtual network as on the other boards (sbc-net: DHCP, DNS, ICMP), and
-`nat` relays the guest's TCP and UDP through the host's sockets. `--net local` keeps the network
-isolated. Without `--net` no adapter is plugged in.
+`--net nat` plugs the developer kit's own Ethernet port into the virtual network: the carrier
+board's (P3768) Realtek RTL8111H Gigabit controller behind the Orin's PCIe controller C8
+(`pcie@140a0000`, PCI domain 8, its x2 port on the GbE UPHY's lanes), as in NVIDIA's device tree
+for the board. The guest's unmodified drivers bind it as on the robot: `pcie-tegra194` brings C8
+up through the BPMP (power domain `pcie_x4ca`, core clock, APB and core resets, the UPHY's
+controller state) and its two P2U PHYs (`phy@3f40000`, `phy@3f50000`), trains the link and
+enumerates `0008:01:00.0` (`10ec:8168` rev 15); JetPack's `r8168.ko` (NVIDIA's build of
+Realtek's vendor driver 8.051.02) takes it as `eth0`, with MSI-X through the DesignWare MSI
+controller (MSI and the legacy INTA work too). Mainline's `r8169` drives the same NIC model on
+the Jetson Nano; on the Orin it is untested: JetPack's 5.15 kernel does not build it, and Alpine's
+kernel lacks the Tegra234 PCIe host driver. Asserting PERST# (unbinding the controller, suspend)
+resets the NIC, its configuration space and its MSI-X table. Behind the cable is the same virtual
+network as on the other boards (sbc-net: DHCP, DNS, ICMP), and `nat` relays the guest's TCP and
+UDP through the host's sockets. `--net local` keeps the network isolated. Without `--net` the
+cable is unplugged: the controller is not in the device tree. `--net` turns the BPMP on.
 
 `--hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT` (QEMU's syntax, repeatable) forwards a
-host TCP port to the guest. It needs `--net nat`. The port is bound once for the whole run, so it
-keeps working after the guest reboots.
+host TCP port to the guest. It needs a network with NAT: `--net nat` (or `--usb-net nat`, or
+`--wifi`, below). The forward goes to the onboard port's network when `--net` is given, else to
+the USB adapter's, else to the Wi-Fi's. The port is bound once for the whole run, so it keeps
+working after the guest reboots.
+
+```sh
+target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --uart-driver tegra \
+  --usb-drive JETPACK.img --kernel Image --append "... root=PARTUUID=... net.ifnames=0" \
+  --net nat --hostfwd tcp::6050-:5000
+```
+
+A web server listening on the guest's port 5000 then answers at `http://127.0.0.1:6050/` on the
+host. On Waveshare's UGV Rover image, NetworkManager brings "Wired connection 1" up on `eth0` with
+the DHCP address, and their app (`ugv_jetson/app.py`, port 5000) shows it on the OLED as
+`E:<address>`.
+
+The NIC model (`peripherals/src/rtl8168.rs`, shared with the Jetson Nano) has the chip's
+registers and indirect spaces (PHY and MAC OCP, ERI, CSI, EPHY), the PHY's state machine and
+microcontroller patch handshake (the drivers load the PHY RAM code; it is kept, not run), the
+eFuse MAC address (`02:53:42:4f:52:4e`, locally administered) and its ERI backup, the rings with
+checksum and segmentation offload, and the timer interrupt (TCTR/TimeInt0, 125 MHz) that
+`r8168` runs its receive and transmit work off. What differs from the robot: the MAC address
+(the robot's is NVIDIA's, from the chip's eFuse); the controller has no SMMU (device addresses
+are physical), no memory-bandwidth interconnect, dummy regulators (`vpcie3v3` is a GPIO-switched
+supply on the board), and it reports 8 inbound iATU regions where the robot's reports 2; the
+link is always a Gigabit full-duplex partner; wake-on-LAN, VLAN offload, jumbo frames, flow
+control, ASPM's power states and the chip's VPD and extended capabilities are not modelled.
+Set `SBC_NET_LOG=1` to trace the network and `SBC_PCIE_LOG=1` for unrouted PCIe accesses.
+
+### USB Ethernet adapter
+
+`--usb-net nat|local` plugs a USB Ethernet adapter in, on a network of its own: a CDC-ECM
+device, which Linux's `cdc_ether` driver runs without a vendor driver (before the onboard port
+was modelled, `--net` meant this adapter). The adapter's MAC address is universally
+administered, so Linux names it `eth0` (or `eth1` next to the onboard port) with
+`net.ifnames=0`, or `enx001de15b0e01` with predictable names. The kernel needs `cdc_ether`; the
+JetPack kernels build it as a module, which a full root filesystem loads by itself.
 
 Once the guest has configured the adapter, the emulator polls the network every millisecond with
 `nat` (every 10 ms with `local`), like the other boards do. An idle guest therefore wakes the
 emulator about 1000 times a second; so does an adapter that `cdc_ether` bound while `eth0` stays
 down, because its pending link notifications keep the USB controller polling it.
 
-The adapter's MAC address is universally administered, so Linux names it `eth0` with
-`net.ifnames=0`, or `enx001de15b0e01` with predictable names. The kernel needs `cdc_ether`; the
-JetPack kernels build it as a module, which a full root filesystem loads by itself.
+## Wi-Fi
+
+`--wifi SSID[:PASSPHRASE]` puts a Wi-Fi card in the M.2 Key E slot: a Broadcom BCM4350 (as on a
+Dell DW1820A card) behind the Orin's own PCIe controller C1 (`pcie@14100000`, PCI domain 1), the
+port that carries the slot on the developer kit. The guest's unmodified drivers bind it:
+NVIDIA's `pcie-tegra194` brings the controller up through the BPMP (power domain, core clock,
+APB and core resets, the UPHY's `MRQ_UPHY` controller state) and its P2U PHY (`phy@3e30000`),
+trains the link and enumerates `0001:01:00.0`; `brcmfmac` loads `brcmfmac4350-pcie.bin` into
+the card and runs it over msgbuf, and the interface is `wlan0`.
+
+The card's firmware is not executed. When the driver releases the card's Cortex-R4, an emulated
+FullMAC dongle takes its place (`peripherals/src/bcm4350/`, sharing the ioctl, event, scan, join
+and WPA2 logic of `peripherals/src/bcm43455/dongle.rs`): it publishes the msgbuf shared area,
+serves the control, receive-post and flow rings in guest memory, and interrupts with MSIs through
+the DesignWare core's MSI controller (or, with MSI off, as with `pci=nomsi`, on the legacy INTA
+line, the controller's "intr" SPI). It sees one access point, SSID, on channel 6: WPA2-PSK
+with a passphrase (8 to 63 characters), open without one. Behind it is the same virtual network
+as `--net` (sbc-net: DHCP, DNS, ICMP, with NAT unless `--net local`), a network of its own,
+separate from the onboard port's and the USB Ethernet adapter's. `--hostfwd` goes to the Wi-Fi's
+network when neither `--net` nor `--usb-net` is given. `--wifi` turns the BPMP on.
 
 ```sh
 target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --uart-driver tegra \
-  --usb-drive JETPACK.img --kernel Image --append "... root=PARTUUID=... net.ifnames=0" \
-  --net nat --hostfwd tcp::5000-:5000
+  --usb-drive UGV_Rover_jetson_ros2.img --kernel Image --append "... net.ifnames=0" \
+  --wifi mynet:mypassphrase
 ```
 
-A web server listening on the guest's port 5000 then answers at `http://127.0.0.1:5000/` on the host.
+On Waveshare's UGV Rover image this behaves as on the robot: with no saved Wi-Fi profile in range,
+their AccessPopup timer starts the `AccessPopup` hotspot (NetworkManager's AP mode with
+`ipv4.method shared`; the card runs a soft AP that no station ever joins) and their app shows
+`W:192.168.50.5` and `AP`. `nmcli dev wifi list` shows SSID; `nmcli dev wifi connect SSID
+password PASSPHRASE` joins it (the guest's supplicant runs the four-way handshake with the
+dongle), DHCP gives wlan0 an address, and the app shows it in `STA` mode. AccessPopup's later
+scans (`iw dev wlan0 scan ap-force`) find the saved network and switch back to it.
+
+What differs from the robot: the robot's card is a Realtek RTL8822CE with NVIDIA's vendor driver
+(`rtl8822ce.ko`, a SoftMAC driver whose firmware, PHY and RF programming are far larger), so the
+chip, driver and MAC address differ (`lspci` shows a Broadcom BCM4350, `ethtool -i wlan0` says
+`brcmfmac`). The controller has no SMMU (`iommu-map` is left out of the device tree, so device
+addresses are physical), no memory-bandwidth interconnect and a dummy regulator; of the other
+PCIe controllers only C8 (the Ethernet chip, `--net`) is modelled, not the NVMe slots. The air is not modelled: signal
+strength and rates are fixed, a scan takes 1.5 s and finds the single access point, and the
+soft AP has no clients.
+Set `SBC_BRCM_LOG=1` to trace the dongle's ioctls and `SBC_PCIE_LOG=1` for unrouted PCIe accesses.
 
 ## USB serial
 
@@ -283,6 +494,61 @@ target/release/sbc-emu run --board jetson-orin-nano-4gb \
 The kernel reports `tegra-bpmp bpmp: firmware: sbc-emu-tegra234` and registers
 `ttyTHS1`. The script verifies the short and burst byte comparisons through
 that device at 115200 baud.
+
+## Thermal sensors, power monitor, fan and CPU frequency
+
+With `--bpmp on`, the module's thermal, power, fan and CPU-clock hardware is there too
+(`tegra234/src/power.rs`), in the places NVIDIA's device tree for the module
+(`tegra234-p3768-0000+p3767-0004`) has it, so the L4T 5.15 kernel's own drivers bind and
+NVIDIA's services find the sysfs files they read, unmodified, on Waveshare's UGV Rover image
+(`nvpower` and `nvfancontrol` run; for `nvpmodel` and jtop, see the differences below):
+
+| Hardware | Linux driver | What the guest sees |
+|---|---|---|
+| BPMP thermal sensors (`MRQ_THERMAL`) | `tegra-bpmp-thermal` | `cpu-thermal`, `gpu-thermal`, `cv0-2-thermal`, `soc0-2-thermal`, `tj-thermal` |
+| CPU complex (`ccplex@e000000`: NDIV registers, activity counters; `MRQ_CPU_NDIV_LIMITS`) | `tegra194-cpufreq` | `cpufreq` for cores 0-3 and 4-5, 115.2-1510.4 MHz in 76.8 MHz steps |
+| I²C2 (`i2c@c240000`, PIO) with an INA3221 at 0x40 | `i2c-tegra`, `ina3221` | hwmon `ina3221` on `1-0040`: `VDD_IN`, `VDD_CPU_GPU_CV`, `VDD_SOC` |
+| PWM3 (`pwm@32a0000`) and the fan | `pwm-tegra`, `pwm-fan` | hwmon `pwmfan` (`pwm1`) at `/sys/devices/platform/pwm-fan` |
+| Fan tachometer (`tachometer@39c0000`) | `pwm-tegra-tachometer` | hwmon `pwm_tach` (`rpm`) |
+| EMC clock cap (`nvpmodel` node, `MRQ_BWMGR_INT`) | `nvpmodel-clk-cap` | `/sys/kernel/nvpmodel_clk_cap/emc` |
+
+The readings come from one model of the module. The cores that are not asleep in WFI, at
+the clocks cpufreq chose, set the CPU rail's power (each core's executing time is accounted
+between its WFI entries and wake-ups, so a core that wakes briefly counts for that time
+only); the rails add up to the module's 5 V input (3.1 W while every core sleeps, about
+6.2 W with all six cores busy at 1510.4 MHz; an idle shell that reads the INA3221 measures its
+own core too, about 3.7-4 W); that heats the heatsink (a 40 s time constant,
+28 °C air inside the rover), and the fan, spinning at up to 6000 rpm with the PWM's duty
+cycle, cools it. The CPU zone rises over the heatsink with the CPU rail, so it warms within
+seconds under load. The CV zones' sensors (the DLA and PVA, absent on the Orin Nano) fail
+as power-gated, as on the module: jtop shows them offline. The GA10B's clocks get the
+4GB module's rates (306-624.75 MHz), the table nvgpu walks for its devfreq device on silicon.
+
+Differences from the module:
+
+- The firmware offers no thermal trip points (it cannot message the CPUs), so Linux polls
+  the zones once a second; the passive trips have no cooling maps (no CPU or GPU
+  throttling). The TJ zone's active trips drive the fan when nvfancontrol does not.
+- The I²C controller has no GPC DMA (`i2c-tegra` falls back to PIO, and says so).
+- cpufreq uses the BPMP's table without the DT's OPP tables, so the EMC does not scale with
+  the CPUs; a core's clock counts in WFI too.
+- No cpuidle states, no soctherm over-current events, no BPMP debugfs (`/sys/kernel/debug/bpmp`
+  is empty, so `jetson_clocks --show` has no EMC rate).
+- On Waveshare's image (`--bpmp on --gpu on`), `nvpower` and `nvfancontrol` run (nvfancontrol
+  in open-loop control: the image's saved `/var/lib/nvfancontrol/status` says so, as on their
+  robot). `nvpmodel -q` answers `10W`, but `nvpmodel.service` fails: setting a mode reads the
+  GPU's devfreq limits, which are missing (next item); the CPU limits are applied.
+- jtop's service does not start yet: at start it runs `jetson_clocks --show`, which needs the
+  iGPU's devfreq device (and nvpmodel's GPU clock limits need it too). nvgpu registers that
+  device only on silicon (`tegra_platform_is_silicon()`), and the GPU model reports NVIDIA's QT
+  pre-silicon chip ID (see "JetPack CUDA driver"). On silicon, nvgpu boots the GPU securely:
+  the ACR on the GSP (`acr-gsp.*.encrypt.bin.prod`), FECS and GPCCS as light-secure falcons
+  (`*_encrypt_prod.bin`) and the PMU's RISC-V RTOS (`gpmu_ucode_next_prod_image.bin`, which
+  nvgpu then drives through its command and message queues: ELPG, perfmon, golden-image
+  state). That firmware is encrypted or signed and is not run here, so the silicon path needs
+  those falcons modelled at the level of their protocols first. Without `--gpu`,
+  `jetson_clocks` stops at "Unknown GPU Type". The hardware jtop reads (thermal zones, cpufreq,
+  the INA3221, the fan) is all there.
 
 ## Ampere GPU bring-up
 

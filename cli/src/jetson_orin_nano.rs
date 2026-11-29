@@ -27,6 +27,14 @@ impl SerialBoard for Machine {
         Some(self)
     }
 
+    fn capture_audio(&mut self) -> bool {
+        self.capture_usb_audio()
+    }
+
+    fn take_audio(&mut self) -> (u32, Vec<i16>) {
+        self.take_usb_audio()
+    }
+
     fn report(&self, tag: &str) {
         eprintln!(
             "[{tag}] pc={:#x} el={} insns={} virtual={:.3}s irqs={}",
@@ -74,16 +82,19 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 fn execute(args: &[String]) -> Result<(), String> {
-    // (--camera takes no value)
-    let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
+    // (--camera and --usb-audio take no value)
+    let valued: Vec<String> = args.iter().filter(|a| *a != "--camera" && *a != "--usb-audio").cloned().collect();
     serial_board::validate_options(
         &valued,
         &[
             "--usb-drive",
             "--camera-source",
             "--net",
+            "--usb-net",
             "--hostfwd",
             "--usb-serial",
+            "--audio-in",
+            "--audio-out",
             "--smp",
             "--rover-uart",
             "--uart-driver",
@@ -92,6 +103,7 @@ fn execute(args: &[String]) -> Result<(), String> {
             "--vnc",
             "--screenshot",
             "--threads",
+            "--wifi",
             "--usb-device",
             "--usb-device-fwd",
             "--usb-device-serial",
@@ -124,20 +136,27 @@ fn execute(args: &[String]) -> Result<(), String> {
         Some(_) => return Err("--gpu expects on or off".into()),
     };
     let bpmp = match crate::arg(args, "--bpmp") {
-        None => gpu,
+        None => gpu || crate::arg(args, "--wifi").is_some() || matches!(crate::arg(args, "--net"), Some("nat" | "local")),
         Some("off") if gpu => return Err("--gpu on requires BPMP".into()),
         Some("off") => false,
         Some("on") => true,
         Some(_) => return Err("--bpmp expects on or off".into()),
     };
-    // --net nat|local plugs in a USB Ethernet adapter (none by default: the board's own Ethernet
-    // is not modelled); --hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT, repeatable, needs nat
-    let net = match crate::arg(args, "--net") {
-        None | Some("none") => None,
-        Some("nat") => Some(true),
-        Some("local") => Some(false),
-        Some(_) => return Err("--net expects nat, local or none".into()),
+    // --net nat|local plugs the carrier's own Ethernet port (the RTL8111 on PCIe C8) into the
+    // virtual network (none by default); --usb-net nat|local plugs a USB Ethernet adapter
+    // (CDC-ECM) in, on a network of its own; --hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT,
+    // repeatable, needs nat (on the onboard port's network, else the adapter's, else the Wi-Fi's)
+    let network = |flag: &str| match crate::arg(args, flag) {
+        None | Some("none") => Ok(None),
+        Some("nat") => Ok(Some(true)),
+        Some("local") => Ok(Some(false)),
+        Some(_) => Err(format!("{flag} expects nat, local or none")),
     };
+    let net = network("--net")?;
+    let usb_net = network("--usb-net")?;
+    if net.is_some() && !bpmp {
+        return Err("--net needs the BPMP (--bpmp on): PCIe power, clocks and resets".into());
+    }
     let forwards = args
         .iter()
         .enumerate()
@@ -147,8 +166,21 @@ fn execute(args: &[String]) -> Result<(), String> {
             crate::parse_hostfwd(spec).ok_or(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if !forwards.is_empty() && net != Some(true) {
-        return Err("--hostfwd needs --net nat".into());
+    // --wifi SSID[:PASSPHRASE]: a Wi-Fi card (BCM4350 on PCIe C1, the M.2 Key E slot) whose
+    // virtual access point is SSID, open or WPA2-PSK; behind it the same virtual network as
+    // --net (NAT unless --net local)
+    let wifi = crate::arg(args, "--wifi").map(parse_wifi).transpose()?;
+    if wifi.is_some() && !bpmp {
+        return Err("--wifi needs the BPMP (--bpmp on): PCIe power, clocks and resets".into());
+    }
+    let wifi_nat = net != Some(false);
+    let forward_nat = match (net, usb_net) {
+        (Some(nat), _) => nat,
+        (None, Some(nat)) => nat,
+        (None, None) => wifi.is_some(),
+    };
+    if !forwards.is_empty() && !forward_nat {
+        return Err("--hostfwd needs --net nat (or --usb-net nat, or --wifi without --net)".into());
     }
     // The ports are bound once for the whole run and each machine gets a clone: on a guest reboot
     // the serial runner builds the new machine while the old one still holds them.
@@ -199,6 +231,13 @@ fn execute(args: &[String]) -> Result<(), String> {
         .map(|a| a.parse().map_err(|_| "--usb-serial expects a numeric HOST:PORT"))
         .transpose()?;
     let mut serial = UsbSerialLink::new(usb_serial);
+    // --usb-audio: a USB sound card; --audio-out FILE.wav keeps what it plays, --audio-in FILE.wav
+    // is what its microphone hears (from its start in each recording; silence after it, and without it)
+    let audio_in = crate::arg(args, "--audio-in").map(crate::wav::read_mono).transpose()?;
+    let usb_audio = args.iter().any(|a| a == "--usb-audio");
+    if !usb_audio && (audio_in.is_some() || crate::arg(args, "--audio-out").is_some()) {
+        return Err("--audio-in and --audio-out need --usb-audio (the board's own audio is not modelled)".into());
+    }
     serial_board::run_with_io(
         config,
         || {
@@ -225,7 +264,13 @@ fn execute(args: &[String]) -> Result<(), String> {
                 machine.attach_camera(emu_core::usb::Camera::new());
             }
             if let Some(nat) = net {
+                machine.connect_ethernet(nat, std::env::var_os("SBC_NET_LOG").is_some());
+            }
+            if let Some(nat) = usb_net {
                 machine.connect_usb_network(nat, std::env::var_os("SBC_NET_LOG").is_some());
+            }
+            if let Some(network) = &wifi {
+                machine.connect_wifi(vec![network.clone()], wifi_nat, std::env::var_os("SBC_NET_LOG").is_some());
             }
             for (listener, guest) in &forwards {
                 let listener = listener.try_clone().map_err(|e| format!("--hostfwd: {e}"))?;
@@ -234,6 +279,13 @@ fn execute(args: &[String]) -> Result<(), String> {
             // --usb-serial HOST:PORT: a USB serial port (/dev/ttyACM0) whose bytes a TCP peer sends and reads
             if usb_serial.is_some() {
                 machine.attach_usb_serial(emu_core::usb::Serial::new("Virtual USB Serial"));
+            }
+            if usb_audio {
+                let mut audio = emu_core::usb::Audio::new();
+                if let Some((rate, samples)) = audio_in.clone() {
+                    audio.set_input(rate, samples);
+                }
+                machine.attach_usb_audio(audio);
             }
             if usb_device {
                 machine.attach_usb_device_pc(std::env::var_os("SBC_NET_LOG").is_some());
@@ -250,7 +302,7 @@ fn execute(args: &[String]) -> Result<(), String> {
             let jit = machine.set_jit(!no_jit);
             if !announced.replace(true) {
                 eprintln!(
-                "[{TAG}] experimental Tegra234: {cores} Cortex-A78AE cores ({}, {}), GICv3, ARM timer and SBSA UART",
+                "[{TAG}] experimental Tegra234: {cores} Cortex-A78AE cores ({}, {}), GICv3, ARM timer, SBSA UART and TCU",
                 crate::cpu_backend(jit),
                 if multi { "a host thread each" } else { "one host thread" },
             );
@@ -518,6 +570,26 @@ impl UsbSerialLink {
     }
 }
 
+/// `--wifi SSID[:PASSPHRASE]`: the access point (WPA2-PSK with a passphrase of 8 to 63
+/// characters, open without one).
+fn parse_wifi(spec: &str) -> Result<tegra234::WifiNetwork, String> {
+    let (ssid, psk) = match spec.split_once(':') {
+        Some((ssid, pass)) => (ssid, Some(pass)),
+        None => (spec, None),
+    };
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err(format!("--wifi {spec}: the SSID must be 1 to 32 bytes"));
+    }
+    if psk.is_some_and(|p| !(8..=63).contains(&p.len())) {
+        return Err("--wifi: a WPA2 passphrase has 8 to 63 characters".into());
+    }
+    Ok(tegra234::WifiNetwork {
+        ssid: ssid.into(),
+        bssid: [0x02, 0x5b, 0xc0, 0xa9, 0x00, 0x01],
+        psk: psk.map(Into::into),
+    })
+}
+
 /// The terminal on the gadget's serial port (`--usb-device-serial`): the PC's `/dev/ttyACM0`
 /// as a TCP listener; one client at a time types into the board's `/dev/ttyGS0` and reads it.
 /// The PC reads the port only while a client is attached and has taken what it read, so the
@@ -589,6 +661,7 @@ impl DeviceSerial {
         }
     }
 }
+
 #[cfg(test)]
 mod usb_serial_tests {
     use super::{SerialPort, UsbSerialLink};

@@ -1,13 +1,20 @@
 //! Tegra234 direct-boot machine for early Linux bring-up.
 pub mod boot;
 mod bpmp;
+mod ccplex;
+mod eth;
+mod fan;
 pub mod gpu;
 mod host1x;
 mod hsp;
 mod mc;
 mod mss_nvlink;
+mod pcie;
 #[cfg(not(target_arch = "wasm32"))]
 mod mt;
+mod power;
+mod pmc;
+mod tcu;
 mod uart;
 pub mod usb_pc;
 pub mod xudc;
@@ -16,6 +23,9 @@ use arm_a64::{Cpu, CpuProfile};
 use emu_core::{Bus, Core, Fault, Stop, Trap};
 use peripherals::{gicv3::Gic, pl011::Pl011};
 use uart::UartA;
+
+/// An access point the Wi-Fi card sees (`Machine::connect_wifi`).
+pub use peripherals::bcm43455::Network as WifiNetwork;
 
 pub const RAM_BASE: u64 = 0x8000_0000;
 pub const DISPLAY_SIZE: (u32, u32) = (640, 360);
@@ -61,6 +71,13 @@ struct Soc {
     mss_nvlink: mss_nvlink::MssNvlink,
     gpu_node: bool,
     firmware: Option<Firmware>,
+    /// thermal sensors, power monitor, fan and CPU clocks (with the BPMP; `power.rs`)
+    power: Option<power::Power>,
+    /// the Tegra Combined UART (ttyTCU0): AON HSP, TOP0's shared mailboxes, the SPE's side
+    tcu: tcu::Tcu,
+    /// console input goes to the TCU (the kernel command line names ttyTCU0), else the PL011
+    console_tcu: bool,
+    pmc_scratch: pmc::Scratch,
     xhci: Option<peripherals::xhci::Xhci>,
     usb: emu_core::usb::Devices,
     /// the USB device-mode port (`--usb-device`): the XUDC, its pad controller, the PC
@@ -68,6 +85,14 @@ struct Soc {
     /// the network behind the USB Ethernet adapter, and when it is next polled
     net: Option<sbc_net::net::VirtualNet>,
     net_next: u64,
+    /// PCIe controller C1 with its M.2 Key E card (`--wifi`), and the network behind the
+    /// card's access point, polled from `wifi_next` while the card is joined
+    pcie: Option<pcie::Pcie>,
+    wifi_net: Option<sbc_net::net::VirtualNet>,
+    wifi_next: u64,
+    wifi_joined: bool,
+    /// PCIe controller C8 with the carrier's RTL8111 and its network (`eth.rs`)
+    eth: Option<eth::Ethernet>,
     now: u64,
     interrupts_changed: bool,
 }
@@ -98,6 +123,11 @@ impl Soc {
             value
         } else if let Some(value) = self.mss_nvlink.read(addr) {
             value
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            // only the I²C controller has an interrupt (the CPU clocks' activity counters, read
+            // in a loop by cpufreq, do not need the devices serviced)
+            self.interrupts_changed |= power::Power::i2c_contains(addr);
+            power.read(addr, self.now)
         } else if let Some(xhci) = self.xhci.as_mut().filter(|_| (XHCI..XHCI + XHCI_SIZE).contains(&addr)) {
             self.interrupts_changed = true;
             xhci.read(addr - XHCI)
@@ -114,12 +144,18 @@ impl Soc {
                 .reset_asserted()
                 .map(u32::from)
                 .ok_or(Fault::Unmapped)?
+        } else if (tcu::AON_BASE..tcu::AON_BASE + tcu::AON_SIZE).contains(&addr) {
+            self.tcu.aon_read(addr - tcu::AON_BASE)
+        } else if pmc::Scratch::contains(addr) {
+            self.pmc_scratch.read(addr)
         } else if (hsp::BASE..hsp::BASE + hsp::SIZE).contains(&addr) {
-            self.firmware
-                .as_ref()
-                .ok_or(Fault::Unmapped)?
-                .hsp
-                .read(addr - hsp::BASE)
+            let offset = addr - hsp::BASE;
+            match (self.tcu.top0_read(offset), &self.firmware) {
+                (Some(value), _) => value,
+                (None, Some(firmware)) => firmware.hsp.read(offset),
+                // without the BPMP the doorbells have no peer: they read as reset
+                (None, None) => hsp::Hsp::default().read(offset),
+            }
         } else if self.gpu_node && host1x::contains(addr) {
             self.host1x.read(addr)
         } else if self.gpu_bar_accessible(addr, gpu::BAR0) {
@@ -150,12 +186,30 @@ impl Soc {
         } else if addr == uart::FIXTURE_RESET && self.uarta.high_speed() && self.firmware.is_none()
         {
             self.uarta.set_reset(value & 1 != 0);
+        } else if let Some(power) = self.power.as_mut().filter(|_| power::Power::contains(addr)) {
+            power.write(addr, value, self.now);
+        } else if (tcu::AON_BASE..tcu::AON_BASE + tcu::AON_SIZE).contains(&addr) {
+            // the console's output buffer is the PL011's: both consoles feed the one host console
+            let bytes = self.tcu.aon_write(addr - tcu::AON_BASE, value);
+            self.uart.out.extend_from_slice(&bytes);
+        } else if pmc::Scratch::contains(addr) {
+            self.pmc_scratch.write(addr, value);
         } else if (hsp::BASE..hsp::BASE + hsp::SIZE).contains(&addr) {
-            let firmware = self.firmware.as_mut().ok_or(Fault::Unmapped)?;
-            if firmware.hsp.write(addr - hsp::BASE, value)
-                && firmware.bpmp.service(&mut self.uarta, &mut self.gpu)
-            {
-                firmware.hsp.ring_ccplex();
+            let offset = addr - hsp::BASE;
+            // TOP0's shared mailboxes are the TCU's; the doorbells reach the BPMP, if any
+            if !self.tcu.top0_write(offset, value) {
+                if let Some(firmware) = self.firmware.as_mut() {
+                    if let Some(power) = self.power.as_mut() {
+                        // the firmware reads its sensors
+                        power.advance(self.now);
+                        firmware.bpmp.temps = power.temps();
+                    }
+                    if firmware.hsp.write(offset, value)
+                        && firmware.bpmp.service(&mut self.uarta, &mut self.gpu)
+                    {
+                        firmware.hsp.ring_ccplex();
+                    }
+                }
             }
         } else if self.mss_nvlink.write(addr, value) {
             return Ok(());
@@ -198,7 +252,21 @@ impl Soc {
         if let Some(firmware) = &self.firmware {
             self.gic.set_line((hsp::SPI + 32) as usize, firmware.hsp.irq());
         }
+        for (spi, level) in self.tcu.lines() {
+            self.gic.set_line((spi + 32) as usize, level);
+        }
         self.pump_network(now);
+        self.pump_wifi(now);
+        self.pump_ethernet(now);
+        if let Some(pcie) = self.pcie.as_mut() {
+            pcie.tick(now, &mut self.ram);
+            self.gic.set_line((pcie::C1.msi_spi + 32) as usize, pcie.msi_irq());
+            self.gic.set_line((pcie::C1.intr_spi + 32) as usize, pcie.intx_irq());
+        }
+        if let Some(power) = self.power.as_mut() {
+            power.advance(now);
+            self.gic.set_line((power::I2C2_SPI + 32) as usize, power.i2c_irq());
+        }
         if let Some(xhci) = self.xhci.as_mut() {
             let mut dma = peripherals::dma::Dma { ram: &mut self.ram, base: RAM_BASE };
             xhci.tick(now, &mut dma, &mut self.usb);
@@ -231,7 +299,43 @@ impl Soc {
             .chain(self.xhci.as_ref().and_then(|x| x.next_event(&self.usb)))
             .chain(self.xudc.as_ref().and_then(|x| x.next_event()))
             .chain((self.net.is_some() && self.usb.net.as_ref().is_some_and(|n| n.up())).then_some(self.net_next))
+            .chain((self.wifi_net.is_some() && self.wifi_joined()).then_some(self.wifi_next))
+            .chain(self.pcie.as_ref().and_then(|p| p.next_event()))
+            .chain(self.ethernet_next_event())
             .min()
+    }
+
+    fn wifi_joined(&self) -> bool {
+        self.wifi_joined
+    }
+
+    /// Exchange the Wi-Fi card's Ethernet frames with the network behind its access point:
+    /// what the guest sent goes out at once, the network is polled every millisecond with NAT
+    /// (10 ms without) while the card is joined.
+    fn pump_wifi(&mut self, now: u64) {
+        let (Some(pcie), Some(net)) = (self.pcie.as_mut(), self.wifi_net.as_mut()) else { return };
+        let now_us = now / 1000;
+        let poll = now >= self.wifi_next;
+        let joined = pcie
+            .with_card(&mut self.ram, |card: &mut peripherals::bcm4350::Bcm4350, port| {
+                let mut replies = Vec::new();
+                for frame in card.take_transmitted() {
+                    replies.extend(net.handle(&frame, now_us));
+                }
+                let joined = card.joined().is_some();
+                if joined && poll {
+                    replies.extend(net.poll(now_us));
+                }
+                for frame in replies {
+                    card.receive(&frame, port);
+                }
+                joined
+            })
+            .unwrap_or(false);
+        if poll {
+            self.wifi_next = now + if net.nat.is_some() { 1_000_000 } else { 10_000_000 };
+        }
+        self.wifi_joined = joined;
     }
 
     /// Exchange frames between the USB Ethernet adapter and the network: what the guest sent goes
@@ -260,6 +364,20 @@ impl Soc {
         } else if let Some(offset) = Self::sram_offset(addr, N) {
             let firmware = self.firmware.as_ref().ok_or(Fault::Unmapped)?;
             bytes.copy_from_slice(&firmware.bpmp.sram[offset..offset + N]);
+        } else if let Some(pcie) = self.pcie.as_mut().filter(|p| p.contains(addr)) {
+            // reads have no side effects on the lines today; a card's read that changed
+            // one (or a power change seen now) still gets its service pass
+            let lines = (pcie.msi_irq(), pcie.intx_irq());
+            pcie.powered = self.firmware.as_ref().is_some_and(|f| f.bpmp.pcie_available(pcie::C1.controller));
+            pcie.now = self.now;
+            let value = pcie.read(addr, N, &mut self.ram);
+            bytes.copy_from_slice(&value.to_le_bytes()[..N]);
+            self.interrupts_changed |= (pcie.msi_irq(), pcie.intx_irq()) != lines;
+        } else if let Some(pcie) = eth::controller(&mut self.eth, &self.firmware, self.now, addr) {
+            let lines = (pcie.msi_irq(), pcie.intx_irq());
+            let value = pcie.read(addr, N, &mut self.ram);
+            bytes.copy_from_slice(&value.to_le_bytes()[..N]);
+            self.interrupts_changed |= (pcie.msi_irq(), pcie.intx_irq()) != lines;
         } else if N == 8 && addr.is_multiple_of(8) {
             bytes[..4].copy_from_slice(&self.device_read(addr)?.to_le_bytes());
             bytes[4..].copy_from_slice(&self.device_read(addr + 4)?.to_le_bytes());
@@ -279,6 +397,18 @@ impl Soc {
         } else if let Some(offset) = Self::sram_offset(addr, N) {
             let firmware = self.firmware.as_mut().ok_or(Fault::Unmapped)?;
             firmware.bpmp.sram[offset..offset + N].copy_from_slice(&bytes);
+        } else if let Some(pcie) = self.pcie.as_mut().filter(|p| p.contains(addr)) {
+            pcie.powered = self.firmware.as_ref().is_some_and(|f| f.bpmp.pcie_available(pcie::C1.controller));
+            pcie.now = self.now;
+            let mut value = [0; 8];
+            value[..N].copy_from_slice(&bytes);
+            pcie.write(addr, u64::from_le_bytes(value), N, &mut self.ram);
+            self.interrupts_changed = true;
+        } else if let Some(pcie) = eth::controller(&mut self.eth, &self.firmware, self.now, addr) {
+            let mut value = [0; 8];
+            value[..N].copy_from_slice(&bytes);
+            pcie.write(addr, u64::from_le_bytes(value), N, &mut self.ram);
+            self.interrupts_changed = true;
         } else if N == 8 && addr.is_multiple_of(8) {
             self.device_write(addr, u32::from_le_bytes(bytes[..4].try_into().unwrap()))?;
             self.device_write(addr + 4, u32::from_le_bytes(bytes[4..].try_into().unwrap()))?;
@@ -391,11 +521,20 @@ impl Machine {
             mss_nvlink: Default::default(),
             gpu_node: false,
             firmware: None,
+            power: None,
+            tcu: Default::default(),
+            console_tcu: false,
+            pmc_scratch: Default::default(),
             xhci: None,
             usb: Default::default(),
             xudc: None,
             net: None,
             net_next: 0,
+            pcie: None,
+            wifi_net: None,
+            wifi_next: 0,
+            wifi_joined: false,
+            eth: None,
             now: 0,
             interrupts_changed: true,
         };
@@ -435,6 +574,8 @@ impl Machine {
 
     pub fn enable_bpmp(&mut self) {
         self.soc.firmware.get_or_insert_with(Firmware::default);
+        let cores = self.cpus.len();
+        self.soc.power.get_or_insert_with(|| power::Power::new(cores));
     }
 
     pub fn enable_gpu(&mut self) {
@@ -443,9 +584,10 @@ impl Machine {
     }
 
     /// An xHCI host with nothing plugged in; `attach_usb_drive` and `attach_camera` add devices.
+    /// Five USB 2.0 root ports (one device each, no hub model) and four USB 3.0 ones (empty).
     pub fn enable_usb(&mut self) {
         if self.soc.xhci.is_none() {
-            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..4, usb3: 4..8 }));
+            self.soc.xhci = Some(peripherals::xhci::Xhci::new(peripherals::xhci::Layout { usb2: 0..5, usb3: 5..9 }));
             self.plug_usb();
         }
     }
@@ -485,13 +627,45 @@ impl Machine {
         self.plug_usb();
     }
 
-    /// Forward a host TCP address to a guest port (needs `connect_usb_network` with NAT).
-    /// `listener` is bound by the caller, once per run: the serial runner builds a new machine on a
-    /// guest reboot while the old one still exists, so binding the port again would fail.
+    /// A Wi-Fi card in the M.2 Key E slot on PCIe controller C1 (a Broadcom BCM4350, which
+    /// the image's brcmfmac drives as wlan0), seeing `networks` as its access points, with
+    /// sbc-net's virtual network (DHCP, DNS, ICMP; `nat` also relays TCP/UDP to the host's
+    /// network, native builds only) behind them. Needs the BPMP (the controller's clock,
+    /// resets, power and UPHY).
+    pub fn connect_wifi(&mut self, networks: Vec<peripherals::bcm43455::Network>, nat: bool, log: bool) {
+        self.enable_bpmp();
+        let mut card = peripherals::bcm4350::Bcm4350::new([0x02, 0x90, 0x4c, 0x43, 0x50, 0x01]);
+        card.set_networks(networks);
+        self.soc.pcie = Some(pcie::Pcie::new(&pcie::C1, Some(Box::new(card))));
+        #[allow(unused_mut)]
+        let mut net = sbc_net::net::VirtualNet::new(log);
+        #[cfg(not(target_arch = "wasm32"))]
+        if nat {
+            net.nat = Some(sbc_net::nat::Nat::new(log));
+        }
+        let _ = nat;
+        self.soc.wifi_net = Some(net);
+    }
+
+    pub fn wifi_enabled(&self) -> bool {
+        self.soc.pcie.is_some()
+    }
+
+    /// Forward a host TCP address to a guest port (needs a network with NAT: the onboard
+    /// Ethernet's, else the USB adapter's, else the Wi-Fi's). `listener` is bound by the caller,
+    /// once per run: the serial runner builds a new machine on a guest reboot while the old one
+    /// still exists, so binding the port again would fail.
     pub fn forward_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let nat = self.soc.net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs the USB network with NAT")?;
+            let net = if self.soc.eth.is_some() {
+                self.ethernet_net()
+            } else if self.soc.net.is_some() {
+                self.soc.net.as_mut()
+            } else {
+                self.soc.wifi_net.as_mut()
+            };
+            let nat = net.and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs a network with NAT")?;
             nat.add_forward_listener(listener, guest_port).map_err(|e| e.to_string())
         }
         #[cfg(target_arch = "wasm32")]
@@ -523,6 +697,23 @@ impl Machine {
     /// What the guest wrote to the USB serial port since the last call.
     pub fn take_usb_serial_output(&mut self) -> Vec<u8> {
         self.soc.usb.serial.as_mut().map(|s| s.take_tx()).unwrap_or_default()
+    }
+
+    /// Plug a USB sound card in (UAC1 speaker and microphone, port 5).
+    pub fn attach_usb_audio(&mut self, audio: emu_core::usb::Audio) {
+        self.soc.usb.audio = Some(audio);
+        self.enable_usb();
+        self.plug_usb();
+    }
+
+    /// Keep what the guest plays on the USB sound card (for `take_usb_audio`); false: none plugged in.
+    pub fn capture_usb_audio(&mut self) -> bool {
+        self.soc.usb.audio.as_mut().map(|a| a.keep_output = true).is_some()
+    }
+
+    /// The USB sound card's playback rate and the stereo samples played since the last call.
+    pub fn take_usb_audio(&mut self) -> (u32, Vec<i16>) {
+        self.soc.usb.audio.as_mut().map(|a| a.take_output()).unwrap_or_default()
     }
 
     /// Plug a PC into the USB-C device-mode port: the XUDC and the pad controller appear in the
@@ -587,6 +778,7 @@ impl Machine {
             self.soc.usb.camera.is_some().then_some(DevId::Camera),
             self.soc.usb.net.is_some().then_some(DevId::Net),
             self.soc.usb.serial.is_some().then_some(DevId::Serial),
+            self.soc.usb.audio.is_some().then_some(DevId::Audio),
         ];
         if let Some(xhci) = self.soc.xhci.as_mut() {
             xhci.attach(&devs);
@@ -639,14 +831,28 @@ impl Machine {
     }
 
     pub fn serial_room(&self) -> bool {
-        self.soc.uart.rx_room()
+        if self.soc.console_tcu {
+            self.soc.tcu.rx_room()
+        } else {
+            self.soc.uart.rx_room()
+        }
+    }
+
+    /// Route console input to the TCU (ttyTCU0) instead of the PL011; output from both always
+    /// reaches the console. `boot::boot_linux` sets it from the command line.
+    pub fn set_console_tcu(&mut self, tcu: bool) {
+        self.soc.console_tcu = tcu;
     }
 
     pub fn serial_input(&mut self, byte: u8) -> bool {
         if !self.serial_room() {
             return false;
         }
-        self.soc.uart.push_rx(byte);
+        if self.soc.console_tcu {
+            self.soc.tcu.push_rx(byte);
+        } else {
+            self.soc.uart.push_rx(byte);
+        }
         self.soc.interrupts_changed = true;
         true
     }
@@ -687,7 +893,18 @@ impl Machine {
             .min()
     }
 
+    /// Tell the power model which cores are executing from now on (it accounts each core's
+    /// executing time between the changes).
+    fn note_states(&mut self) {
+        if let Some(power) = self.soc.power.as_mut() {
+            let busy = self.state.iter().enumerate().filter(|(_, s)| **s == CoreState::Running);
+            power.set_busy(busy.fold(0, |mask, (core, _)| mask | 1 << core), self.now);
+        }
+    }
+
     fn update_interrupts(&mut self) {
+        // (a core that went to sleep since the last call did so in the meantime, at the latest now)
+        self.note_states();
         self.soc.service(self.now);
         for (core, (cpu, state)) in self.cpus.iter_mut().zip(&mut self.state).enumerate() {
             if *state == CoreState::Off {
@@ -709,6 +926,7 @@ impl Machine {
                 *state = CoreState::Running;
             }
         }
+        self.note_states();
         self.soc.interrupts_changed = false;
     }
 
@@ -1357,6 +1575,26 @@ mod tests {
 
     /// Six cores add 100,000 each to one counter with LDXR/STXR (interpreted and compiled), then
     /// sleep; no increment is lost. With `--threads multi` they run on their own host threads.
+    #[test]
+    fn only_the_power_blocks_i2c_asks_for_a_service() {
+        let mut machine = Machine::new(256 << 20, 6).unwrap();
+        machine.enable_bpmp();
+        let soc = &mut machine.soc;
+        // cpufreq polls a core's activity counters in a loop; the fan has no interrupt
+        for addr in [ccplex::BASE + 0x3_9000, fan::PWM_BASE, fan::TACH_BASE] {
+            soc.interrupts_changed = false;
+            soc.device_read(addr).unwrap();
+            assert!(!soc.interrupts_changed, "read {addr:#x}");
+        }
+        // the I²C controller's interrupt changes with its register reads (clearing its status)
+        // and writes (a packet completes on its last TX FIFO write; every write asks for one)
+        soc.device_read(power::I2C2 + 0x68).unwrap();
+        assert!(soc.interrupts_changed);
+        soc.interrupts_changed = false;
+        soc.device_write(power::I2C2 + 0x50, 0).unwrap();
+        assert!(soc.interrupts_changed);
+    }
+
     #[test]
     fn six_cores_count_with_exclusives() {
         for multi in [false, true] {
