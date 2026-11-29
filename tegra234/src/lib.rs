@@ -1257,7 +1257,8 @@ mod tests {
         // RAM offsets: the ACR descriptor and the ucode blob with its WPR header table.
         let desc = 0x1000u64;
         let blob = 0x2000u64;
-        let run = |falcons: &[u32]| {
+        // `pointer`: what the driver writes to mailbox 0/1 (the descriptor's address).
+        let run_at = |falcons: &[u32], pointer: u64| {
             let mut gpu = gpu::Gpu::default();
             gpu.set_silicon(true);
             let mut ram = vec![0u8; 0x10000];
@@ -1276,15 +1277,23 @@ mod tests {
             gpu.write(0x1101c4, 1, &mut ram, &mut host1x, 0);
             gpu.write(0x1101c0, 0x7ffc, &mut ram, &mut host1x, 0);
             gpu.write(0x1101c4, 2, &mut ram, &mut host1x, 0);
-            gpu.write(0x110040, (RAM_BASE + desc) as u32, &mut ram, &mut host1x, 0);
-            gpu.write(0x110044, 0, &mut ram, &mut host1x, 0);
+            gpu.write(0x110040, pointer as u32, &mut ram, &mut host1x, 0);
+            gpu.write(0x110044, (pointer >> 32) as u32, &mut ram, &mut host1x, 0);
             gpu.write(0x111388, 1, &mut ram, &mut host1x, 0);
             assert_eq!(gpu.read(0x11165c, 0, &mut ram), 3, "BROM passed");
             assert_eq!(gpu.read(0x111388, 0, &mut ram) & 1 << 4, 1 << 4, "halted");
             gpu.read(0x110040, 0, &mut ram)
         };
+        let run = |falcons: &[u32]| run_at(falcons, RAM_BASE + desc);
         assert_eq!(run(&[13, 2, 3]), 0);
         assert_ne!(run(&[13]), 0);
+        // The table holds at most 32 headers: FECS and GPCCS after 32 others are not read.
+        let mut long = vec![13u32; 32];
+        long.extend([2, 3]);
+        assert_ne!(run(&long), 0);
+        assert_eq!(run(&long[2..]), 0);
+        // A descriptor address that wraps is unmapped: the ACR fails, the host does not panic.
+        assert_ne!(run_at(&[2, 3], u64::MAX - 8), 0);
     }
 
     #[test]

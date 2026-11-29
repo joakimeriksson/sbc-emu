@@ -269,15 +269,18 @@ impl Gpu {
         const GPCCS: u32 = 3;
         // ACR_ERROR codes are nonzero; 0x13 stands for a blob it could not parse.
         const BLOB_ERROR: u32 = 0x13;
-        let word = |address: u64| mmu::word(ram, address);
-        let size = word(desc + BLOB_SIZE);
-        let start = word(desc + BLOB_START)
-            .zip(word(desc + BLOB_START + 4))
+        // The table has at most one header per falcon ID, then FALCON_ID_INVALID.
+        const MAX_HEADERS: u64 = 32;
+        // (the descriptor's and the blob's addresses are the guest's: one that wraps is unmapped)
+        let word = |address: Option<u64>| mmu::word(ram, address?);
+        let size = word(desc.checked_add(BLOB_SIZE));
+        let start = word(desc.checked_add(BLOB_START))
+            .zip(word(desc.checked_add(BLOB_START + 4)))
             .map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32);
         let mut falcons = 0u32;
         if let (Some(size), Some(start)) = (size, start) {
-            for index in 0..u64::from(size) / WPR_HEADER {
-                match word(start + index * WPR_HEADER) {
+            for index in 0..(u64::from(size) / WPR_HEADER).min(MAX_HEADERS) {
+                match word(start.checked_add(index * WPR_HEADER)) {
                     Some(FALCON_ID_INVALID) | None => break,
                     Some(id) if id < 32 => falcons |= 1 << id,
                     Some(_) => {}
