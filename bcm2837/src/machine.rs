@@ -691,8 +691,9 @@ impl Machine {
     }
 }
 
-/// The firmware's power domain of the V3D (`RPI_POWER_DOMAIN_V3D`).
-const FW_DOMAIN_V3D: u32 = 10;
+/// The firmware's power domain of the V3D: `raspberrypi-power` sends the device-tree index
+/// plus one (`RPI_POWER_DOMAIN_V3D` = 10, so 11; 10 is the H.264 block's).
+const FW_DOMAIN_V3D: u32 = 11;
 
 /// Whether the property message at bus address `bus` switches the V3D power domain off
 /// (`SET_DOMAIN_STATE`, domain 10, state 0).

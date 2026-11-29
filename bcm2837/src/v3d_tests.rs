@@ -66,10 +66,12 @@ fn v3d_power_domain_off_resets_it() {
     m.soc.write32(V3D + vc4_3d::BPOA as u64, 0x40_0000).unwrap();
     m.soc.write32(V3D + vc4_3d::BPOS as u64, 0x8_0000).unwrap();
     m.soc.write32(V3D + vc4_3d::INTENA as u64, vc4_3d::INT_OUTOMEM).unwrap();
-    msg(&mut m, 10, 1);
+    // (the firmware's numbers are the device tree's plus one: V3D 11, H.264 10)
+    msg(&mut m, 11, 1);
     msg(&mut m, 5, 0);
-    assert_eq!(m.soc.read32(V3D + vc4_3d::BPOS as u64).unwrap(), 0x8_0000, "V3D on, another domain off: kept");
     msg(&mut m, 10, 0);
+    assert_eq!(m.soc.read32(V3D + vc4_3d::BPOS as u64).unwrap(), 0x8_0000, "V3D on, other domains (H.264 included) off: kept");
+    msg(&mut m, 11, 0);
     assert_eq!(m.soc.read32(V3D + vc4_3d::BPOS as u64).unwrap(), 0, "V3D off: reset");
     assert_eq!(m.soc.read32(V3D + vc4_3d::BPOA as u64).unwrap(), 0);
     assert_eq!(m.soc.read32(V3D + vc4_3d::INTENA as u64).unwrap(), 0);
