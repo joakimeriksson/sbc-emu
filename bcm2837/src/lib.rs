@@ -9,6 +9,8 @@
 //! shared memory, audio) are modelled on the host side of that queue.
 pub mod boot;
 pub mod fdt;
+#[cfg(feature = "h264")]
+pub mod h264;
 pub mod intc;
 pub mod machine;
 pub mod mmal;
@@ -19,6 +21,8 @@ pub mod sdhost;
 pub mod vcaudio;
 pub mod vchiq;
 pub mod video;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod v3d_tests;
 
@@ -89,8 +93,25 @@ impl Model {
     /// HDMI's hot-plug line is on the firmware's GPIO expander (line 4) rather than GPIO 28.
     pub fn hpd_on_expander(self) -> bool { self == Model::B3 }
     /// How this board's firmware reads `config.txt` and `cmdline.txt`: serial0 is the mini
-    /// UART (the PL011 is wired to Bluetooth on every member), 32-bit kernels by default.
+    /// UART (the PL011 is wired to Bluetooth on every member), serial1 the PL011, which Linux
+    /// numbers `ttyAMA1` by that alias; 32-bit kernels by default.
     pub fn firmware(self) -> bcm2711::boot::Firmware<'static> {
-        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA0", kms: true, composite: true, audio: true }
+        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm2711::boot::{parse_config, resolve_serial_aliases};
+
+    /// The board's own firmware description: its `config.txt` sections and the devices the
+    /// `serialN` aliases name in this device tree (the PL011 is `ttyAMA1` by its `serial1` alias).
+    #[test]
+    fn b3plus_firmware_sections_and_serial_aliases() {
+        let fw = Model::B3Plus.firmware();
+        let c = parse_config("[pi4]\nkernel=pi4.img\n[pi3+]\nkernel=plus.img\n[pi02]\ncmdline=zero.txt\n[all]\n", &fw);
+        assert_eq!((c.kernel.as_str(), c.cmdline.as_str()), ("plus.img", "cmdline.txt"));
+        assert_eq!(resolve_serial_aliases("console=serial0,115200 console=serial1", &fw), "console=ttyS0,115200 console=ttyAMA1");
     }
 }

@@ -241,11 +241,9 @@ impl Lan78xx {
 
     pub fn write_reg(&mut self, r: u32, v: u32) {
         self.write_reg_inner(r, v);
-        // Once the interrupt line is low (INT_STS cleared, the PHY's flags read, a mask
-        // changed) the next event is a new one and is reported, even if its word equals the
-        // last one sent. Only `data_in` used to notice, and the held interrupt IN never calls it
-        // while the word equals the last one, so a second event was lost for good.
-        if self.int_word() == 0 { self.int_sent = 0; }
+        // the interrupt word went back to 0 (INT_STS cleared, the PHY's INT_STAT read through
+        // MII_ACC, or INT_EP_CTL masked it): the next interrupt is new even if it is the same word
+        if self.int_word_now() == 0 { self.int_sent = 0; }
     }
 
     fn write_reg_inner(&mut self, r: u32, v: u32) {
@@ -332,7 +330,7 @@ impl Lan78xx {
     }
 
     /// The interrupt endpoint's word: INT_STS bits that INT_EP_CTL lets through.
-    fn int_word(&self) -> u32 {
+    fn int_word_now(&self) -> u32 {
         let en = self.get(INT_EP_CTL) & 0x07ff_ffff;
         (self.get(INT_STS) | if self.phy.irq() { INT_STS_PHY_INT } else { 0 }) & en
     }
@@ -373,7 +371,7 @@ impl UsbDevice for Lan78xx {
         match ep {
             1 => self.rx_transfer(max),
             3 => {
-                let w = self.int_word();
+                let w = self.int_word_now();
                 if w == 0 || w == self.int_sent { if w == 0 { self.int_sent = 0; } return None; }
                 self.int_sent = w;
                 Some(w.to_le_bytes()[..max.min(4)].to_vec())
@@ -386,7 +384,7 @@ impl UsbDevice for Lan78xx {
     fn has_input_ep(&self, ep: u8) -> bool {
         match ep {
             1 => self.has_input(),
-            3 => self.st.configured && { let w = self.int_word(); w != 0 && w != self.int_sent },
+            3 => self.st.configured && { let w = self.int_word_now(); w != 0 && w != self.int_sent },
             _ => false,
         }
     }
@@ -751,6 +749,29 @@ mod tests {
         assert_eq!(l.data_in(3, 16), None);
         assert_eq!(l.phy.read(INT_STAT) & INT_LINK_CHANGE, INT_LINK_CHANGE);
         assert_eq!(l.data_in(3, 16), None);
+    }
+
+    /// A held DWC2 channel asks the endpoint only while `has_input_ep` says there is something:
+    /// after the driver read the PHY's INT_STAT (through MII_ACC), a second link change with
+    /// the same interrupt word is still reported.
+    #[test]
+    fn interrupt_endpoint_reports_a_second_identical_interrupt() {
+        let mut l = Lan78xx::new();
+        l.st.configured = true;
+        wr(&mut l, INT_EP_CTL, INT_STS_PHY_INT);
+        l.phy.write(INT_MASK, INT_LINK_CHANGE);
+        // poll as Dwc2::poll does: data_in only when has_input_ep says so
+        let poll = |l: &mut Lan78xx| if l.has_input_ep(3) { l.data_in(3, 16) } else { None };
+        let word = Some(INT_STS_PHY_INT.to_le_bytes().to_vec());
+        l.phy.set_cable(false);
+        assert_eq!(poll(&mut l), word);
+        assert_eq!(poll(&mut l), None);
+        // the PHY driver reads and so clears INT_STAT
+        assert_eq!(mdio(&mut l, INT_STAT as u32) & INT_LINK_CHANGE, INT_LINK_CHANGE);
+        assert_eq!(poll(&mut l), None);
+        l.phy.set_cable(true);
+        assert_eq!(poll(&mut l), word);
+        assert_eq!(poll(&mut l), None);
     }
 
     /// Once the PHY's flags are read, the next link change is reported again.
