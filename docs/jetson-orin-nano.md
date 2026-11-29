@@ -56,8 +56,9 @@ that image's own kernel (`/boot/Image` on its `APP` partition) with
 `console=ttyAMA0` and `earlycon=pl011,mmio32,0x031d0000` for the console.
 
 Such images are often cut short after their last partition: the GPT describes the original disk,
-which can be larger than the file. Linux rejects a GPT whose backup header lies past the end of
-the disk, so sbc-emu presents the drive at the size the GPT gives. The extra sectors read as zeros.
+which can be larger than the file. Linux rejects a GPT whose usable area (`LastUsableLBA`) runs past
+the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
+backup partition entries and the backup header. The extra sectors read as zeros.
 
 ## Network
 
