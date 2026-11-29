@@ -35,8 +35,8 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 /// QEMU's `hostfwd` syntax, `tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT`: the host address to
 /// listen on (127.0.0.1 unless one is given) and the guest port. The guest address is ignored:
-/// there is one guest. Used by `--hostfwd` (Pi 4, Jetson Orin Nano) and the monitor's
-/// `hostfwd_add`.
+/// there is one guest. Used by `--hostfwd` (Pi 4, Jetson Orin Nano), the Orin's
+/// `--usb-device-fwd` and the monitor's `hostfwd_add`.
 fn parse_hostfwd(spec: &str) -> Option<(std::net::SocketAddr, u16)> {
     let (h, g) = spec.strip_prefix("tcp:")?.split_once('-')?;
     let (ha, hp) = h.rsplit_once(':')?;

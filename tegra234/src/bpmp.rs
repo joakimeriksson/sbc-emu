@@ -32,6 +32,16 @@ pub const GPU: u32 = 35;
 /// The PCIe controllers' core clocks, APB and core resets and power domains are those of
 /// `pcie::C1` and `pcie::C8` (IDs as in the Orin Nano's device tree).
 const PCIE_CONTROLLERS: [&crate::pcie::Instance; 2] = [&crate::pcie::C1, &crate::pcie::C8];
+/// The USB device-mode port's clocks, the pad controller's reset and the XUSB power
+/// partitions (`TEGRA234_CLK_*`, `TEGRA234_RESET_XUSB_PADCTL`, `TEGRA234_POWER_DOMAIN_XUSB*`)
+pub const CLK_USB2_TRK: u32 = 0xa5;
+pub const CLK_XUSB_CORE_DEV: u32 = 0x109;
+pub const CLK_XUSB_CORE_SS: u32 = 0x10c;
+pub const CLK_XUSB_FS: u32 = 0x110;
+pub const CLK_XUSB_SS: u32 = 0x113;
+pub const RESET_XUSB_PADCTL: u32 = 0x72;
+pub const XUSBA: u32 = 10;
+pub const XUSBB: u32 = 11;
 
 const CHANNEL_STRIDE: usize = 256;
 const FRAME: usize = 128;
@@ -175,6 +185,9 @@ pub struct Bpmp {
     pub emc_cap: u64,
     /// per PCIe controller (`PCIE_CONTROLLERS`)
     pcie: [PcieState; 2],
+    /// the USB device-mode port's clocks, and its power partitions (XUSBA, XUSBB)
+    xusb_clocks: [Clock; 5],
+    xusb_power: [bool; 2],
 }
 
 /// A PCIe controller as the BPMP sees it.
@@ -225,6 +238,14 @@ impl Default for Bpmp {
             temps: [Ok(45_000); THERMAL_ZONES],
             emc_cap: 2_133_000_000,
             pcie: [PcieState::default(); 2],
+            xusb_clocks: [
+                Clock::new(CLK_USB2_TRK, "usb2_trk", None, 9_600_000),
+                Clock::new(CLK_XUSB_CORE_DEV, "xusb_core_dev", None, 102_000_000),
+                Clock::new(CLK_XUSB_CORE_SS, "xusb_core_ss", None, 120_000_000),
+                Clock::new(CLK_XUSB_FS, "xusb_fs", None, 48_000_000),
+                Clock::new(CLK_XUSB_SS, "xusb_ss", None, 120_000_000),
+            ],
+            xusb_power: [false; 2],
         }
     }
 }
@@ -449,7 +470,7 @@ impl Bpmp {
             return 0;
         }
         let id = cmd_id & 0x00ff_ffff;
-        let Some(clock) = self.clocks.iter_mut().find(|clock| clock.id == id) else {
+        let Some(clock) = self.clocks.iter_mut().chain(self.xusb_clocks.iter_mut()).find(|clock| clock.id == id) else {
             return EINVAL;
         };
         match cmd {
@@ -509,6 +530,7 @@ impl Bpmp {
                 put(resp, 0, GPU);
                 return 0;
             }
+            _ if id == XUSBA || id == XUSBB => return self.xusb_power(cmd, id, arg, resp),
             (_, GPU) => (&mut self.gpu_power, b"gpu"),
             _ if pcie.is_some() => {
                 let k = pcie.unwrap();
@@ -546,6 +568,25 @@ impl Bpmp {
             .iter()
             .position(|c| c.controller == controller)
             .is_some_and(|k| self.pcie[k].power && self.pcie[k].uphy && !self.pcie[k].apb_reset)
+    }
+}
+
+impl Bpmp {
+    /// The XUSB power partitions: kept, nothing else follows them (the device-mode port
+    /// keeps its registers; its driver reprograms them when it ungates).
+    fn xusb_power(&mut self, cmd: u32, id: u32, arg: u32, resp: &mut [u8]) -> i32 {
+        let on = &mut self.xusb_power[(id - XUSBA) as usize];
+        match cmd {
+            PG_SET_STATE if arg <= 1 => *on = arg == 1,
+            PG_SET_STATE => return EINVAL,
+            PG_GET_STATE => put(resp, 0, u32::from(*on)),
+            PG_GET_NAME => {
+                let name: &[u8] = if id == XUSBA { b"xusba" } else { b"xusbb" };
+                resp[..name.len()].copy_from_slice(name);
+            }
+            _ => return EBADCMD,
+        }
+        0
     }
 }
 
