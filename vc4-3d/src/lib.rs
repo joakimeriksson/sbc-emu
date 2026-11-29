@@ -579,7 +579,8 @@ impl V3d {
             for x in [c.alloc, c.alloc_size, c.tsda, c.tiles_x, c.tiles_y, c.init_block, c.block] { w.u32(x); }
             w.bool(c.ms);
             w.bool(c.hdr);
-            w.bool(o.flushed);
+            // (bit 1: the binner overflowed; a bool before, so older snapshots read the same)
+            w.u8(o.flushed as u8 | (o.overflow as u8) << 1);
             w.u32(o.sem);
             w.u64(o.lists.len() as u64);
             for (l, s) in o.lists.iter().zip(&o.starts) {
@@ -618,7 +619,8 @@ impl V3d {
             for x in [&mut c.alloc, &mut c.alloc_size, &mut c.tsda, &mut c.tiles_x, &mut c.tiles_y, &mut c.init_block, &mut c.block] { *x = r.u32()?; }
             c.ms = r.bool()?;
             c.hdr = r.bool()?;
-            let mut out = bin::BinOutput { cfg: Some(c), flushed: r.bool()?, sem: r.u32()?, ..Default::default() };
+            let f = r.u8()?;
+            let mut out = bin::BinOutput { cfg: Some(c), flushed: f & 1 != 0, overflow: f & 2 != 0, sem: r.u32()?, ..Default::default() };
             for _ in 0..r.u64()? {
                 out.lists.push(r.bytes()?.to_vec());
                 let n = r.u64()?;

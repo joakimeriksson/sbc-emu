@@ -683,6 +683,52 @@ fn out_of_memory_waits_for_overflow_memory() {
     assert_eq!(s.pixel(2, 100), s.clear);
 }
 
+/// A job that bins more than the tile memory plus all the overflow memory a kernel has: the
+/// lists kept on the host stop at the budget, and the binner keeps waiting for memory (taking
+/// what it is given) instead of finishing, until a thread reset.
+#[test]
+fn binning_past_all_overflow_memory_stops_at_the_budget() {
+    let (w, h) = (1024, 1024);
+    let mut s = Scene::new(w, h);
+    s.begin(ALL_FACES);
+    // 9000 triangles over all 256 tiles: 8 bytes per tile each, 18 MB of lists
+    let tri = [vx(px(w, h, 0.0, 0.0, 0.5)), vx(px(w, h, 2040.0, 0.0, 0.5)), vx(px(w, h, 0.0, 2040.0, 0.5))];
+    let ix: Vec<u16> = (0..9000 * 3).map(|k| (k % 3) as u16).collect();
+    s.draw(&tri, 0, &flat_fs(false), &[RED], cl::PRIM_TRIANGLES, Some(&ix));
+    s.bcl.u8(cl::INCREMENT_SEMAPHORE).u8(cl::FLUSH);
+    let bcl = std::mem::take(&mut s.bcl).0;
+    put(&mut s.ram, BCL, &bcl);
+    let budget = s.tile_alloc_size as u64 + crate::bin::MAX_OVERFLOW;
+    {
+        let mut m = crate::mem::Mem::new(&mut s.ram);
+        let out = crate::bin::run(BCL | BUS, (BCL + bcl.len() as u32) | BUS, &mut m, &mut crate::qpu::Code::default(), &mut 0);
+        let held: u64 = out.lists.iter().map(|l| l.len() as u64).sum();
+        assert!(out.overflow);
+        assert!(held > budget - (1 << 20) && held <= budget + 256 * 64, "{held} bytes held, budget {budget}");
+    }
+    let mut v = V3d::new();
+    v.time_scale = 0.0;
+    let ram = &mut s.ram;
+    v.write(INTENA as u64, INT_FLDONE | INT_OUTOMEM, ram);
+    v.write(BPOA as u64, OVERFLOW | BUS, ram);
+    v.write(BPOS as u64, 0x8_0000, ram);
+    v.write(CT0CA as u64, BCL | BUS, ram);
+    v.write(CT0EA as u64, (BCL + bcl.len() as u32) | BUS, ram);
+    // more than the lists the budget keeps: still out of memory, every chunk taken
+    for k in 0..6u32 {
+        assert_eq!(v.read(INTCTL as u64) & INT_FLDONE, 0, "chunk {k}");
+        assert_ne!(v.read(INTCTL as u64) & INT_OUTOMEM, 0, "chunk {k}");
+        v.write(BPOA as u64, (0x110_0000 + (4 << 20) * k) | BUS, ram);
+        v.write(BPOS as u64, 4 << 20, ram);
+    }
+    assert_eq!(v.read(INTCTL as u64) & INT_FLDONE, 0);
+    assert_ne!(v.read(INTCTL as u64) & INT_OUTOMEM, 0);
+    assert!(v.busy());
+    // the kernel's reset of the binning thread drops the job
+    v.write(crate::CT0CS as u64, 1 << 15, ram);
+    assert!(!v.busy());
+}
+
 #[test]
 fn done_interrupts_follow_host_time() {
     let (w, h) = (64, 64);
