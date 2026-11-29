@@ -232,7 +232,8 @@ impl Exec {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct RamPtr(*mut u8, usize);
-// SAFETY: guest RAM outlives the machine's jobs; the GPU thread reads and writes it as DMA does.
+// SAFETY: the GPU thread reads and writes guest RAM as DMA does, while a job runs; whoever owns
+// the RAM calls `V3d::stop` before freeing it (and dropping the `V3d` stops it too).
 #[cfg(not(target_arch = "wasm32"))]
 unsafe impl Send for RamPtr {}
 
@@ -502,6 +503,10 @@ impl V3d {
         self.collect(ram);
     }
 
+    /// Wait for the job on the GPU thread to end (before guest RAM goes away: the thread reads
+    /// and writes it until the job is done).
+    pub fn stop(&mut self) { self.drain(); }
+
     /// Wait for the GPU thread and drop what it was doing (reset).
     fn drain(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -645,6 +650,10 @@ impl V3d {
 
     /// Wait for jobs on the GPU thread and take their results (before a snapshot).
     pub fn settle(&mut self, ram: &mut [u8]) { self.drain_into(ram); }
+}
+
+impl Drop for V3d {
+    fn drop(&mut self) { self.stop(); }
 }
 
 #[cfg(test)]

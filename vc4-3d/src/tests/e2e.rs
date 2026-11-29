@@ -901,6 +901,17 @@ fn gpu_thread_jobs() {
     assert!(!v.busy());
     assert_eq!(s.pixel(50, 50), BLUE);
     assert_eq!(s.pixel(5, 50), s.clear);
+    // stop: the frame of a job still on the GPU thread is in RAM when it returns (its owner
+    // calls it before freeing the RAM)
+    s.clear = 0xff00_ff00;
+    let rcl = s.rcl(true);
+    put(&mut s.ram, RCL, &rcl);
+    v.write(CT1CA as u64, RCL | BUS, &mut s.ram);
+    v.write(CT1EA as u64, (RCL + rcl.len() as u32) | BUS, &mut s.ram);
+    v.stop();
+    assert!(!v.busy());
+    assert_eq!(s.pixel(5, 5), 0xff00_ff00);
+    assert_eq!(s.pixel(50, 50), BLUE);
 }
 
 /// Mip level selection from the quads' derivatives: a 64x64 texture drawn into 32x32 pixels

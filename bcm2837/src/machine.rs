@@ -68,6 +68,12 @@ pub struct Soc {
     pub dirty: bool,
 }
 
+impl Drop for Soc {
+    /// A GPU job may still be running on the V3D's thread: it uses `ram` (dropped before `v3d`)
+    /// until it ends.
+    fn drop(&mut self) { self.v3d.stop(); }
+}
+
 impl Soc {
     /// The RAM Linux gets (below the VideoCore's share).
     pub fn arm_ram(&self) -> u64 { self.arm_ram }
@@ -103,7 +109,12 @@ impl Soc {
         match a {
             UART0..=0x3f20_1fff => self.uart.write(a - UART0, v),
             AUX..=0x3f21_50ff => self.aux.write(a - AUX, v),
-            MBOX..=0x3f00_b8bf => self.mbox.write(a - MBOX, v, &mut self.ram),
+            MBOX..=0x3f00_b8bf => {
+                // the firmware switching the V3D power domain off: the block loses its state
+                // (Linux's vc4 suspends it between programs)
+                if a - MBOX == 0x20 && v & 0xf == 8 && v3d_domain_off(&self.ram, v & !0xf) { self.v3d.reset(); }
+                self.mbox.write(a - MBOX, v, &mut self.ram)
+            }
             ARMCTRL..=0x3f00_b3ff => self.armctrl.write(a - ARMCTRL, v),
             RNG..=0x3f10_400f => self.rng.write(a - RNG, v),
             THERMAL..=0x3f21_2007 => self.thermal.write(a - THERMAL, v),
@@ -680,13 +691,35 @@ impl Machine {
     }
 }
 
+/// The firmware's power domain of the V3D (`RPI_POWER_DOMAIN_V3D`).
+const FW_DOMAIN_V3D: u32 = 10;
+
+/// Whether the property message at bus address `bus` switches the V3D power domain off
+/// (`SET_DOMAIN_STATE`, domain 10, state 0).
+fn v3d_domain_off(ram: &[u8], bus: u32) -> bool {
+    let rd = |a: usize| ram.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    // (the mailbox's bus address: RAM, or one of its VideoCore aliases)
+    let addr = (if (bus as usize) < ram.len() { bus } else { bus & 0x3fff_ffff }) as usize;
+    let size = rd(addr) as usize;
+    if size < 12 || addr.saturating_add(size) > ram.len() { return false; }
+    let end = addr + size;
+    let mut p = addr + 8;
+    while p + 12 <= end {
+        let (tag, len) = (rd(p), rd(p + 4) as usize);
+        if tag == 0 { break; }
+        if tag == 0x0003_8030 && len >= 8 && rd(p + 12) == FW_DOMAIN_V3D && rd(p + 16) & 1 == 0 { return true; }
+        p = p + 12 + ((len + 3) & !3);
+    }
+    false
+}
+
 const SNAP_MAGIC: &[u8; 8] = b"SBCPI3S1";
 
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let mut w = emu_core::snap::W::default();
-        w.tag("pi3-machine-v1");
+        w.tag("pi3-machine-v1-v3d");
         w.u8(self.model as u8);
         w.u64(self.now); w.u64(self.exceptions); w.u64(self.irqs);
         w.u32(self.cpus.len() as u32);
@@ -716,7 +749,7 @@ impl Machine {
         let raw = miniz_oxide::inflate::decompress_to_vec(&snap[8..]).map_err(|e| format!("the snapshot is damaged ({:?})", e.status))?;
         let e = |e: emu_core::snap::SnapError| e.0;
         let mut r = emu_core::snap::R::new(&raw);
-        r.tag("pi3-machine-v1").map_err(e)?;
+        r.tag("pi3-machine-v1-v3d").map_err(e)?;
         let model = r.u8().map_err(e)?;
         if model != self.model as u8 { return Err(format!("the snapshot is of another model (this machine: --model {})", self.model.id())); }
         let (now, exceptions, irqs) = (r.u64().map_err(e)?, r.u64().map_err(e)?, r.u64().map_err(e)?);
