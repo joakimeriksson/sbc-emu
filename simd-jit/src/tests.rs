@@ -123,17 +123,21 @@ fn dropped_blocks_free_their_code() {
         b.finish()
     };
     let first = Code::new(block(0));
-    // well over 100 MB of code if none were freed
+    // (other tests compile at the same time, and a block of theirs can keep a chunk mapped)
+    let bound = 8 * (4 << 20);
+    let mut total = 0;
     for k in 0..30_000u32 {
         let c = Code::new(block(k));
         if k == 0 && !c.compiled() {
             return; // no native backend
         }
+        total += c.code_bytes();
         let mut regs = vec![[k; 16]; 2];
         c.run(&mut regs, &mut [], &[], &[], &mut []);
         assert_eq!(regs[1][0], (0..200).fold(k, |v, j| v.wrapping_add(k.wrapping_mul(31).wrapping_add(j))));
-        assert!(code_mapped() <= 3 * (4 << 20), "{} bytes mapped after {k} blocks", code_mapped());
+        assert!(code_mapped() <= bound, "{} bytes mapped after {k} blocks", code_mapped());
     }
+    assert!(total > 4 * bound, "{total} bytes of code compiled");
     // a block kept all along still runs
     let mut regs = vec![[1; 16]; 2];
     first.run(&mut regs, &mut [], &[], &[], &mut []);
