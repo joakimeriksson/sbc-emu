@@ -162,7 +162,8 @@ pub fn parse_config(config: &str, fw: &Firmware) -> BootConfig {
             ("os_prefix", v) => c.os_prefix = v.to_string(),
             ("auto_initramfs", v) => c.auto_initramfs = v == "1",
             ("arm_64bit", v) => c.arm64 = Some(v != "0"),
-            ("dtoverlay", v) if (v == "vc4-kms-v3d" || v.starts_with("vc4-kms-v3d,")) && fw.kms => {
+            // vc4-kms-v3d, or on a Pi 4 its older name vc4-kms-v3d-pi4; parameters after commas
+            ("dtoverlay", v) if fw.kms && matches!(v.split(',').next().map(str::trim), Some(n) if n == "vc4-kms-v3d" || (n == "vc4-kms-v3d-pi4" && fw.sections.contains(&"pi4"))) => {
                 c.kms = true;
                 let params: Vec<&str> = v.split(',').skip(1).map(str::trim).collect();
                 c.outputs = KmsOutputs { hdmi: !params.contains(&"nohdmi"), composite: params.contains(&"composite") };
@@ -259,6 +260,13 @@ mod tests {
         assert!(!c.kms);
         assert!(parse_config("[pi3]\ndtoverlay=vc4-kms-v3d,cma-128\n", &pi3).kms);
         assert!(!parse_config("[pi4]\ndtoverlay=vc4-kms-v3d\n", &pi3).kms);
+        // the Pi 4's own overlay name, as some Pi 4 config.txt files have it; not another overlay
+        for v in ["vc4-kms-v3d-pi4", "vc4-kms-v3d-pi4,cma-512", "vc4-kms-v3d"] {
+            let c = parse_config(&format!("dtoverlay={v}\n"), &PI4_FIRMWARE);
+            assert!(c.kms && c.notes[0].contains("HDMI through the vc4 KMS driver"), "{v}: {:?}", c.notes);
+        }
+        assert!(!parse_config("dtoverlay=vc4-kms-v3d-pi4\n", &pi3).kms);
+        assert!(!parse_config("dtoverlay=vc4-kms-v3dx\n", &PI4_FIRMWARE).kms);
         assert_eq!((c.kernel.as_str(), c.cmdline.as_str(), c.initramfs.as_deref()), ("pi3.img", "plus.txt", Some("extra.cpio")));
         assert!(c.kernel_set);
     }
