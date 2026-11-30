@@ -75,6 +75,30 @@ pub struct Lanes<const N: usize> {
     pub(crate) frame: crate::jit::Frame,
     /// The fuel `run` had when the program started (SM70's clock counts from it); 0: not yet.
     fuel_origin: u64,
+    /// SM70: lanes of this warp that reached a barrier while others of it, which had taken
+    /// the other way at a branch, had not yet (`arrive`).
+    waiting: Vec<Waiting>,
+}
+
+/// Lanes at a barrier, waiting for the rest of their warp.
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// After the barrier.
+    pc: u32,
+    lanes: u32,
+    /// The control stack the others run on (the part this group shares with them), and this
+    /// group's own.
+    base: usize,
+    stack: Vec<Token>,
+}
+
+/// Barriers at which lanes of a warp that took different ways met in different places (another
+/// barrier or call): they go on one after the other, out of step with the workgroup.
+static SPLIT_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times `SPLIT_BARRIERS` happened (in this process).
+pub fn split_barriers() -> u64 {
+    SPLIT_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Local addresses are 24 bits. nouveau's programs use them from 0 up; NVIDIA's CUDA puts the
@@ -126,6 +150,7 @@ impl<const N: usize> Lanes<N> {
             written: 0,
             frame: Default::default(),
             fuel_origin: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -163,6 +188,7 @@ impl<const N: usize> Lanes<N> {
         self.killed = 0;
         self.stack.clear();
         self.sam.clear();
+        self.waiting.clear();
         self.fuel_origin = 0;
     }
 
@@ -361,20 +387,65 @@ impl<const N: usize> Lanes<N> {
         }
     }
 
-    /// Continues with lanes that wait, if no lane runs. False if there are none.
-    fn unwind(&mut self) -> bool {
+    /// Continues with lanes that wait, if no lane runs: None if there are none, Some(true) if
+    /// those lanes had reached a barrier that the whole warp has now reached (`arrive`).
+    fn unwind(&mut self) -> Option<bool> {
         while self.active == 0 {
-            match self.stack.pop() {
-                Some(t) => {
-                    if t.lanes != 0 {
-                        self.active = t.lanes;
-                        self.pc = t.pc;
-                    }
+            // the lanes that ran have gone back past where those at a barrier left them
+            if self.waiting.last().is_some_and(|w| self.stack.len() <= w.base) {
+                let w = self.waiting.pop()?;
+                let mut stack = w.stack;
+                // (with the lanes the others parked in the tokens they shared)
+                for (t, u) in stack.iter_mut().zip(&self.stack) {
+                    t.lanes |= u.lanes;
                 }
-                None => return false,
+                self.stack = stack;
+                self.active = w.lanes;
+                self.pc = w.pc;
+                return Some(self.arrive());
+            }
+            let t = self.stack.pop()?;
+            if t.lanes != 0 {
+                self.active = t.lanes;
+                self.pc = t.pc;
             }
         }
-        true
+        Some(false)
+    }
+
+    /// SM70: the running lanes are at a barrier (`pc` after it). On Volta and later, BAR waits
+    /// for every thread of the workgroup, also for lanes of the same warp that took the other
+    /// way at a branch and have not come back (a loop that some lanes leave before others, as
+    /// cuBLAS's spin on a semaphore): those run first, up to the barrier or their end, and then
+    /// the lanes that meet at the same barrier in the same calls go on together. True if the
+    /// whole warp has arrived; false if other lanes of it run now. (Going on with part of the
+    /// warp made it pass each later barrier once per part, out of step with the other warps.)
+    fn arrive(&mut self) -> bool {
+        let Some(k) = self.stack.iter().rposition(|t| t.kind == Kind::Div && t.lanes != 0) else {
+            // all here
+            for w in std::mem::take(&mut self.waiting) {
+                let same = w.pc == self.pc && w.stack.len() == self.stack.len() && w.stack.iter().zip(&self.stack).all(|(a, b)| a.kind == b.kind && a.pc == b.pc);
+                if same {
+                    self.active |= w.lanes;
+                    for (t, u) in self.stack.iter_mut().zip(&w.stack) {
+                        t.lanes |= u.lanes;
+                    }
+                } else {
+                    // (met at another barrier or in other calls: they go on after these)
+                    SPLIT_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stack.push(Token { kind: Kind::Div, pc: w.pc, lanes: w.lanes });
+                }
+            }
+            return true;
+        };
+        let div = self.stack[k];
+        let mut own = self.stack.clone();
+        own.remove(k);
+        self.waiting.push(Waiting { pc: self.pc, lanes: self.active, base: k, stack: own });
+        self.stack.truncate(k);
+        self.active = div.lanes;
+        self.pc = div.pc;
+        false
     }
 
     /// Whether a lane that counts still runs (or waits).
@@ -1787,9 +1858,18 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             let m = m & l.test(cond);
             l.exited |= m;
             l.active &= !m;
-            if !l.unfinished() || !l.unwind() {
+            if !l.unfinished() {
                 l.active = 0;
                 return Some(Exit::Done);
+            }
+            match l.unwind() {
+                None => {
+                    l.active = 0;
+                    return Some(Exit::Done);
+                }
+                // (lanes at a barrier that the others have now left by exiting)
+                Some(true) => return Some(Exit::Barrier),
+                Some(false) => {}
             }
         }
         Op::Kil { cond } => {
@@ -1884,8 +1964,10 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             if l.stack.len() >= MAX_DEPTH {
                 return Some(fault(p, pc));
             }
-            if !l.unwind() {
-                return Some(Exit::Done);
+            match l.unwind() {
+                None => return Some(Exit::Done),
+                Some(true) => return Some(Exit::Barrier),
+                Some(false) => {}
             }
         }
         Op::Sam => {
@@ -1904,14 +1986,23 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
                 l.active = a;
             }
         }
-        Op::Bar => return Some(Exit::Barrier),
-        Op::BarRed { op, p } => {
-            let t = l.active & l.p(p);
+        // (SM70: the rest of the warp first, `arrive`)
+        Op::Bar => {
+            if p.sm70() && !l.arrive() {
+                return None;
+            }
+            return Some(Exit::Barrier);
+        }
+        Op::BarRed { op, p: q } => {
+            let t = l.active & l.p(q);
             h.barrier_reduce(op, match op {
                 0 => t.count_ones(),
                 1 => (t == l.active) as u32,
                 _ => (t != 0) as u32,
             });
+            if p.sm70() && !l.arrive() {
+                return None;
+            }
             return Some(Exit::Barrier);
         }
     }
@@ -3023,4 +3114,57 @@ fn count_interpreted(op: &Op) {
             eprintln!("[interp] {}M instructions: {}", c.0 / 1_000_000, top.join(", "));
         }
     });
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::{run, Exit, Lanes};
+    use crate::isa::*;
+    use crate::jit::check::Cb;
+    use crate::program::Program;
+
+    const P0: Pred = Pred { idx: 0, not: false };
+
+    /// The warp's barrier stops of an SM70 program: the lanes running at each, until it ends.
+    fn barriers(code: &[Inst]) -> Vec<u32> {
+        let p = Program::sm70_from_insts(code);
+        let mut l = Lanes::<32>::new();
+        l.start(&p, !0, 0);
+        let mut fuel = 10_000;
+        let mut at = Vec::new();
+        loop {
+            match run(&p, &mut l, &mut Cb, &mut fuel) {
+                Exit::Barrier => at.push(l.active_mask()),
+                Exit::Done => return at,
+                e => panic!("{e:?}"),
+            }
+        }
+    }
+
+    fn inst(op: Op) -> Inst {
+        Inst { pred: PT, op }
+    }
+
+    /// P0 = lane id < 16, then `@P0 BRA t` (instructions 0..3).
+    fn split(t: u32) -> [Inst; 3] {
+        let cmp = ICmpArgs { a: 0, b: Src::Imm(16), cond: 1, signed: false, x: false, ex: None, bop: BoolOp::And, p: PT };
+        [inst(Op::S2R { d: 0, sys: 0 }), inst(Op::ISetP { pd: 0, pn: 7, cmp }), Inst { pred: P0, op: Op::Bra { t, cond: 15, all: false } }]
+    }
+
+    /// Lanes that took different ways meet at a BAR: the warp stops there once, with all its
+    /// lanes, and not once for each part (which put it out of step with the other warps: the
+    /// part that came second passed every later barrier one round late).
+    #[test]
+    fn a_split_warp_meets_at_a_barrier() {
+        let [a, b, c] = split(4);
+        assert_eq!(barriers(&[a, b, c, inst(Op::Nop), inst(Op::Bar), inst(Op::Bar), inst(Op::Exit { cond: 15 })]), [!0, !0]);
+        // the same in a called routine (cuBLAS's epilogue: its barriers are in a subroutine)
+        let [a, b, c] = split(4);
+        let code = [a, b, c, inst(Op::Nop), inst(Op::Cal { t: 7 }), inst(Op::Exit { cond: 15 }), inst(Op::Nop), inst(Op::Bar), inst(Op::Ret { cond: 15 })];
+        assert_eq!(barriers(&code), [!0]);
+        // lanes that end before the barrier: the others stop at it once
+        let [a, b, c] = split(4);
+        assert_eq!(barriers(&[a, b, c, inst(Op::Exit { cond: 15 }), inst(Op::Bar), inst(Op::Exit { cond: 15 })]), [0xffff]);
+        assert_eq!(super::split_barriers(), 0);
+    }
 }

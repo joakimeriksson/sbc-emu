@@ -287,6 +287,21 @@ impl Program {
         Program { code, words, high: Vec::new(), entry: 0, pc_base: None, gprs, past_rz: false, jit: Default::default() }
     }
 
+    /// An SM70 program of these instructions, one per 16 bytes (for tests of SM70 behaviour).
+    #[cfg(test)]
+    pub(crate) fn sm70_from_insts(code: &[Inst]) -> Program {
+        let word = |i: &Inst| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("sm70 {i:?}").hash(&mut h);
+            h.finish()
+        };
+        let words = code.iter().enumerate().map(|(k, i)| (k as u32 * 16, word(i))).collect();
+        let high = code.iter().enumerate().map(|(k, _)| (k as u32 * 16, 0)).collect();
+        let gprs = code.iter().map(|i| highest_reg(&i.op)).max().unwrap_or(0);
+        Program { code: code.to_vec(), words, high, entry: 0, pc_base: None, gprs, past_rz: false, jit: Default::default() }
+    }
+
     /// The JIT's blocks of this program (compiled the first time), if the JIT is on.
     #[inline]
     pub fn jit(&self) -> Option<&crate::jit::Code> {
@@ -294,6 +309,11 @@ impl Program {
             return None;
         }
         self.jit.get_or_init(|| crate::jit::code_for(self)).as_deref()
+    }
+
+    /// SM70 and later code (128-bit instructions).
+    pub fn sm70(&self) -> bool {
+        !self.high.is_empty()
     }
 
     /// Whether the program has an instruction that satisfies `f` (for example: one that stores,
