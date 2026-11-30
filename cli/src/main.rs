@@ -46,8 +46,63 @@ fn parse_hostfwd(spec: &str) -> Option<(std::net::SocketAddr, u16)> {
     Some((host, gp))
 }
 
+/// Host TCP ports forwarded into the guest (the Orin's `--hostfwd` and `--usb-device-fwd`), bound
+/// once for the whole run. A guest reboot builds the new machine while the old one still holds
+/// its ports, so a bind per machine fails with "address in use": each machine takes clones of
+/// these listeners instead (`for_machine`).
+struct BoundForwards {
+    flag: &'static str,
+    ports: Vec<(std::net::SocketAddr, std::net::TcpListener, u16)>,
+}
+
+impl BoundForwards {
+    /// Bind each `(host, guest port)` of option `flag` (named in the errors).
+    fn bind(flag: &'static str, specs: Vec<(std::net::SocketAddr, u16)>) -> Result<Self, String> {
+        let ports = specs
+            .into_iter()
+            .map(|(host, guest)| Ok((host, std::net::TcpListener::bind(host).map_err(|e| format!("{flag} {host}: {e}"))?, guest)))
+            .collect::<Result<_, String>>()?;
+        Ok(BoundForwards { flag, ports })
+    }
+
+    /// The host addresses (as given) and guest ports.
+    fn specs(&self) -> impl Iterator<Item = (std::net::SocketAddr, u16)> + '_ {
+        self.ports.iter().map(|&(host, _, guest)| (host, guest))
+    }
+
+    /// A machine's own listeners: clones of the bound ones (the same sockets).
+    fn for_machine(&self) -> Result<Vec<(std::net::TcpListener, u16)>, String> {
+        self.ports.iter().map(|(_, l, guest)| Ok((l.try_clone().map_err(|e| format!("{}: {e}", self.flag))?, *guest))).collect()
+    }
+}
+
 #[cfg(test)]
 mod hostfwd_tests {
+    /// Regression: `--usb-device-fwd` bound its port for each machine, so after a guest reboot
+    /// (the new machine built while the old one still exists) the forward was gone. Every
+    /// machine's listeners are the sockets bound at the start.
+    #[test]
+    fn forwards_are_bound_once_for_every_machine() {
+        let forwards = super::BoundForwards::bind("--hostfwd", vec![("127.0.0.1:0".parse().unwrap(), 22)]).unwrap();
+        let bound = forwards.ports[0].1.local_addr().unwrap();
+        // the old machine still holds its ports when the new one takes them
+        let old = forwards.for_machine().unwrap();
+        let new = forwards.for_machine().unwrap();
+        for (listener, guest) in old.iter().chain(&new) {
+            assert_eq!((listener.local_addr().unwrap(), *guest), (bound, 22), "a port bound again");
+        }
+        drop(old);
+        drop(forwards);
+        assert!(std::net::TcpStream::connect(bound).is_ok(), "the new machine's port listens");
+        drop(new);
+        assert!(std::net::TcpStream::connect(bound).is_err(), "the new machine held it");
+        // a port taken by someone else fails at the start, naming the option
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let err = super::BoundForwards::bind("--usb-device-fwd", vec![(addr, 22)]).err().unwrap();
+        assert!(err.starts_with(&format!("--usb-device-fwd {addr}: ")), "{err}");
+    }
+
     #[test]
     fn hostfwd_specs() {
         let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();

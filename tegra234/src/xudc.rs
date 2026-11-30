@@ -18,6 +18,14 @@
 //!   the PC takes it whole when it polls the endpoint; on an OUT endpoint the PC's next message
 //!   fills it, ending short (`SHORT_PACKET`, with the residue) when the message ends first.
 //!   Transfer events go out for TRBs with IOC, and for short packets.
+//! - A full event ring (or one the driver points outside its segments) holds the controller
+//!   up: a transfer completes only with its event written, so while events wait for room no
+//!   further transfer descriptor is taken (the endpoints NAK), the PC's next SETUP waits (a
+//!   device cannot NAK a SETUP; the PC does not send it yet), and a port status change already
+//!   waiting is not queued twice (the driver reads `PORTSC` when it handles it). What waits is
+//!   at most one descriptor's events, a SETUP and a port event. The `ERDP` write that empties
+//!   the backlog serves the endpoints again, endpoint 0 included (its doorbell may have rung
+//!   while the driver walked the ring).
 //! - The port: when the pad controller overrides VBUS on (the USB role switch went to
 //!   "device") and the driver enables the pull-up (`CTRL.ENABLE`), the PC sees the device,
 //!   resets the port and the controller reports a high-speed connection (`CSC`, `PRC`) through a
@@ -151,7 +159,7 @@ pub struct Xudc {
     ev_seg: usize,
     ev_index: u32,
     ev_cycle: bool,
-    /// events waiting for room in the ring
+    /// events waiting for room in the ring (bounded: see the module comment)
     backlog: VecDeque<[u32; 4]>,
     connected: bool,
     setup_seq: u16,
@@ -249,7 +257,14 @@ impl Xudc {
             }
             ERDPLO => {
                 self.set(off, value & !(1 << 3));
+                let waiting = !self.backlog.is_empty();
                 self.flush_backlog(dma);
+                if waiting && self.backlog.is_empty() {
+                    // the ring has room again: the endpoints held up carry on (endpoint 0's
+                    // doorbell may have rung meanwhile)
+                    self.serve(0, dma);
+                    self.serve_all(dma);
+                }
             }
             CTRL => {
                 self.set(off, value);
@@ -369,7 +384,10 @@ impl Xudc {
             self.set(PORTSC, v);
             self.pc.disconnect();
         }
-        self.post([0x0100_0000, 0, CC_SUCCESS << 24, TRB_PORT_STATUS_EVENT << 10], dma);
+        let port_event = [0x0100_0000, 0, CC_SUCCESS << 24, TRB_PORT_STATUS_EVENT << 10];
+        if !self.backlog.contains(&port_event) {
+            self.post(port_event, dma);
+        }
     }
 
     /// Plug the PC in or out.
@@ -398,7 +416,7 @@ impl Xudc {
         self.next_poll = now + POLL_NS;
         self.pc.tick(now);
         // the driver handled the reset (the change bits are clear) before the PC goes on
-        if self.control.is_none() && self.reg(PORTSC) & PORTSC_CHANGE == 0 {
+        if self.control.is_none() && self.reg(PORTSC) & PORTSC_CHANGE == 0 && self.backlog.is_empty() {
             if let Some(setup) = self.pc.next_setup(now) {
                 self.setup_seq = self.setup_seq.wrapping_add(1);
                 let p = setup.packet;
@@ -489,6 +507,9 @@ impl Xudc {
         }
         let ctx = self.context_addr(ep);
         for _ in 0..64 {
+            if !self.backlog.is_empty() {
+                return; // the event ring is full: the transfer waits (the endpoint NAKs)
+            }
             let (Some(info0), Some(info1), Some(deq_lo), Some(deq_hi)) =
                 (Self::read32(dma, ctx), Self::read32(dma, ctx.wrapping_add(4)), Self::read32(dma, ctx.wrapping_add(8)), Self::read32(dma, ctx.wrapping_add(12)))
             else {
@@ -695,8 +716,12 @@ mod tests {
         }
         /// The events since the last call.
         fn events(&mut self) -> Vec<[u32; 4]> {
+            self.events_upto(usize::MAX)
+        }
+        /// At most `max` of them (consuming each frees its slot).
+        fn events_upto(&mut self, max: usize) -> Vec<[u32; 4]> {
             let mut out = Vec::new();
-            loop {
+            while out.len() < max {
                 let base = if self.ev.0 == 0 { ERST0 } else { ERST1 };
                 let at = base + u64::from(self.ev.1) * 16;
                 let e = [self.get(at), self.get(at + 4), self.get(at + 8), self.get(at + 12)];
@@ -716,6 +741,35 @@ mod tests {
                 self.w(ERDPLO, next as u32 | 8);
             }
             self.w(ST, ST_IP);
+            out
+        }
+        /// The events written since the last call, consumed as tegra-xudc's interrupt handler
+        /// does: acknowledge `ST.IP`, walk the ring, then one `ERDP` write after the loop. The
+        /// gadget's work done while the handler walks the ring (`during`, such as the next stage
+        /// of a control transfer) comes before that write.
+        fn drain(&mut self, during: impl FnOnce(&mut Self)) -> Vec<[u32; 4]> {
+            self.w(ST, ST_IP);
+            let mut out = Vec::new();
+            loop {
+                let base = if self.ev.0 == 0 { ERST0 } else { ERST1 };
+                let at = base + u64::from(self.ev.1) * 16;
+                let e = [self.get(at), self.get(at + 4), self.get(at + 8), self.get(at + 12)];
+                if (e[3] & 1 != 0) != self.ev.2 {
+                    break;
+                }
+                out.push(e);
+                self.ev.1 += 1;
+                if self.ev.1 == SEG {
+                    self.ev.1 = 0;
+                    self.ev.0 ^= 1;
+                    if self.ev.0 == 0 {
+                        self.ev.2 = !self.ev.2;
+                    }
+                }
+            }
+            during(self);
+            let next = if self.ev.0 == 0 { ERST0 } else { ERST1 } + u64::from(self.ev.1) * 16;
+            self.w(ERDPLO, next as u32 | 8);
             out
         }
     }
@@ -785,10 +839,15 @@ mod tests {
         assert_eq!(d.r(PORTSC) & PORTSC_CCS, 0);
     }
 
-    /// The PC enumerates a gadget with NVIDIA's configuration through the controller: setup
-    /// events, data and status stages, a stalled request, bulk IN and OUT transfers.
-    #[test]
-    fn pc_enumerates_and_moves_data_through_the_rings() {
+    /// The PC enumerates a gadget with NVIDIA's configuration through the controller (refusing
+    /// SET_LINE_CODING once); returns the driver and the requests the PC made.
+    fn enumerated() -> (Driver, Vec<u8>) {
+        let (d, seen, _) = enumerate_until(0);
+        (d, seen)
+    }
+
+    /// The same, stopping at the setup event of request `stop` (left unanswered).
+    fn enumerate_until(stop: u8) -> (Driver, Vec<u8>, Option<[u32; 4]>) {
         let mut d = Driver::new();
         let mut ram = std::mem::take(&mut d.ram);
         d.x.write(PADCTL + u64::from(USB2_VBUS_ID), VBUS_OVERRIDE, &mut Dma { ram: &mut ram, base: RAM });
@@ -812,6 +871,9 @@ mod tests {
                 let p: Vec<u8> = e[0].to_le_bytes().into_iter().chain(e[1].to_le_bytes()).collect();
                 let len = usize::from(u16::from_le_bytes([p[6], p[7]]));
                 seen.push(p[1]);
+                if p[1] == stop {
+                    return (d, seen, Some(e));
+                }
                 if p[1] == 0x20 && !stalled {
                     // refuse SET_LINE_CODING once: the driver halts endpoint 0
                     stalled = true;
@@ -847,6 +909,13 @@ mod tests {
                 }
             }
         }
+        (d, seen, None)
+    }
+
+    /// Setup events, data and status stages, a stalled request, bulk IN and OUT transfers.
+    #[test]
+    fn pc_enumerates_and_moves_data_through_the_rings() {
+        let (mut d, seen) = enumerated();
         assert_eq!(seen, [6, 5, 6, 6, 6, 9, 11, 0x20, 0x22]);
         assert!(d.x.pc.configured);
         // NCM's bulk OUT: the PC's DHCP DISCOVER fills a 2 KiB request short
@@ -876,5 +945,93 @@ mod tests {
         assert_eq!((e[1][2] >> 24, e[1][2] & 0xffffff), (CC_SHORT_PACKET, 512 - 88));
         // the context's dequeue pointer moved past both
         assert_eq!(d.get(ECP + 4 * 64 + 8) & !0xf, Driver::ring(4) as u32 + 32);
+    }
+
+    /// Regression: a driver that never consumes events (or points `EREP` outside its segments)
+    /// while its IN rings stay valid made the controller queue completion events without bound,
+    /// 64 per endpoint per poll. The controller holds the transfers instead, and carries on once
+    /// the driver frees the ring.
+    #[test]
+    fn a_full_event_ring_holds_transfers_back() {
+        for outside in [false, true] {
+            let (mut d, _) = enumerated();
+            d.x.pc.serial_open = true;
+            let before = d.x.events;
+            // ACM's bulk IN (0x84): one zero-length TD with IOC and a link back to it (no cycle
+            // toggle), so the ring always has a TD ready.
+            let ep = 2 * 4 + 1;
+            let ring = Driver::ring(ep);
+            d.put(ring, &[0, 0, 0, (TRB_NORMAL << 10) | (1 << 5) | 1]);
+            d.put(ring + 16, &[ring as u32, 0, 0, TRB_LINK << 10 | 1]);
+            if outside {
+                d.w(EREPLO, (ERST0 - 16) as u32 | 1);
+            }
+            let mut now = 1_000_000_000;
+            for _ in 0..1000 {
+                now += 1_000_000;
+                d.tick(now);
+                d.w(DB, (ep as u32) << 8);
+                assert!(d.x.backlog.len() <= 1, "backlog {}", d.x.backlog.len());
+            }
+            if outside {
+                assert_eq!(d.x.events, before);
+                // the pull-up toggled: one port status event waits, however often
+                for _ in 0..100 {
+                    let c = d.r(CTRL);
+                    d.w(CTRL, c ^ CTRL_ENABLE);
+                }
+                assert_eq!(d.x.backlog.len(), 2);
+                continue;
+            }
+            // the ring is full: 2 segments of 64, one slot free
+            let full = 2 * SEG as u64 - 1;
+            assert_eq!(d.x.events - before, full);
+            assert_eq!(d.x.backlog.len(), 1);
+            // the driver consumes them as tegra-xudc does (one ERDP write after the loop): the
+            // waiting event goes out and the held endpoint carries on at once, with no doorbell
+            // or poll (64 descriptors per serve; the waiting event alone would be 1)
+            assert_eq!(d.drain(|_| {}).len(), full as usize);
+            assert_eq!(d.x.events - before - full, 1 + 64, "the held endpoint was not served");
+        }
+    }
+
+    /// Regression (with the above): endpoint 0 is served only from its doorbell, and tegra-xudc
+    /// rings it for a control transfer's next stage while it walks the event ring, before its one
+    /// `ERDP` write. With the ring full the stages wait; the `ERDP` write that empties the
+    /// backlog must serve them, or the control transfer (and the PC's next SETUP) waits for good.
+    #[test]
+    fn a_full_event_ring_holds_a_control_transfer_until_erdp() {
+        // SET_LINE_CODING's SETUP: 7 bytes in the OUT data stage
+        let (mut d, _, setup) = enumerate_until(0x20);
+        assert!(setup.is_some() && d.x.control.is_some());
+        // fill the ring from ACM's bulk IN (0x84), as above, then stop the PC's reads
+        d.x.pc.serial_open = true;
+        let ep = 2 * 4 + 1;
+        let ring = Driver::ring(ep);
+        d.put(ring, &[0, 0, 0, (TRB_NORMAL << 10) | (1 << 5) | 1]);
+        d.put(ring + 16, &[ring as u32, 0, 0, TRB_LINK << 10 | 1]);
+        while d.x.backlog.is_empty() {
+            d.w(DB, (ep as u32) << 8);
+        }
+        d.x.pc.serial_open = false;
+        let before = d.x.events;
+        // the gadget answers the SETUP while the handler walks the full ring: the data and
+        // status stages' doorbell finds no room
+        let got = d.drain(|d| {
+            d.queue(0, TRB_DATA_STAGE, BUF + 0x100, 7, 0);
+            d.queue(0, TRB_STATUS_STAGE, 0, 0, 1 << 16);
+            assert!(d.x.control.is_some(), "served with the ring full");
+        });
+        assert_eq!(got.len(), 2 * SEG as usize - 1);
+        // the ERDP write: the waiting event, then both stages, with no doorbell or poll
+        assert!(d.x.control.is_none(), "the control transfer waits");
+        assert_eq!(d.x.events - before, 3);
+        let e = d.drain(|_| {});
+        assert_eq!(e.len(), 3);
+        for e in &e[1..] {
+            assert_eq!(((e[3] >> 10) & 0x3f, (e[3] >> 16) & 0x1f, e[2] >> 24), (TRB_TRANSFER_EVENT, 0, CC_SUCCESS));
+        }
+        let o = (BUF + 0x100 - RAM) as usize;
+        assert_eq!(&d.ram[o..o + 7], &[0x00, 0xc2, 0x01, 0x00, 0, 0, 8]);
     }
 }
