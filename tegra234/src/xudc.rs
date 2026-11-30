@@ -20,9 +20,12 @@
 //!   Transfer events go out for TRBs with IOC, and for short packets.
 //! - A full event ring (or one the driver points outside its segments) holds the controller
 //!   up: a transfer completes only with its event written, so while events wait for room no
-//!   further transfer descriptor or SETUP packet is taken (the endpoints NAK), and a port
-//!   status change already waiting is not queued twice (the driver reads `PORTSC` when it
-//!   handles it). What waits is at most one descriptor's events, a SETUP and a port event.
+//!   further transfer descriptor is taken (the endpoints NAK), the PC's next SETUP waits (a
+//!   device cannot NAK a SETUP; the PC does not send it yet), and a port status change already
+//!   waiting is not queued twice (the driver reads `PORTSC` when it handles it). What waits is
+//!   at most one descriptor's events, a SETUP and a port event. The `ERDP` write that empties
+//!   the backlog serves the endpoints again, endpoint 0 included (its doorbell may have rung
+//!   while the driver walked the ring).
 //! - The port: when the pad controller overrides VBUS on (the USB role switch went to
 //!   "device") and the driver enables the pull-up (`CTRL.ENABLE`), the PC sees the device,
 //!   resets the port and the controller reports a high-speed connection (`CSC`, `PRC`) through a

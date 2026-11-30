@@ -394,8 +394,9 @@ The model (`tegra234/src/xudc.rs`, `tegra234/src/usb_pc.rs`):
   segments, endpoint contexts in memory, a transfer ring per endpoint, the doorbell, endpoint
   halt and pause, the port's status and change bits. SETUP packets reach the driver as
   setup-packet events. A full event ring holds the controller up, as a transfer completes only
-  with its event written: while events wait for room, no transfer or SETUP packet is taken
-  (the endpoints NAK) and a port status change already waiting is not queued again.
+  with its event written: while events wait for room, no transfer is taken (the endpoints
+  NAK), the PC's next SETUP waits, and a port status change already waiting is not queued
+  again. The driver's `ERDP` write that frees the ring restarts the endpoints held up.
 - **The pad controller** (`0x03520000`, AO `0x03540000`): registers that keep what is written,
   tracking calibration done at once. Its VBUS override is the cable's VBUS for the controller.
   BPMP provides the USB clocks, the pad controller's reset and the XUSBA/XUSBB power domains;
