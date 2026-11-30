@@ -407,6 +407,23 @@ fn tmu_direct_read_and_texture() {
     }
 }
 
+/// TMU requests without `LOAD_TMU`: the result FIFO stays bounded (the oldest go), and a load
+/// then reads the newest ones.
+#[test]
+fn tmu_fifo_is_bounded() {
+    let mut ram = vec![0u8; 0x10_0000];
+    for k in 0..64u32 { ram[0x3_0000 + 4 * k as usize..][..4].copy_from_slice(&k.to_le_bytes()); }
+    // direct reads of word k, 40 times, then one load
+    let mut prog = vec![];
+    for k in 0..40 { prog.push(nop().add(op::ADD, waddr::TMU0_S, A, B).ra(1).rb(raddr::UNIF)); let _ = k; }
+    prog.push(nop().sig(sig::LOAD_TMU0));
+    prog.push(mov(5, R4));
+    let unif: Vec<u32> = (0..40).map(|k| 4 * k).collect();
+    let q = run_with(&prog, &unif, &mut ram, |q| q.ra[1] = [0x3_0000; 16]);
+    assert_eq!(q.tmu[0].fifo.len(), qpu::TMU_FIFO - 1);
+    assert_eq!(q.ra[5][0], 40 - qpu::TMU_FIFO as u32);
+}
+
 #[test]
 fn vpm_generic_reads_and_writes() {
     let mut ram = vec![0u8; 0x10_0000];
