@@ -813,14 +813,21 @@ impl Machine {
         let (width, height) = self.display_size()?;
         let start = (FRAMEBUFFER - RAM_BASE) as usize;
         let size = (width * height * 4) as usize;
+        // (no picture once `free_ram` has given the RAM back)
+        let input = self.soc.ram.get(start..start + size)?;
         out.resize(size, 0);
-        for (output, input) in out
-            .chunks_exact_mut(4)
-            .zip(self.soc.ram[start..start + size].chunks_exact(4))
-        {
+        for (output, input) in out.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
             output.copy_from_slice(&[input[2], input[1], input[0], 255]);
         }
         Some((width, height))
+    }
+
+    /// Give the guest RAM back to the host before this machine is dropped: a reboot in the
+    /// browser frees it before building the next machine, so it needs one guest RAM, not two
+    /// (wasm32 memory stops at 4 GiB). The machine must not run again; it still renders (no
+    /// picture) and takes serial input.
+    pub fn free_ram(&mut self) {
+        self.soc.ram = Vec::new();
     }
 
     pub fn gpu_submissions(&self) -> u64 {
@@ -1275,6 +1282,18 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freed_ram_renders_no_picture() {
+        // (a browser reboot frees the old machine's RAM first; if the new one cannot be built,
+        // the page still asks the old one for its picture)
+        let mut m = Machine::new(256 << 20, 1).unwrap();
+        m.enable_display();
+        let mut out = Vec::new();
+        assert_eq!(m.render(&mut out), Some(DISPLAY_SIZE));
+        m.free_ram();
+        assert_eq!(m.render(&mut out), None);
+    }
 
     struct BpmpClient {
         tx: u64,

@@ -624,8 +624,11 @@ fn orin_machine(how: &OrinBoot) -> Option<tegra234::Machine> {
 }
 
 /// Start a Jetson Orin Nano again the way it was started (after `reboot`).
-fn orin_restart(old: &tegra234::Machine, how: &mut OrinBoot) -> Option<Board> {
+fn orin_restart(old: &mut tegra234::Machine, how: &mut OrinBoot) -> Option<Board> {
     let jit = old.cpus.iter().any(|c| c.jit.is_some());
+    // the old RAM goes first, so a reboot needs one guest RAM, not two (wasm32 memory stops at
+    // 4 GiB: a 2 GiB guest could not reboot); if the new machine fails, the board stops
+    old.free_ram();
     let mut m = orin_machine(how)?;
     m.set_jit(jit);
     let how = std::mem::replace(how, OrinBoot { ram_mb: 0, cores: 0, flags: 0, drive_sectors: 0.0, kernel: Vec::new(), initrd: None, cmdline: String::new() });
@@ -1062,10 +1065,13 @@ fn opi5_restart(old: &rk3588::Machine, how: &mut Opi5Boot) -> Option<Board> {
 }
 
 /// Start a Jetson Nano again from what it was booted with (after `reboot`).
-fn nano_restart(old: &tegra210::Machine, how: &mut DirectBoot, unix: f64) -> Option<Board> {
+fn nano_restart(old: &mut tegra210::Machine, how: &mut DirectBoot, unix: f64) -> Option<Board> {
+    // the old RAM goes first, as the Orin's (`orin_restart`); the old machine still renders
+    // (its display reads RAM through bounds checks) if the new one fails and the board stops
+    let ram = std::mem::take(&mut old.soc.ram).len();
     // (the page's wall clock goes on: the new machine's time catches up with it, so the clock
     // counts from the same start)
-    let mut m = nano_machine(old.soc.ram.len(), unix)?;
+    let mut m = nano_machine(ram, unix)?;
     let (kernel, dtb, initrd, cmdline) = std::mem::take(how);
     tegra210::boot::boot_linux(&mut m, &kernel, &dtb, initrd.as_deref(), &cmdline).ok()?;
     if old.cpus.iter().any(|c| c.jit.is_some()) { m.enable_jit(); }

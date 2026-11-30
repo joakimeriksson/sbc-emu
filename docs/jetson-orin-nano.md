@@ -69,8 +69,8 @@ time.
 Limits in the browser:
 
 - RAM: wasm32 allocations stop below 2 GiB, so the guest gets at most 2047 MiB
-  (`sbc_boot_orin_with` refuses more), and a reboot holds the old and the new machine for a
-  moment. The GL suites (`tests/gpu/run-orin-gl.sh`) do not fit: Mesa and LLVM, the reference
+  (`sbc_boot_orin_with` refuses more). A reboot frees the old machine's RAM before it builds
+  the new one, so it works at that size too. The GL suites (`tests/gpu/run-orin-gl.sh`) do not fit: Mesa and LLVM, the reference
   renderer they compare against, make the initramfs 1.3 GB unpacked. TensorRT is not tried
   (its initramfs is 400 MB uncompressed and the build runs for hours).
 - One thread: `--threads multi` has no browser equivalent.

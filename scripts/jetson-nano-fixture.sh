@@ -97,6 +97,13 @@ else
         { sub(/:$/, "", $1); f = $1; sub(/.*\//, "", f); if (f in names) for (i = 1; i <= NF; i++) print dir "/" $i }
     ' "$1/modules.dep" | sort -u > "$work/usb-modules"
     tar -xzf "$OUT/downloads/$KERNEL_APK" -C "$work/rootfs" -T "$work/usb-modules"
+    # Uncompressed: busybox modprobe hands a .ko.gz to the kernel as it is, which logs "Invalid
+    # ELF header magic" for each before it decompresses it (and the page's terminal shows the
+    # line's raw bytes as errors). modules.dep, the only index that names the files, then names
+    # the .ko files.
+    find "$1" -name '*.ko.gz' -exec gzip -d {} +
+    sed 's/\.ko\.gz/.ko/g' "$1/modules.dep" > "$work/modules.dep"
+    mv "$work/modules.dep" "$1/modules.dep"
     cat > "$work/rootfs/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev
