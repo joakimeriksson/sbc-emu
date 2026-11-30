@@ -319,7 +319,7 @@ impl Gpu {
         self.fb = fb::Fb::default();
         self.gr = gr::Gr::default();
         self.gsp = gsp::Gsp::default();
-        self.host = host::Host::default();
+        self.host.reset();
         self.pmu = pmu::Pmu::default();
         self.acr_done = false;
         self.ring_started = false;

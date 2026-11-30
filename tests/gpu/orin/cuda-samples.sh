@@ -88,6 +88,8 @@ cuda_flags="--cuda-path=$cuda --cuda-gpu-arch=sm_87 -include $repo/tests/gpu/ori
 # build NAME DIR LIBS...: every .cu and .cpp in the sample's directory, linked into OUT/bin/NAME/NAME
 build() {
     name=$1 dir=$src/Samples/$2
+    # (a directory under tests/: the repository's own CUDA programs)
+    case "$2" in tests/*) dir=$repo/$2 ;; esac
     shift 2
     obj=$out/obj/$name
     rm -rf "${obj:?}"

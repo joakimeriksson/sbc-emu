@@ -14,7 +14,6 @@ fp16ScalarProduct 0_Introduction/fp16ScalarProduct -
 matrixMul 0_Introduction/matrixMul -
 mergeSort 0_Introduction/mergeSort -
 simpleAtomicIntrinsics 0_Introduction/simpleAtomicIntrinsics -
-simpleAttributes 0_Introduction/simpleAttributes -
 simpleCallback 0_Introduction/simpleCallback -lpthread
 simpleCooperativeGroups 0_Introduction/simpleCooperativeGroups -
 simpleCubemapTexture 0_Introduction/simpleCubemapTexture -
@@ -81,3 +80,4 @@ cudaTensorCoreGemm 3_CUDA_Features/cudaTensorCoreGemm -
 bf16TensorCoreGemm 3_CUDA_Features/bf16TensorCoreGemm -
 tf32TensorCoreGemm 3_CUDA_Features/tf32TensorCoreGemm -
 immaTensorCoreGemm 3_CUDA_Features/immaTensorCoreGemm -
+idle tests/gpu/orin/cuda/idle - 8

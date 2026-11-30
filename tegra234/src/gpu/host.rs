@@ -109,6 +109,28 @@ impl Host {
         self.parked.drain(..extra);
     }
 
+    /// The engines' reset (power gating): the registers and runlists go, the channels' contexts
+    /// stay in memory (instance blocks, context buffers) for when the runlists come back. Linux
+    /// runtime-suspends an idle GPU after about 5 s while a CUDA context stays open; before
+    /// this, the channels came back without their subchannel classes and the next kernel hung.
+    pub fn reset(&mut self) {
+        let mut parked = std::mem::take(&mut self.parked);
+        let channels = std::mem::take(&mut self.channels);
+        *self = Host::default();
+        for (runlist, gone) in channels.into_iter().enumerate() {
+            for (id, mut channel) in gone {
+                // what was being decoded is not resumed: the driver submits again from GP_GET
+                channel.packet = None;
+                channel.resume = None;
+                parked.retain(|(r, i, c)| !(*r == runlist && *i == id && c.instance == channel.instance));
+                parked.push((runlist, id, channel));
+            }
+        }
+        let extra = parked.len().saturating_sub(PARKED);
+        parked.drain(..extra);
+        self.parked = parked;
+    }
+
     /// A channel that was in a runlist before, with its state, if it is the same one (id,
     /// instance block and USERD).
     fn unpark(&mut self, runlist: usize, id: u32, instance: u64, userd: u64) -> Option<Channel> {
@@ -606,5 +628,21 @@ mod tests {
         runlist(&mut ram, &[(0x1ff, inst + 0x8000, userd)]);
         h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
         assert_eq!(h.channels[1][&0x1ff].classes[1], 0);
+    }
+
+    /// The GPU's reset (runtime suspend) keeps the channels' contexts for the runlist submits
+    /// after the resume (tests/gpu/orin/cuda/idle).
+    #[test]
+    fn channels_keep_their_state_through_a_reset() {
+        let mut ram = vec![0u8; 0x1000];
+        let base = crate::RAM_BASE;
+        runlist(&mut ram, &[(0x1ff, base + 0x10_0000, base + 0x20_0000)]);
+        let mut h = Host::default();
+        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
+        h.channels[1].get_mut(&0x1ff).unwrap().classes[1] = 0xc7c0;
+        h.reset();
+        assert!(h.channels[1].is_empty());
+        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
+        assert_eq!(h.channels[1][&0x1ff].classes[1], 0xc7c0);
     }
 }

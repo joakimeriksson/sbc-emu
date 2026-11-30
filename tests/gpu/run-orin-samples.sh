@@ -98,10 +98,10 @@ chmod +x "$work/root/s/run.sh"
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
     -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
     scripts/jetson-orin-nano-gpu-power.txt > "$work/samples.txt"
-# keep the GPU powered (its runtime resume is not modelled) and nvgpu's channel watchdog off (an
-# interpreted kernel can take longer than it allows)
+# nvgpu's channel watchdog off (an interpreted kernel can take longer than it allows). Linux
+# runtime-suspends the GPU between samples, as on the module: each sample resumes it.
 cat >> "$work/samples.txt" <<'EOF'
-serial mount -t debugfs none /sys/kernel/debug 2>/dev/null; for t in /sys/kernel/debug/*gpu*/timeouts_enabled; do echo 0 > $t; done; for p in /sys/devices/platform/*/17000000.gpu/power/control; do echo on > $p; done; mkdir -p /tmp; mount -t tmpfs tmp /tmp; export LD_LIBRARY_PATH=/lib; /s/run.sh\r
+serial mount -t debugfs none /sys/kernel/debug 2>/dev/null; for t in /sys/kernel/debug/*gpu*/timeouts_enabled; do echo 0 > $t; done; mkdir -p /tmp; mount -t tmpfs tmp /tmp; export LD_LIBRARY_PATH=/lib; /s/run.sh\r
 wait-serial SAMPLES_DONE
 quit
 EOF
