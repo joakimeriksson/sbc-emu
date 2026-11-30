@@ -740,6 +740,35 @@ mod tests {
             self.w(ST, ST_IP);
             out
         }
+        /// The events written since the last call, consumed as tegra-xudc's interrupt handler
+        /// does: acknowledge `ST.IP`, walk the ring, then one `ERDP` write after the loop. The
+        /// gadget's work done while the handler walks the ring (`during`, such as the next stage
+        /// of a control transfer) comes before that write.
+        fn drain(&mut self, during: impl FnOnce(&mut Self)) -> Vec<[u32; 4]> {
+            self.w(ST, ST_IP);
+            let mut out = Vec::new();
+            loop {
+                let base = if self.ev.0 == 0 { ERST0 } else { ERST1 };
+                let at = base + u64::from(self.ev.1) * 16;
+                let e = [self.get(at), self.get(at + 4), self.get(at + 8), self.get(at + 12)];
+                if (e[3] & 1 != 0) != self.ev.2 {
+                    break;
+                }
+                out.push(e);
+                self.ev.1 += 1;
+                if self.ev.1 == SEG {
+                    self.ev.1 = 0;
+                    self.ev.0 ^= 1;
+                    if self.ev.0 == 0 {
+                        self.ev.2 = !self.ev.2;
+                    }
+                }
+            }
+            during(self);
+            let next = if self.ev.0 == 0 { ERST0 } else { ERST1 } + u64::from(self.ev.1) * 16;
+            self.w(ERDPLO, next as u32 | 8);
+            out
+        }
     }
 
     /// Guest-chosen ring and context addresses next to the ends of the address space (or an event
@@ -810,6 +839,12 @@ mod tests {
     /// The PC enumerates a gadget with NVIDIA's configuration through the controller (refusing
     /// SET_LINE_CODING once); returns the driver and the requests the PC made.
     fn enumerated() -> (Driver, Vec<u8>) {
+        let (d, seen, _) = enumerate_until(0);
+        (d, seen)
+    }
+
+    /// The same, stopping at the setup event of request `stop` (left unanswered).
+    fn enumerate_until(stop: u8) -> (Driver, Vec<u8>, Option<[u32; 4]>) {
         let mut d = Driver::new();
         let mut ram = std::mem::take(&mut d.ram);
         d.x.write(PADCTL + u64::from(USB2_VBUS_ID), VBUS_OVERRIDE, &mut Dma { ram: &mut ram, base: RAM });
@@ -833,6 +868,9 @@ mod tests {
                 let p: Vec<u8> = e[0].to_le_bytes().into_iter().chain(e[1].to_le_bytes()).collect();
                 let len = usize::from(u16::from_le_bytes([p[6], p[7]]));
                 seen.push(p[1]);
+                if p[1] == stop {
+                    return (d, seen, Some(e));
+                }
                 if p[1] == 0x20 && !stalled {
                     // refuse SET_LINE_CODING once: the driver halts endpoint 0
                     stalled = true;
@@ -868,7 +906,7 @@ mod tests {
                 }
             }
         }
-        (d, seen)
+        (d, seen, None)
     }
 
     /// Setup events, data and status stages, a stalled request, bulk IN and OUT transfers.
@@ -945,9 +983,52 @@ mod tests {
             // the ring is full: 2 segments of 64, one slot free
             let full = 2 * SEG as u64 - 1;
             assert_eq!(d.x.events - before, full);
-            // the driver consumes them: the held transfer and the next ones go on
-            assert_eq!(d.events_upto(full as usize).len(), full as usize);
-            assert!(d.x.events - before > full);
+            assert_eq!(d.x.backlog.len(), 1);
+            // the driver consumes them as tegra-xudc does (one ERDP write after the loop): the
+            // waiting event goes out and the held endpoint carries on at once, with no doorbell
+            // or poll (64 descriptors per serve; the waiting event alone would be 1)
+            assert_eq!(d.drain(|_| {}).len(), full as usize);
+            assert_eq!(d.x.events - before - full, 1 + 64, "the held endpoint was not served");
         }
+    }
+
+    /// Regression (with the above): endpoint 0 is served only from its doorbell, and tegra-xudc
+    /// rings it for a control transfer's next stage while it walks the event ring, before its one
+    /// `ERDP` write. With the ring full the stages wait; the `ERDP` write that empties the
+    /// backlog must serve them, or the control transfer (and the PC's next SETUP) waits for good.
+    #[test]
+    fn a_full_event_ring_holds_a_control_transfer_until_erdp() {
+        // SET_LINE_CODING's SETUP: 7 bytes in the OUT data stage
+        let (mut d, _, setup) = enumerate_until(0x20);
+        assert!(setup.is_some() && d.x.control.is_some());
+        // fill the ring from ACM's bulk IN (0x84), as above, then stop the PC's reads
+        d.x.pc.serial_open = true;
+        let ep = 2 * 4 + 1;
+        let ring = Driver::ring(ep);
+        d.put(ring, &[0, 0, 0, (TRB_NORMAL << 10) | (1 << 5) | 1]);
+        d.put(ring + 16, &[ring as u32, 0, 0, TRB_LINK << 10 | 1]);
+        while d.x.backlog.is_empty() {
+            d.w(DB, (ep as u32) << 8);
+        }
+        d.x.pc.serial_open = false;
+        let before = d.x.events;
+        // the gadget answers the SETUP while the handler walks the full ring: the data and
+        // status stages' doorbell finds no room
+        let got = d.drain(|d| {
+            d.queue(0, TRB_DATA_STAGE, BUF + 0x100, 7, 0);
+            d.queue(0, TRB_STATUS_STAGE, 0, 0, 1 << 16);
+            assert!(d.x.control.is_some(), "served with the ring full");
+        });
+        assert_eq!(got.len(), 2 * SEG as usize - 1);
+        // the ERDP write: the waiting event, then both stages, with no doorbell or poll
+        assert!(d.x.control.is_none(), "the control transfer waits");
+        assert_eq!(d.x.events - before, 3);
+        let e = d.drain(|_| {});
+        assert_eq!(e.len(), 3);
+        for e in &e[1..] {
+            assert_eq!(((e[3] >> 10) & 0x3f, (e[3] >> 16) & 0x1f, e[2] >> 24), (TRB_TRANSFER_EVENT, 0, CC_SUCCESS));
+        }
+        let o = (BUF + 0x100 - RAM) as usize;
+        assert_eq!(&d.ram[o..o + 7], &[0x00, 0xc2, 0x01, 0x00, 0, 0, 8]);
     }
 }
