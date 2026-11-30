@@ -77,9 +77,11 @@ pub struct Lanes<const N: usize> {
     fuel_origin: u64,
 }
 
-/// Local addresses are 24 bits; the top `LOCAL_TOP` bytes of that window are memory of their own
-/// beyond the program's (NVIDIA's compiler spills there around the code it adds for
-/// MEMBAR.SYS: `STL.64 [0xfffdf8], R2`).
+/// Local addresses are 24 bits. nouveau's programs use them from 0 up; NVIDIA's CUDA puts the
+/// stack at the top of that window (R1 starts at c[0x0][0x28], 0xfffdc0, and goes down by each
+/// frame) and keeps the `LOCAL_TOP` bytes above it for itself (`STL.64 [0xfffdf8], R2` around the
+/// code it adds for MEMBAR.SYS). So each lane's local memory is the program's size plus
+/// `LOCAL_TOP`, and the window's top that many bytes map onto it too.
 const LOCAL_TOP: usize = 0x400;
 
 /// All N lanes.
@@ -164,19 +166,20 @@ impl<const N: usize> Lanes<N> {
         self.fuel_origin = 0;
     }
 
-    /// Where lane `lane`'s local bytes `addr..addr + n` are in `local`: the program's local
-    /// memory, or the top of the 24-bit window (`LOCAL_TOP`).
+    /// Where lane `lane`'s local bytes `addr..addr + n` are in `local`: from the bottom or the
+    /// top of the 24-bit window (`LOCAL_TOP`).
     fn local_at(&self, lane: usize, addr: u32, n: usize) -> Option<usize> {
         let at = (addr & 0xff_ffff) as usize;
-        let top = 0x100_0000 - LOCAL_TOP;
+        let size = self.local_size + LOCAL_TOP;
+        let top = 0x100_0000 - size;
         let at = if at.checked_add(n)? <= self.local_size {
             at
         } else if at >= top && at + n <= 0x100_0000 {
-            self.local_size + (at - top)
+            at - top
         } else {
             return None;
         };
-        Some(lane * (self.local_size + LOCAL_TOP) + at)
+        Some(lane * size + at)
     }
 
     /// Lanes that executed KIL.

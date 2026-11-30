@@ -1,0 +1,37 @@
+# Jetson Orin Nano: a full JetPack 6 image (e.g. Waveshare's UGV Rover image, login jetson/jetson,
+# its documented default) under load on all six cores, then a reboot. docs/jetson-orin-nano.md,
+# "Running a JetPack image":
+#   sbc-emu run --board jetson-orin-nano-4gb --bpmp on --gpu on --threads multi --uart-driver tegra \
+#     --usb-drive IMG --kernel Image --initrd initrd --append "root=PARTUUID=... rw rootwait \
+#     rootfstype=ext4 console=ttyTCU0,115200 net.ifnames=0 ..." \
+#     --script scripts/jetson-orin-nano-jetpack-stress.txt --timeout 2400
+# Six gcc -O2 builds of one generated 3000-function program at once must give programs that
+# print the same sum; six dd | md5sum pipelines the same digest; Python's sqlite and hashlib their
+# known answers; stress-ng (if the image has it) a verified CPU, memory and pipe run; the kernel no
+# oops, lockup or stall. Then the guest reboots and the board comes back to a login.
+wait-serial login:
+serial jetson\r
+wait-serial Password:
+serial jetson\r
+wait-serial $
+serial python3 -c 'import random as r;r.seed(7);N=chr(10);f=["int f%d(int x){return x*%d+%d;}" % (i,r.randint(1,99),r.randint(1,99)) for i in range(3000)];b="".join("s+=f%d(i);" % i for i in range(0,3000,7));open("/tmp/big.c","w").write("#include <stdio.h>"+N+N.join(f)+N+"int main(void){long s=0;for(int i=0;i<2000;i++){"+b+"}printf("+chr(34)+"%ld"+chr(92)+"n"+chr(34)+",s);return 0;}"+N)' && echo "SRC_" "OK"\r
+wait-serial SRC_ OK
+serial for k in 1 2 3 4 5 6; do (gcc -O2 -o /tmp/big$k /tmp/big.c && /tmp/big$k > /tmp/out$k) & done; wait; [ "$(cat /tmp/out* | sort -u)" = 41806074000 ] && echo "GCC_" "OK"\r
+wait-serial GCC_ OK
+serial for k in 1 2 3 4 5 6; do (dd if=/dev/zero bs=1M count=200 2>/dev/null | md5sum > /tmp/md$k) & done; wait; [ "$(cut -d' ' -f1 /tmp/md* | sort -u)" = 3566de3a97906edb98d004d6b947ae9b ] && echo "MD5_" "OK"\r
+wait-serial MD5_ OK
+serial python3 -c 'import hashlib,sqlite3; c=sqlite3.connect(":memory:"); c.execute("create table t(a)"); c.executemany("insert into t values(?)",[(i,) for i in range(200000)]); print("PY_", c.execute("select sum(a) from t").fetchone()[0], hashlib.sha256(b"x"*20000000).hexdigest()[:16])'\r
+wait-serial PY_ 19999900000 bc01a03f3f505eaf
+serial if command -v stress-ng > /dev/null; then stress-ng --cpu 6 --cpu-method all --vm 2 --vm-bytes 128M --pipe 2 --timeout 60s --verify 2>&1 | grep -q 'successful run completed' && echo "STRESS_" "OK"; else echo "STRESS_" "OK (no stress-ng)"; fi\r
+wait-serial STRESS_ OK
+serial [ "$(echo jetson | sudo -S dmesg 2>/dev/null | grep -ciE 'oops|bug:|call trace|rcu.*stall|soft lockup|hung task')" = 0 ] && echo "KERNEL_" "OK"\r
+wait-serial KERNEL_ OK
+serial echo jetson | sudo -S reboot\r
+wait-serial login:
+serial jetson\r
+wait-serial Password:
+serial jetson\r
+wait-serial $
+serial [ "$(nproc)" = 6 ] && [ "$(cut -d. -f1 /proc/uptime)" -lt 600 ] && echo "REBOOT_" "OK"\r
+wait-serial REBOOT_ OK
+quit

@@ -258,13 +258,14 @@ impl Compute {
     }
 
     /// The generic address windows (Volta and later compute classes: SET_SHADER_SHARED_MEMORY_
-    /// WINDOW_A/B at 0x2a0, SET_SHADER_LOCAL_MEMORY_WINDOW_A/B at 0x77c).
+    /// WINDOW_A/B at 0x2a0, SET_SHADER_LOCAL_MEMORY_WINDOW_A/B at 0x7b0; CUDA 12.6 also puts them in
+    /// c[0x0][0x18] and c[0x0][0x20]).
     pub fn windows(&self) -> Windows {
         if !self.sm70 {
             return Windows::default();
         }
         let at = |m: u32| ((self.r(m) & 0x1_ffff) as u64) << 32 | self.r(m + 4) as u64;
-        Windows { shared: at(0x2a0), local: at(0x77c) }
+        Windows { shared: at(0x2a0), local: at(0x7b0) }
     }
 
     /// A method; true if memory may have been written (what is cached is stale).

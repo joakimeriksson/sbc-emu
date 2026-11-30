@@ -12,11 +12,16 @@
 # Downloads (checked against the SHA-256 below) go to OUT/debs; the toolkit is unpacked into
 # OUT/sysroot, the sources into OUT/src and the programs into OUT/bin/NAME (with the sample's data
 # files next to it). The list of samples is tests/gpu/orin/samples.txt. CLANG picks the compiler.
+# PTX_ISA=7.8 (for example) marks the PTX with that ISA version instead of 8.5 and builds into
+# OUT/bin-ptx78: older drivers than JetPack 6.2's (R36.3's CUDA 12.2 takes PTX up to 8.2) JIT it.
 set -eu
 cd "$(dirname "$0")/../../.."
 out=${1:-cache/cuda-samples}
 repo=$(pwd)
-mkdir -p "$out/debs" "$out/sysroot" "$out/src" "$out/bin" "$out/obj"
+suffix=${PTX_ISA:+-ptx$(echo "$PTX_ISA" | tr -d .)}
+bin=$out/bin$suffix
+objs_dir=$out/obj$suffix
+mkdir -p "$out/debs" "$out/sysroot" "$out/src" "$bin" "$objs_dir"
 
 clang=${CLANG:-}
 if [ -z "$clang" ]; then
@@ -91,9 +96,9 @@ build() {
     # (a directory under tests/: the repository's own CUDA programs)
     case "$2" in tests/*) dir=$repo/$2 ;; esac
     shift 2
-    obj=$out/obj/$name
+    obj=$objs_dir/$name
     rm -rf "${obj:?}"
-    mkdir -p "$obj" "$out/bin/$name"
+    mkdir -p "$obj" "$bin/$name"
     # The tensor-core GEMMs multiply 4096 x 4096 (and larger) matrices and check nothing unless
     # CPU_DEBUG is set: here 256 x 256 x 256, checked against the CPU.
     case "$name" in
@@ -111,6 +116,7 @@ build() {
         case "$f" in
             *.cu)
                 "$clang" -x cuda $flags $cuda_flags -I "$dir" -I "$dir/inc" --cuda-device-only -S -o "$obj/$b.ptx" "$f" || return 1
+                [ -n "${PTX_ISA:-}" ] && sed -i.orig "s/^\.version [0-9.]*/.version $PTX_ISA/" "$obj/$b.ptx"
                 python3 -I "$repo/tests/gpu/orin/fatbin.py" "$obj/$b.fatbin" 87 "$obj/$b.ptx"
                 "$clang" -x cuda $flags $cuda_flags -I "$dir" -I "$dir/inc" --cuda-host-only -fPIE \
                     -Xclang -fcuda-include-gpubinary -Xclang "$obj/$b.fatbin" -c -o "$obj/$b.o" "$f" || return 1
@@ -126,11 +132,11 @@ build() {
         "$lld" -flavor gnu -m aarch64elf --sysroot="$sysroot" -pie --dynamic-linker /lib/ld-linux-aarch64.so.1 \
         "$L/Scrt1.o" "$L/crti.o" "$G/crtbeginS.o" $objs \
         -L "$cuda/targets/aarch64-linux/lib" -L "$cuda/targets/aarch64-linux/lib/stubs" -L "$G" -L "$L" -L "$sysroot/lib/aarch64-linux-gnu" \
-        "$@" -lcudart -lstdc++ -lm -lgcc_s -lc "$G/crtendS.o" "$L/crtn.o" -o "$out/bin/$name/$name" || return 1
-    [ -d "$dir/data" ] && cp -R "$dir/data" "$out/bin/$name/"
+        "$@" -lcudart -lstdc++ -lm -lgcc_s -lc "$G/crtendS.o" "$L/crtn.o" -o "$bin/$name/$name" || return 1
+    [ -d "$dir/data" ] && cp -R "$dir/data" "$bin/$name/"
     # the driver-API samples load their kernels from NAME_kernel64.fatbin next to them
     for f in "$obj"/*_kernel.fatbin; do
-        [ -e "$f" ] && cp "$f" "$out/bin/$name/$(basename "$f" .fatbin)64.fatbin"
+        [ -e "$f" ] && cp "$f" "$bin/$name/$(basename "$f" .fatbin)64.fatbin"
     done
     return 0
 }
@@ -142,16 +148,16 @@ while read -r name dir libs _; do
     if [ -n "${SAMPLES:-}" ]; then
         case " $SAMPLES " in *" $name "*) ;; *) continue ;; esac
     fi
-    if [ -x "$out/bin/$name/$name" ] && [ "$out/bin/$name/$name" -nt "$repo/tests/gpu/orin/samples.txt" ]; then
+    if [ -x "$bin/$name/$name" ] && [ "$bin/$name/$name" -nt "$repo/tests/gpu/orin/samples.txt" ]; then
         ok=$((ok + 1))
         continue
     fi
     # shellcheck disable=SC2086
-    if build "$name" "$dir" $libs > "$out/obj/$name.log" 2>&1; then
+    if build "$name" "$dir" $libs > "$objs_dir/$name.log" 2>&1; then
         ok=$((ok + 1))
     else
         failed="$failed $name"
-        tail -5 "$out/obj/$name.log" >&2
+        tail -5 "$objs_dir/$name.log" >&2
     fi
 done < tests/gpu/orin/samples.txt
 echo "built $ok samples${failed:+; failed:$failed}"

@@ -1,4 +1,6 @@
 # cuda-samples v12.5 built by tests/gpu/orin/cuda-samples.sh and run by tests/gpu/run-orin-samples.sh:
+# (left out: systemWideAtomics and StreamPriorities, which NVIDIA does not support on aarch64, and
+# simpleAttributes, whose kernel runs billions of iterations by design)
 # NAME  DIRECTORY-UNDER-Samples  EXTRA-LINK-LIBRARIES (- for none)  [ARGUMENTS for the run]
 deviceQuery 1_Utilities/deviceQuery -
 deviceQueryDrv 1_Utilities/deviceQueryDrv -lcuda
@@ -29,7 +31,6 @@ simpleTemplates 0_Introduction/simpleTemplates -
 simpleTexture 0_Introduction/simpleTexture -
 simpleVoteIntrinsics 0_Introduction/simpleVoteIntrinsics -
 simpleZeroCopy 0_Introduction/simpleZeroCopy -
-systemWideAtomics 0_Introduction/systemWideAtomics -
 template 0_Introduction/template -
 vectorAddMMAP 0_Introduction/vectorAddMMAP -lcuda
 convolutionSeparable 2_Concepts_and_Techniques/convolutionSeparable -
@@ -54,7 +55,6 @@ graphMemoryNodes 3_CUDA_Features/graphMemoryNodes -
 jacobiCudaGraphs 3_CUDA_Features/jacobiCudaGraphs -
 newdelete 3_CUDA_Features/newdelete -
 simpleCudaGraphs 3_CUDA_Features/simpleCudaGraphs -
-StreamPriorities 3_CUDA_Features/StreamPriorities -
 warpAggregatedAtomicsCG 3_CUDA_Features/warpAggregatedAtomicsCG -
 conjugateGradientMultiBlockCG 4_CUDA_Libraries/conjugateGradientMultiBlockCG -
 lineOfSight 4_CUDA_Libraries/lineOfSight -

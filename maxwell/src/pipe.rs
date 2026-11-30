@@ -274,7 +274,7 @@ impl Pipe {
             mem.read(base + a as u64, &mut b);
             Some(u64::from_le_bytes(b))
         };
-        let made = if self.sm70 { Program::decode_sm70_at(entry, &mut fetch) } else { Program::decode_at(entry, &mut fetch) };
+        let made = if self.sm70 { Program::decode_sm70_based(base, entry, &mut fetch) } else { Program::decode_at(entry, &mut fetch) };
         if let (true, Ok(p)) = (self.sm70, &made) {
             report_sm70(p, base, mem);
         }

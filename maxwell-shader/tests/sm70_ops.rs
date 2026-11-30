@@ -378,3 +378,43 @@ fn ldsm_rows() {
         }
     }
 }
+
+/// CALL.ABS.NOINC 0x201739700 (R36.3's JIT calls its routine after the kernel so; the kernel is at
+/// 0x201738900): the routine at +0xe00 runs and returns.
+#[test]
+fn absolute_call() {
+    // 0x000: CALL.ABS.NOINC 0x201739700; 0x010: EXIT; 0xe00: IADD3 R2, R2, 0x1, RZ; RET.REL.NODEC R14
+    let mut words = vec![0u64; 0xe20 / 8];
+    let mut put = |at: usize, w: u128| {
+        words[at / 8] = w as u64;
+        words[at / 8 + 1] = (w >> 64) as u64;
+    };
+    put(0, 0x000fea0003800002_017397000000794a);
+    put(0x10, EXIT);
+    put(0xe00, 0x000fe20007ffe0ff_0000000102027810);
+    put(0xe10, 0x000fea0003c3ffff_ffffea800e007950);
+    let p = Program::decode_sm70_based(0x2_0173_8900, 0, &mut |a| words.get(a as usize / 8).copied()).unwrap();
+    let mut l = Lanes::<32>::new();
+    l.start(&p, 1, 0);
+    l.gpr[2] = [41; 32];
+    let mut fuel = 100;
+    assert_eq!(run(&p, &mut l, &mut Gpu::default(), &mut fuel), maxwell_shader::Exit::Done);
+    assert_eq!(l.gpr[2][0], 42);
+}
+
+/// CUDA's stack is at the top of the local window: STL.64 [R1+0x60], R12 and LDL.64 R4, [R1+0x60]
+/// (BlackScholes) with R1 at 0xfffdc0 less a frame of 0x800, with 0x800 bytes of local memory
+/// in the launch.
+#[test]
+fn stack_at_the_top_of_the_local_window() {
+    let p = program(&[0x0007e20000100a00_0000600c01007387, 0x002f620000100a00_0000600001047983]);
+    let mut l = Lanes::<32>::new();
+    l.set_local_size(0x800);
+    l.start(&p, 3, 0);
+    l.gpr[1] = [0xfffdc0 - 0x800; 32];
+    l.gpr[12] = [7, 8].into_iter().chain([0; 30]).collect::<Vec<_>>().try_into().unwrap();
+    l.gpr[13] = [9; 32];
+    let mut fuel = 100;
+    run(&p, &mut l, &mut Gpu::default(), &mut fuel);
+    assert_eq!((l.gpr[4][0], l.gpr[4][1], l.gpr[5][1]), (7, 8, 9));
+}

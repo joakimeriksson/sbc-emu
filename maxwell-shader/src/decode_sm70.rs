@@ -73,6 +73,9 @@ impl Map {
 }
 
 thread_local! {
+    /// The GPU address of the code being decoded (`Program::decode_sm70_based`): CALL.ABS's
+    /// targets are GPU addresses.
+    static CODE_BASE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static MAP: std::cell::Cell<Map> = const { std::cell::Cell::new(Map::DEFAULT) };
     static USED_UNIFORM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -85,6 +88,14 @@ pub(crate) fn with_map<T>(map: Map, f: impl FnOnce() -> T) -> (T, u64) {
     let r = f();
     MAP.with(|m| m.set(old));
     (r, USED_UNIFORM.with(|h| h.get()))
+}
+
+/// Runs `f` with the code's GPU address known (for CALL.ABS).
+pub(crate) fn with_code_base<T>(base: u64, f: impl FnOnce() -> T) -> T {
+    let old = CODE_BASE.with(|b| b.replace(Some(base)));
+    let r = f();
+    CODE_BASE.with(|b| b.set(old));
+    r
 }
 
 fn scratch() -> Reg {
@@ -387,6 +398,13 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         // CALL.REL.NOINC and RET.REL.NODEC Rn: the return address the caller put in Rn is the
         // instruction after the call, which the call stack has.
         0x944 => return one(Op::Cal { t: rel(addr, w) }),
+        // CALL.ABS.NOINC to a GPU address (bits 32..72): the driver's built-in routines after the
+        // kernel (R36.3's JIT calls its compare-and-swap helper so)
+        0x94a => {
+            let target = (w.0 >> 32) as u64 & ((1 << 40) - 1);
+            let base = CODE_BASE.with(|b| b.get())?;
+            return one(Op::Cal { t: u32::try_from(target.checked_sub(base)?).ok()? });
+        }
         0x950 => return one(Op::Ret { cond: 15 }),
         // LDGSTS [Rs + soff], [Rg.64 + goff (+ URn where bit 76 is clear)], valid predicate
         0xfae => {

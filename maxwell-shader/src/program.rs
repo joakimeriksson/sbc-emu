@@ -82,6 +82,16 @@ impl Program {
         Ok(Program { code, words, high: Vec::new(), entry, gprs, past_rz: false, jit: Default::default() })
     }
 
+    /// `decode_sm70_at` for code at GPU address `base` (`fetch` reads `base + offset`), which
+    /// absolute calls (CALL.ABS) need.
+    pub fn decode_sm70_based(
+        base: u64,
+        entry: u32,
+        fetch: &mut dyn FnMut(u32) -> Option<u64>,
+    ) -> Result<Program, String> {
+        crate::decode_sm70::with_code_base(base, || Self::decode_sm70_at(entry, fetch))
+    }
+
     /// Decodes everything reachable from code address `entry` of SM70+ code (128-bit
     /// instructions, no scheduling words). `fetch` returns the 64-bit word at a code address.
     /// An instruction may become two operations; jumps go to the first of them. A convergence
