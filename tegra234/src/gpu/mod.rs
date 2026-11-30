@@ -83,6 +83,10 @@ pub struct Gpu {
 
 impl Default for Gpu {
     fn default() -> Self {
+        // the shader JIT shares the page's function table with the CPU's: it must hear when the
+        // CPU's JIT frees every slot, or a compiled shader calls a slot that is gone or reused
+        #[cfg(target_arch = "wasm32")]
+        maxwell_shader::jit::set_reset_count(arm_a64::wasm_jit_resets);
         Self {
             regs: HashMap::new(),
             fb: fb::Fb::default(),

@@ -11,4 +11,5 @@ emu-core = { path = "../emu-core" }
 peripherals = { path = "../peripherals" }
 sbc-net = { path = "../sbc-net" }
 maxwell = { path = "../maxwell" }
+maxwell-shader = { path = "../maxwell-shader" }
 maxwell-tex = { path = "../maxwell-tex" }

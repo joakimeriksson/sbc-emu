@@ -66,7 +66,8 @@ enum Board {
     OrangePi5(Box<rk3588::Machine>, Opi5Boot),
     /// The Jetson Nano with what it was booted from, and its clock's time then (Unix seconds).
     JetsonNano(Box<tegra210::Machine>, DirectBoot, f64),
-    JetsonOrinNano(Box<tegra234::Machine>),
+    /// The Jetson Orin Nano with how it was built and booted (a reset builds it again).
+    JetsonOrinNano(Box<tegra234::Machine>, OrinBoot),
     /// The ESP32-S31-Function-CoreBoard-1, booting from its mask ROM and flash image, with the
     /// serial input not yet taken by UART0 (it refuses input until Linux has set it up).
     Esp32S31(Box<esp32s31::Machine>, std::collections::VecDeque<u8>),
@@ -78,6 +79,18 @@ type Opi5Boot = (Vec<u8>, Option<Vec<u8>>, String);
 /// A direct boot's inputs: the kernel, the board's stock device tree, an initramfs and the
 /// command line.
 type DirectBoot = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, String);
+
+/// How a Jetson Orin Nano was built and booted (`sbc_boot_orin_with`), so a reset (`reboot`)
+/// starts it the same way, as the CLI does: a USB drive starts from the page's image again.
+struct OrinBoot {
+    ram_mb: u32,
+    cores: usize,
+    flags: u32,
+    drive_sectors: f64,
+    kernel: Vec<u8>,
+    initrd: Option<Vec<u8>>,
+    cmdline: String,
+}
 
 /// How a Raspberry Pi 3 was started, so a reset (`reboot`) starts it the same way.
 struct Pi3Boot {
@@ -98,16 +111,16 @@ struct TinkerBoot {
 
 impl Board {
     fn run(&mut self, budget: u64) -> Stop {
-        match self { Board::Pi(m) => m.run(budget), Board::Pi3(m, _) => m.run(budget), Board::Tinker(m, _) => m.run(budget), Board::OrangePiOne(m, _) => m.run(budget), Board::OrangePiRv(m, ..) => m.run(budget), Board::OrangePi5(m, _) => m.run(budget), Board::JetsonNano(m, ..) => m.run(budget), Board::JetsonOrinNano(m) => m.run(budget), Board::Esp32S31(m, rx) => s31_run(m, rx, budget) }
+        match self { Board::Pi(m) => m.run(budget), Board::Pi3(m, _) => m.run(budget), Board::Tinker(m, _) => m.run(budget), Board::OrangePiOne(m, _) => m.run(budget), Board::OrangePiRv(m, ..) => m.run(budget), Board::OrangePi5(m, _) => m.run(budget), Board::JetsonNano(m, ..) => m.run(budget), Board::JetsonOrinNano(m, _) => m.run(budget), Board::Esp32S31(m, rx) => s31_run(m, rx, budget) }
     }
     fn now(&self) -> u64 {
-        match self { Board::Pi(m) => m.now, Board::Pi3(m, _) => m.now, Board::Tinker(m, _) => m.now(), Board::OrangePiOne(m, _) => m.now(), Board::OrangePiRv(m, ..) => m.now(), Board::OrangePi5(m, _) => m.now(), Board::JetsonNano(m, ..) => m.now(), Board::JetsonOrinNano(m) => m.now(), Board::Esp32S31(m, _) => { use esp_soc::SocBus as _; m.bus.cycles() * 25 / 8 } }
+        match self { Board::Pi(m) => m.now, Board::Pi3(m, _) => m.now, Board::Tinker(m, _) => m.now(), Board::OrangePiOne(m, _) => m.now(), Board::OrangePiRv(m, ..) => m.now(), Board::OrangePi5(m, _) => m.now(), Board::JetsonNano(m, ..) => m.now(), Board::JetsonOrinNano(m, _) => m.now(), Board::Esp32S31(m, _) => { use esp_soc::SocBus as _; m.bus.cycles() * 25 / 8 } }
     }
     fn idle_until(&mut self, t: u64) {
-        match self { Board::Pi(m) => m.idle_until(t), Board::Pi3(m, _) => m.idle_until(t), Board::Tinker(m, _) => m.idle_until(t), Board::OrangePiOne(m, _) => m.idle_until(t), Board::OrangePiRv(m, ..) => m.idle_until(t), Board::OrangePi5(m, _) => m.idle_until(t), Board::JetsonNano(m, ..) => m.idle_until(t), Board::JetsonOrinNano(m) => m.idle_until(t), Board::Esp32S31(..) => {} }
+        match self { Board::Pi(m) => m.idle_until(t), Board::Pi3(m, _) => m.idle_until(t), Board::Tinker(m, _) => m.idle_until(t), Board::OrangePiOne(m, _) => m.idle_until(t), Board::OrangePiRv(m, ..) => m.idle_until(t), Board::OrangePi5(m, _) => m.idle_until(t), Board::JetsonNano(m, ..) => m.idle_until(t), Board::JetsonOrinNano(m, _) => m.idle_until(t), Board::Esp32S31(..) => {} }
     }
     fn instret(&self) -> u64 {
-        match self { Board::Pi(m) => m.instret(), Board::Pi3(m, _) => m.instret(), Board::Tinker(m, _) => m.instret(), Board::OrangePiOne(m, _) => m.instret(), Board::OrangePiRv(m, ..) => m.instret(), Board::OrangePi5(m, _) => m.instret(), Board::JetsonNano(m, ..) => m.instret(), Board::JetsonOrinNano(m) => m.instret(), Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.insn_count).sum() }
+        match self { Board::Pi(m) => m.instret(), Board::Pi3(m, _) => m.instret(), Board::Tinker(m, _) => m.instret(), Board::OrangePiOne(m, _) => m.instret(), Board::OrangePiRv(m, ..) => m.instret(), Board::OrangePi5(m, _) => m.instret(), Board::JetsonNano(m, ..) => m.instret(), Board::JetsonOrinNano(m, _) => m.instret(), Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.insn_count).sum() }
     }
 }
 
@@ -521,37 +534,106 @@ pub unsafe extern "C" fn sbc_boot_nano(ram_mb: u32, unix: f64, k: *const u8, kle
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_orin_gpu_demo(k: *const u8, klen: usize) -> i32 {
     if klen == 0 { return -1; }
-    orin_boot(256, std::slice::from_raw_parts(k, klen), None, true, false)
+    sbc_boot_orin_with(256, 1, ORIN_GPU | ORIN_DISPLAY, 0.0, k, klen, std::ptr::null(), 0, std::ptr::null(), 0)
 }
 
 /// Boot a Tegra234 Linux Image and an optional initramfs with the GPU enabled (`--gpu on`, the
-/// production silicon path).
+/// production silicon path), on one core.
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_orin(ram_mb: u32, k: *const u8, klen: usize, i: *const u8, ilen: usize) -> i32 {
-    if klen == 0 { return -1; }
-    let kernel = std::slice::from_raw_parts(k, klen);
-    let initrd = (ilen != 0).then(|| std::slice::from_raw_parts(i, ilen));
-    orin_boot(ram_mb, kernel, initrd, false, false)
+    sbc_boot_orin_with(ram_mb, 1, ORIN_GPU, 0.0, k, klen, i, ilen, std::ptr::null(), 0)
 }
 
 /// `sbc_boot_orin` with the GPU on NVIDIA's QT pre-silicon platform (`--gpu qt`: no PMU, no
 /// devfreq), for initramfs images built before the silicon path.
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_orin_qt(ram_mb: u32, k: *const u8, klen: usize, i: *const u8, ilen: usize) -> i32 {
-    if klen == 0 { return -1; }
-    let kernel = std::slice::from_raw_parts(k, klen);
-    let initrd = (ilen != 0).then(|| std::slice::from_raw_parts(i, ilen));
-    orin_boot(ram_mb, kernel, initrd, false, true)
+    sbc_boot_orin_with(ram_mb, 1, ORIN_GPU_QT, 0.0, k, klen, i, ilen, std::ptr::null(), 0)
 }
 
-fn orin_boot(ram_mb: u32, kernel: &[u8], initrd: Option<&[u8]>, display: bool, qt: bool) -> i32 {
-    let Ok(ram_bytes) = usize::try_from(u64::from(ram_mb) << 20) else { return -1 };
-    let Ok(mut m) = tegra234::Machine::new(ram_bytes, 1) else { return -1 };
-    if qt { m.enable_gpu_qt(); } else { m.enable_gpu(); }
-    if display { m.enable_display(); }
-    if tegra234::boot::boot_linux(&mut m, kernel, initrd, tegra234::boot::DEFAULT_CMDLINE).is_err() { return -1; }
-    ST.with(|s| *s.borrow_mut() = Some(State::new(Board::JetsonOrinNano(Box::new(m)), Some(0.0))));
+/// `sbc_boot_orin_with` flags, as the CLI's options: `--gpu on`
+const ORIN_GPU: u32 = 1;
+/// `--gpu qt`
+const ORIN_GPU_QT: u32 = 2;
+/// `--bpmp on`
+const ORIN_BPMP: u32 = 4;
+/// the simple framebuffer the rover demo draws in (`--vnc`)
+const ORIN_DISPLAY: u32 = 8;
+/// `--uart-driver tegra`
+const ORIN_TEGRA_UART: u32 = 16;
+/// `--usb-net local`: a USB Ethernet adapter (CDC-ECM) on sbc-net's virtual network
+const ORIN_USB_NET: u32 = 32;
+/// `--camera`: a USB webcam with its test pattern
+const ORIN_CAMERA: u32 = 64;
+/// `--usb-audio`: a USB sound card
+const ORIN_USB_AUDIO: u32 = 128;
+/// `--usb-drive`: a USB stick, the page's disk image (`sbc_disk_read`, writes kept in memory)
+const ORIN_USB_DRIVE: u32 = 256;
+
+/// A Jetson Orin Nano as the CLI builds it: `cores` (1..=6) taking turns on this thread (the
+/// CLI's `--threads single`), `flags` (`ORIN_*` above: 1 GPU, 2 GPU on the QT platform, 4 BPMP,
+/// 8 framebuffer, 16 Tegra UART driver, 32 USB Ethernet adapter, 64 webcam, 128 USB sound card,
+/// 256 USB drive of `drive_sectors` read from the page), the kernel Image, an optional initramfs
+/// and command line (empty: the board's default). Returns 0 on success.
+///
+/// # Safety
+/// The pointers are buffers of the lengths given.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sbc_boot_orin_with(ram_mb: u32, cores: u32, flags: u32, drive_sectors: f64, k: *const u8, klen: usize, i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
+    if klen == 0 { return -1; }
+    let cmdline = if clen > 0 { String::from_utf8_lossy(std::slice::from_raw_parts(c, clen)).into_owned() } else {
+        tegra234::boot::DEFAULT_CMDLINE.to_string()
+    };
+    let how = OrinBoot {
+        ram_mb, cores: cores as usize, flags, drive_sectors, cmdline,
+        kernel: std::slice::from_raw_parts(k, klen).to_vec(),
+        initrd: (ilen != 0).then(|| std::slice::from_raw_parts(i, ilen).to_vec()),
+    };
+    let Some(m) = orin_machine(&how) else { return -1 };
+    ST.with(|s| *s.borrow_mut() = Some(State::new(Board::JetsonOrinNano(Box::new(m), how), Some(0.0))));
     0
+}
+
+/// Build and boot the Orin `how` says (None: it cannot be).
+fn orin_machine(how: &OrinBoot) -> Option<tegra234::Machine> {
+    let flags = how.flags;
+    let ram_bytes = usize::try_from(u64::from(how.ram_mb) << 20).ok()?;
+    // (wasm32's allocations stop below 2 GiB: a bigger RAM would panic, not fail)
+    if ram_bytes > isize::MAX as usize { return None; }
+    let mut m = tegra234::Machine::with_uart_mode(ram_bytes, how.cores, flags & ORIN_TEGRA_UART != 0).ok()?;
+    if flags & ORIN_GPU_QT != 0 {
+        m.enable_gpu_qt();
+    } else if flags & ORIN_GPU != 0 {
+        m.enable_gpu();
+    } else if flags & ORIN_BPMP != 0 {
+        m.enable_bpmp();
+    }
+    if flags & ORIN_DISPLAY != 0 { m.enable_display(); }
+    if flags & ORIN_USB_DRIVE != 0 {
+        // (any size: a USB stick is not cut to an SD card's units)
+        let stored = how.drive_sectors.ceil() as u64;
+        if stored == 0 { return None; }
+        m.attach_usb_drive(Box::new(WebDisk { stored, sectors: stored, overlay: Default::default() }));
+    }
+    if flags & ORIN_CAMERA != 0 { m.attach_camera(emu_core::usb::Camera::new()); }
+    if flags & ORIN_USB_NET != 0 { m.connect_usb_network(false, false); }
+    if flags & ORIN_USB_AUDIO != 0 { m.attach_usb_audio(emu_core::usb::Audio::new()); }
+    tegra234::boot::boot_linux(&mut m, &how.kernel, how.initrd.as_deref(), &how.cmdline).ok()?;
+    Some(m)
+}
+
+/// Start a Jetson Orin Nano again the way it was started (after `reboot`).
+fn orin_restart(old: &mut tegra234::Machine, how: &mut OrinBoot) -> Option<Board> {
+    // (`set_jit(false)` keeps the JIT and sets `jit_off`: the caller's setting is both)
+    let jit = old.cpus.iter().any(|c| c.jit.is_some() && !c.jit_off);
+    // the old RAM goes first, so a reboot needs one guest RAM, not two (wasm32 memory stops at
+    // 4 GiB: a 2 GiB guest could not reboot); if the new machine fails, the board stops
+    old.free_ram();
+    let mut m = orin_machine(how)?;
+    m.set_jit(jit);
+    let how = std::mem::replace(how, OrinBoot { ram_mb: 0, cores: 0, flags: 0, drive_sectors: 0.0, kernel: Vec::new(), initrd: None, cmdline: String::new() });
+    Some(Board::JetsonOrinNano(Box::new(m), how))
 }
 
 /// ESP32-S31-Function-CoreBoard-1 (`esp32s31/examples/s31_linux.rs`): the mask ROM ELF and the
@@ -595,7 +677,7 @@ fn s31_run(m: &mut esp32s31::Machine, rx: &mut std::collections::VecDeque<u8>, b
 /// 9 the Raspberry Pi 3.
 #[no_mangle]
 pub extern "C" fn sbc_board() -> u32 {
-    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(..) => 4, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(_) => 8 }).unwrap_or(0)
+    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(..) => 4, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(..) => 8 }).unwrap_or(0)
 }
 
 /// Turn the Jetson Nano's shader JIT on (1) or off (0) (maxwell-shader/src/jit); returns whether
@@ -629,7 +711,26 @@ pub extern "C" fn sbc_shader_jit_check(seed: f64, cases: u32) -> u32 {
     r
 }
 
-/// The report of the last `sbc_shader_jit_check`: its address, and its length at `sbc_shader_jit_report_len`.
+/// A known-answer GPU compute launch (`maxwell::compute::check_launch`, the path CUDA takes on
+/// the Jetsons) in the browser build, twice, with the CPU's JIT discarding its code (the page
+/// frees every table slot) in between, as on an Orin: 0 if both ran and every result was right.
+/// What differed is at `sbc_shader_jit_report`. A panic (a host clock or thread wasm32 lacks),
+/// or a call to a freed slot, traps.
+#[no_mangle]
+pub extern "C" fn sbc_gpu_compute_check() -> u32 {
+    // (what an Orin's GPU sets up for the shader JIT, as booting one does)
+    let _gpu = tegra234::gpu::Gpu::default();
+    let mut cpu_jit = arm_a64::jit::Jit::with(1 << 20, 1);
+    let (r, text) = match maxwell::compute::check_launch(&mut || if let Some(j) = cpu_jit.as_mut() { j.flush() }) {
+        Ok(()) => (0, String::new()),
+        Err(e) => (1, e),
+    };
+    SHADER_JIT_REPORT.with(|s| *s.borrow_mut() = text);
+    r
+}
+
+/// The report of the last `sbc_shader_jit_check` or `sbc_gpu_compute_check`: its address, and
+/// its length at `sbc_shader_jit_report_len`.
 #[no_mangle]
 pub extern "C" fn sbc_shader_jit_report() -> *const u8 {
     SHADER_JIT_REPORT.with(|s| s.borrow().as_ptr())
@@ -731,7 +832,7 @@ pub extern "C" fn sbc_jit(on: u32) -> u32 {
         Board::OrangePiOne(m, _) => { m.set_jit(on != 0); m.jit_enabled() as u32 }
         Board::OrangePiRv(m, ..) => { m.set_jit(on != 0); m.jit_enabled() as u32 }
         Board::OrangePi5(m, _) => if on != 0 { m.enable_jit() as u32 } else { for c in &mut m.cpus { c.jit = None; } 0 },
-        Board::JetsonOrinNano(m) => m.set_jit(on != 0) as u32,
+        Board::JetsonOrinNano(m, _) => m.set_jit(on != 0) as u32,
         Board::JetsonNano(m, ..) => if on != 0 { m.enable_jit() as u32 } else { for c in &mut m.cpus { c.jit = None; } 0 },
         Board::Esp32S31(m, _) => { for c in &mut m.cores { c.blocks.jit_on = on != 0 && riscv_rv32::jit::AVAILABLE; } (on != 0 && riscv_rv32::jit::AVAILABLE) as u32 }
     }).unwrap_or(0)
@@ -760,7 +861,7 @@ pub extern "C" fn sbc_jit_hot(n: u32) {
         Board::OrangePiOne(m, _) => for c in &mut m.cpus { c.jit_set_hot(n) },
         Board::OrangePiRv(m, ..) => m.set_jit_hot(n),
         Board::OrangePi5(m, _) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
-        Board::JetsonOrinNano(m) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
+        Board::JetsonOrinNano(m, _) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
         Board::JetsonNano(m, ..) => for c in &mut m.cpus { if let Some(j) = c.jit.as_deref_mut() { j.hot = n.max(1); } },
         Board::Esp32S31(m, _) => for c in &mut m.cores { c.blocks.jit_hot = n.clamp(1, u16::MAX as u32) as u16; },
     });
@@ -796,7 +897,7 @@ pub extern "C" fn sbc_jit_blocks() -> f64 {
         Board::OrangePiOne(m, _) => m.cpus.iter().filter_map(|c| c.jit_stats()).map(|(c, _, _)| c as f64).sum(),
         Board::OrangePiRv(m, ..) => m.jit_compiled() as f64,
         Board::OrangePi5(m, _) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
-        Board::JetsonOrinNano(m) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
+        Board::JetsonOrinNano(m, _) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
         Board::JetsonNano(m, ..) => m.cpus.iter().filter_map(|c| c.jit.as_ref()).map(|j| j.compiled as f64).sum(),
         Board::Esp32S31(m, _) => m.cores.iter().map(|c| c.blocks.compiled as f64).sum(),
     }).unwrap_or(0.0)
@@ -898,10 +999,14 @@ pub extern "C" fn sbc_run(budget: f64, wall_ns: f64) -> i32 {
                         Board::OrangePiRv(old, fw, how) => opirv_restart(old, fw, how),
                         Board::OrangePi5(old, how) => opi5_restart(old, how),
                         Board::JetsonNano(old, how, unix) => nano_restart(old, how, *unix),
-                        Board::JetsonOrinNano(_) | Board::Esp32S31(..) => None,
+                        Board::JetsonOrinNano(old, how) => orin_restart(old, how),
+                        Board::Esp32S31(..) => None,
                     };
                     match restarted {
-                        Some(m) => s.m = m,
+                        // return here: `end` counts the old machine's instructions, the new
+                        // one's start at 0 (it would run on until it passed the old count); its
+                        // time starts at 0 too, so the wall clock counts from now
+                        Some(m) => { s.m = m; s.wall_offset = Some(s.m.now() as f64 - wall_ns); break 0; }
                         None => { s.stop = Some(Stop::Reset); break 2; }
                     }
                 }
@@ -964,13 +1069,17 @@ fn opi5_restart(old: &rk3588::Machine, how: &mut Opi5Boot) -> Option<Board> {
 }
 
 /// Start a Jetson Nano again from what it was booted with (after `reboot`).
-fn nano_restart(old: &tegra210::Machine, how: &mut DirectBoot, unix: f64) -> Option<Board> {
-    // (the page's wall clock goes on: the new machine's time catches up with it, so the clock
-    // counts from the same start)
-    let mut m = nano_machine(old.soc.ram.len(), unix)?;
+fn nano_restart(old: &mut tegra210::Machine, how: &mut DirectBoot, unix: f64) -> Option<Board> {
+    // (`sbc_run` restarts the wall clock with the new machine: its clock starts where the old
+    // one's is now)
+    let unix = unix + old.now() as f64 / 1e9;
+    // the old RAM goes first, as the Orin's (`orin_restart`); the old machine still renders
+    // (its display reads RAM through bounds checks) if the new one fails and the board stops
+    let ram = std::mem::take(&mut old.soc.ram).len();
+    let mut m = nano_machine(ram, unix)?;
     let (kernel, dtb, initrd, cmdline) = std::mem::take(how);
     tegra210::boot::boot_linux(&mut m, &kernel, &dtb, initrd.as_deref(), &cmdline).ok()?;
-    if old.cpus.iter().any(|c| c.jit.is_some()) { m.enable_jit(); }
+    if old.cpus.iter().any(|c| c.jit.is_some() && !c.jit_off) { m.enable_jit(); }
     Some(Board::JetsonNano(Box::new(m), (kernel, dtb, initrd, cmdline), unix))
 }
 
@@ -1017,7 +1126,7 @@ pub extern "C" fn sbc_uart_in(b: u32) {
         Board::OrangePiOne(m, _) => { m.serial_input(b as u8); }
         Board::OrangePiRv(m, ..) => { m.serial_input(b as u8); }
         Board::OrangePi5(m, _) => { m.serial_input(b as u8); }
-        Board::JetsonOrinNano(m) => { m.serial_input(b as u8); }
+        Board::JetsonOrinNano(m, _) => { m.serial_input(b as u8); }
         Board::JetsonNano(m, ..) => { m.serial_input(b as u8); }
         Board::Esp32S31(_, rx) => rx.push_back(b as u8),
     });
@@ -1032,7 +1141,7 @@ pub extern "C" fn sbc_uart_room() -> i32 {
         Board::OrangePiOne(m, _) => m.soc.uart.rx_room() as i32,
         Board::OrangePiRv(m, ..) => m.soc.uart.rx_room() as i32,
         Board::OrangePi5(m, _) => m.soc.uart.rx_room() as i32,
-        Board::JetsonOrinNano(m) => m.serial_room() as i32,
+        Board::JetsonOrinNano(m, _) => m.serial_room() as i32,
         Board::JetsonNano(m, ..) => m.soc.uart.rx_room() as i32,
         Board::Esp32S31(_, rx) => (rx.len() < 64) as i32,
     }).unwrap_or(0)
@@ -1049,7 +1158,7 @@ pub extern "C" fn sbc_uart_take() -> usize {
             Board::OrangePiOne(m, _) => m.take_serial_output(),
             Board::OrangePiRv(m, ..) => m.take_serial_output(),
             Board::OrangePi5(m, _) => std::mem::take(&mut m.soc.uart.out),
-            Board::JetsonOrinNano(m) => m.take_serial_output(),
+            Board::JetsonOrinNano(m, _) => m.take_serial_output(),
             Board::JetsonNano(m, ..) => std::mem::take(&mut m.soc.uart.out),
             Board::Esp32S31(m, _) => std::mem::take(&mut m.console.uart0),
         };
@@ -1070,7 +1179,7 @@ pub extern "C" fn sbc_fb_render() -> *const u8 {
             Board::OrangePiOne(m, _) => m.soc.render(&mut s.fb),
             Board::OrangePiRv(m, ..) => m.soc.render(&mut s.fb),
             Board::OrangePi5(m, _) => m.soc.render(&mut s.fb),
-            Board::JetsonOrinNano(m) => m.render(&mut s.fb),
+            Board::JetsonOrinNano(m, _) => m.render(&mut s.fb),
             Board::JetsonNano(m, ..) => m.render(&mut s.fb),
             Board::Esp32S31(..) => None,
         };
@@ -1110,7 +1219,7 @@ pub extern "C" fn sbc_stop_pc() -> f64 {
             Board::OrangePiOne(m, _) => m.cpus[m.last_stop_core].r[15] as f64,
             Board::OrangePiRv(m, ..) => m.harts.iter().map(|h| h.pc).next().unwrap_or(0) as f64,
             Board::OrangePi5(m, _) => m.cpu().pc as f64,
-            Board::JetsonOrinNano(m) => m.cpus[m.current_core()].pc as f64,
+            Board::JetsonOrinNano(m, _) => m.cpus[m.current_core()].pc as f64,
             Board::JetsonNano(m, ..) => m.cpu().pc as f64,
             Board::Esp32S31(m, _) => m.cores[0].pc as f64,
         },

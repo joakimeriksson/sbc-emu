@@ -105,6 +105,13 @@ const BOARDS = {
     stop: true,
     try: ['gpu-demo cubes', 'gpu-demo planet', 'gpu-demo swarm', 'gpu-demo fur', 'gpu-demo tunnel', 'gpu-demo shadow', 'gpu-demo', 'dmesg | grep -i nouveau'],
   },
+  'jetson-orin-nano': {
+    name: 'Jetson Orin Nano 4GB', os: 'jetson-orin-nano', ramMb: 512,
+    lede: 'Alpine Linux’s kernel and a BusyBox shell, booting from scratch on an emulated NVIDIA Tegra234: six 64-bit Cortex-A78AE cores, translated to WebAssembly as they run, with a USB Ethernet adapter and a USB webcam plugged into its xHCI controller. Nothing runs on a server.',
+    note: 'Downloads 27 MB (the emulator, Alpine’s kernel and a small initramfs) and boots Linux on six cores, in about 10 seconds on a fast computer.',
+    tm: 'NVIDIA, Jetson and Tegra are trademarks of NVIDIA Corporation. sbc-emu is not affiliated with NVIDIA, and none of its firmware or drivers are downloaded.',
+    try: ['uname -a', 'cat /proc/device-tree/model; echo', 'grep -c processor /proc/cpuinfo', 'cat /proc/cpuinfo | head -12', 'cat /sys/bus/usb/devices/*/product', 'ip link set eth0 up; udhcpc -i eth0 -n -q', 'ping -c 3 10.0.2.2', 'cat /proc/interrupts', 'free -m', 'dmesg | tail -15'],
+  },
   'jetson-orin-nano-gpu': {
     name: 'Jetson Orin Nano 4GB', title: 'Jetson Orin Nano rover demo', os: 'jetson-orin-nano-gpu',
     ramMb: 256, screen: true, screenFirst: true, stop: true,

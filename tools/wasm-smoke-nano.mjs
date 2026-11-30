@@ -106,11 +106,15 @@ const steps = process.env.SBC_GPU ? [
   ['jetson-nano#', 'printf "REBOOT_%s\\n" OK\r'],
   ['REBOOT_OK', null],
 ];
-let uart = '', seen = 0, since = 0, step = 0, pending = [], lastProgress = 0;
+let uart = '', seen = 0, since = 0, step = 0, pending = [], lastProgress = 0, longest = { insns: 0, ms: 0 };
 const marks = [];
 while (performance.now() - t0 < secs * 1000 && step < steps.length) {
   while (pending.length && ex.sbc_uart_room()) ex.sbc_uart_in(pending.shift());
+  const before = ex.sbc_insns(), started = performance.now();
   const r = ex.sbc_run(2_000_000, wall());
+  // (a reboot starts the count again: one call must not run the new machine up to the old count)
+  const ran = ex.sbc_insns() >= before ? ex.sbc_insns() - before : ex.sbc_insns();
+  if (ran > longest.insns) longest = { insns: ran, ms: performance.now() - started };
   const n = ex.sbc_uart_take();
   if (n) { const s = new TextDecoder().decode(mem().slice(ex.sbc_uart_ptr() >>> 0, (ex.sbc_uart_ptr() >>> 0) + n)); uart += s; process.stdout.write(s); }
   const [want, send] = steps[step];
@@ -133,8 +137,10 @@ while (performance.now() - t0 < secs * 1000 && step < steps.length) {
 }
 const p = ex.sbc_fb_render() >>> 0;
 console.log(`\nscreen ${p ? `${ex.sbc_fb_w()} x ${ex.sbc_fb_h()}` : 'off'}`);
-const ok = step === steps.length && p !== 0 && !dull && ex.sbc_fb_w() === 1280;
+// (the cores take turns in rounds: a call may end a little past its budget, never far)
+const ok = step === steps.length && p !== 0 && !dull && ex.sbc_fb_w() === 1280 && longest.insns <= 8_000_000;
 const el = (performance.now() - t0) / 1000;
 console.log(`\n--- ${ok ? 'PASS' : 'INCOMPLETE'}: wall ${el.toFixed(1)} s, ${(ex.sbc_insns() / 1e9).toFixed(2)} G insns (${(ex.sbc_insns() / el / 1e6).toFixed(0)} MIPS), ${ex.sbc_jit_blocks()} blocks compiled`);
 for (const m of marks) console.log('  ' + m);
+console.log(`  longest sbc_run(2000000): ${longest.insns} insns, ${longest.ms.toFixed(0)} ms${longest.insns > 8_000_000 ? ' (TOO MANY)' : ''}`);
 process.exit(ok ? 0 : 1);

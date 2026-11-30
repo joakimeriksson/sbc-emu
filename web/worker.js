@@ -1,5 +1,5 @@
 // Runs the emulator off the main thread.
-// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'orangepi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
+// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'orangepi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
 //      {type:'start', os:'sd-file', file, ramMb} (a Raspberry Pi SD image the visitor chose: .img, .img.xz, .img.gz),
 //      {type:'start', os:'pi3-busybox'|'pi3-raspios'|'pi3-sd-file', model, file, ramMb} (a Raspberry Pi 3: model 0 3B+,
 //      1 3B, 2 3A+, 3 Zero 2 W; ramMb 0 = the model's),
@@ -311,6 +311,22 @@ async function start(os, ramMb, jit, file, model = 0) {
       .map(([f, gz]) => fetchBytes(`assets/orangepi5/${f}`, gz)));
     if (ex.sbc_boot_opi5(ramMb, copyIn(kernel), kernel.length, copyIn(initrd), initrd.length, 0, 0) !== 0) throw new Error('boot setup failed');
     if (jit) ex.sbc_jit(1);
+    frameEvery = 100;
+    postMessage({ type: 'status', text: 'booting…' });
+    loop();
+    return;
+  }
+  if (os === 'jetson-orin-nano') {
+    // NVIDIA Jetson Orin Nano 4GB (Tegra234, six Cortex-A78AEs taking turns on this thread): Alpine's
+    // arm64 kernel with the emulator's device tree and an Alpine/BusyBox initramfs
+    // (scripts/jetson-nano-fixture.sh orin), shell on the SBSA UART; a USB Ethernet adapter on the
+    // virtual network and a USB webcam, as the CLI's --usb-net local --camera
+    postMessage({ type: 'status', text: 'loading the Alpine kernel and initramfs…' });
+    const [kernel, initrd] = await Promise.all(['vmlinuz', 'initramfs.cpio.gz']
+      .map((f) => fetchBytes(`assets/jetson-orin-nano-4gb/${f}`, false)));
+    const USB_NET = 32, CAMERA = 64;
+    if (ex.sbc_boot_orin_with(ramMb, 6, USB_NET | CAMERA, 0, copyIn(kernel), kernel.length, copyIn(initrd), initrd.length, 0, 0) !== 0) throw new Error('boot setup failed');
+    ex.sbc_jit(jit ? 1 : 0);
     frameEvery = 100;
     postMessage({ type: 'status', text: 'booting…' });
     loop();

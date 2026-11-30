@@ -27,6 +27,56 @@ on one host thread or one each ([below](#speed)). The scripted check expects six
 It checks an architectural timer interrupt and a GIC IPI on every core, then
 offlines and onlines CPU 5.
 
+The initramfs also has Alpine's modules for the USB host and the devices the emulator plugs in
+(xHCI, USB storage, `cdc_ether` with `af_packet` for DHCP, `uvcvideo`, `snd-usb-audio`,
+`cdc-acm`); its init loads them when the board has USB (`--usb-drive`, `--usb-net`, `--camera`,
+`--usb-audio`, `--usb-serial`). `scripts/jetson-orin-nano-usb.txt` and
+`scripts/jetson-orin-nano-usb-net.txt` (a DHCP lease and pings over `--usb-net local`) run on it.
+A fixture built before these modules has none: build it again.
+
+## In the browser
+
+`board.html?b=jetson-orin-nano` boots the Alpine fixture on six cores taking turns on the
+page's worker thread (the CLI's `--threads single`), with 512 MiB of RAM, a USB Ethernet adapter
+on the virtual network (DHCP and ping, no NAT) and a USB webcam; `reboot` starts it again as the
+CLI does. `board.html?b=jetson-orin-nano-gpu` is the rover demo ([below](#vnc-copy-engine-demo)).
+`tools/wasm-build.sh` stages both from `cache/jetson-orin-nano`. Neither is on the public site
+yet (`tools/site-build.sh` does not build the Orin's fixtures).
+
+```sh
+sh scripts/jetson-nano-fixture.sh cache/jetson-orin-nano orin
+sh demos/orin-copy/build.sh
+tools/wasm-build.sh
+sh tests/gpu/orin/wasm-check.sh            # add a number of seconds to soak the shell page
+python3 -m http.server -d web 8791         # http://127.0.0.1:8791/board.html?b=jetson-orin-nano
+```
+
+`tests/gpu/orin/wasm-check.sh` runs what the fixtures present allow, in Node with the site's
+worker and JIT: a GPU compute launch (no fixture needed; CI runs it), the rover demo, the shell
+page (boot, six cores, USB webcam, DHCP and ping, a reboot), the shell, USB and USB network boot
+scripts, and, with the NVIDIA fixture, the GPU ioctl, CUDA and EGL/GLES tests. A soak keeps every
+core busy (shell loops, `dd | md5sum`, process churn) and asks for a heartbeat every few seconds;
+it fails on a stall or on memory that keeps growing. `tests/gpu/orin/wasm-linux.mjs` runs any
+native boot script in WebAssembly; the machine is set as with the CLI's options
+(`SBC_ORIN_GPU=on|qt|off`, `SBC_ORIN_CORES`, `SBC_ORIN_RAM_MB`,
+`SBC_ORIN_DEVICES=bpmp,tegra-uart,usb-net,camera,usb-audio,drive=IMAGE`, `SBC_ORIN_APPEND`), and
+`SBC_WASM_LOG` keeps the console.
+
+Measured on the 18-core M5 Max with two other emulators running (load around 6): the shell page
+boots in 8 to 10 s; the boot scripts take 5 to 10 s each, the CUDA test 13 s and EGL 12 s of host
+time.
+
+Limits in the browser:
+
+- RAM: wasm32 allocations stop below 2 GiB, so the guest gets at most 2047 MiB
+  (`sbc_boot_orin_with` refuses more). A reboot frees the old machine's RAM before it builds
+  the new one, so it works at that size too. The GL suites (`tests/gpu/run-orin-gl.sh`) do not fit: Mesa and LLVM, the reference
+  renderer they compare against, make the initramfs 1.3 GB unpacked. TensorRT is not tried
+  (its initramfs is 400 MB uncompressed and the build runs for hours).
+- One thread: `--threads multi` has no browser equivalent.
+- Devices with a host side are not offered: NAT, the USB serial port, the device-mode port, the
+  rover UART, `--camera-source`.
+
 ## Speed
 
 `--threads single|multi` chooses how the six cores run. `single` (the default, and the only
@@ -78,7 +128,8 @@ power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
   The JetPack kernel builds that driver in, together with USB storage and ext4.
 - **Not modelled:** NVIDIA's XUSB firmware and the host side of the pad controller (the
   device-mode port has [its own section](#usb-device-mode-port-a-pc-on-the-usb-c-cable)).
-  The webcam needs the `uvcvideo` module from the kernel's module package.
+  The webcam needs the `uvcvideo` module: the Alpine fixture has it, a JetPack kernel takes it
+  from its module package.
 
 ```sh
 printf SBC_EMU_USB_DRIVE > /tmp/usb.img && truncate -s 64m /tmp/usb.img
@@ -606,7 +657,8 @@ python3 -m http.server -d web 8791
 The Node test runs the site worker with the AArch64 JIT and checks the rover's
 motion in the 640 × 360 RGBA frames it sends to the page. With the NVIDIA
 fixture prepared, run `SBC_ORIN_WASM=1 sh tests/gpu/run-orin-ioctl.sh` to
-boot Linux and run the same GPU tests in WebAssembly.
+boot Linux and run the same GPU tests in WebAssembly ([in the browser](#in-the-browser) has
+the rest).
 
 ### Driver binding
 
@@ -665,7 +717,7 @@ context creation, device allocation, a known-value host/device round trip,
 and a PTX kernel whose result is read back. NVIDIA's JIT compiler emits SM87
 instructions, and the driver submits an inline QMD and waits on its semaphore.
 Set `SBC_ORIN_WASM=1` when running the CUDA test to verify the same workload
-with the WebAssembly emulator. CUDA uses the Ampere copy engine for transfers and constant fills and the
+with the WebAssembly emulator (the probe and the vector add, every line the native run checks). CUDA uses the Ampere copy engine for transfers and constant fills and the
 compute class for inline uploads. The upload implementation is shared with
 Tegra210. The fixture downloads pinned packages locally. The Tegra DRM driver creates a
 render node using the Host1x/VIC discovery path, and the stock fuse driver
@@ -761,7 +813,7 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 | Memory and submission | A Linux guest submits a copy across GPU page boundaries and verifies the result, completion semaphore and Host1x-backed Linux sync-file fence. GPU fault interrupts and recovery remain pending. |
 | Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). FP16 and tensor-core kernels are untested. |
 | Graphics | The stock driver submits clipped, masked and layered C797 color clears and masked block-linear depth/stencil clears. NVIDIA's stock EGL and OpenGL ES stack creates a context, clears a pbuffer and reads it back, with its MME macros executed. Draw calls run Ampere vertex and fragment shaders: the GLES 2 suite passes 23 of 25 scenes and the GLES 3 suite 31 of 49 (`tests/gpu/run-orin-gl.sh gles2test gltest`); the GLES 3.2 suite hangs after `compute_ssbo`. |
-| Browser | The site worker runs the standalone rover copy demo. The stock-driver copy, compute, clear and Host1x fence tests and the full CUDA fixture also pass in the WebAssembly build. |
+| Browser | The site worker runs the standalone rover copy demo and an Alpine shell (six cores, USB Ethernet and webcam). The stock-driver copy, compute, clear and Host1x fence tests, the full CUDA fixture (probe and vector add) and the EGL/GLES probe and triangle also pass in the WebAssembly build (`tests/gpu/orin/wasm-check.sh`). The GL suites do not fit in a wasm32 guest's RAM. |
 
 ### Known not to work
 
