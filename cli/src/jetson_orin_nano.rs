@@ -220,6 +220,16 @@ fn execute(args: &[String]) -> Result<(), String> {
     if usb_device && crate::arg(args, "--bpmp") == Some("off") {
         return Err("--usb-device needs BPMP (its clocks, reset and power domains)".into());
     }
+    // Bound once for the whole run, as the --hostfwd ports: each machine (a guest reboot builds a
+    // new one while the old one still exists) gets a clone.
+    let device_forwards = device_forwards
+        .into_iter()
+        .map(|(host, guest)| {
+            let listener = std::net::TcpListener::bind(host).map_err(|e| format!("--usb-device-fwd {host}: {e}"))?;
+            eprintln!("[{TAG}] forwarding {host} -> 192.168.55.1:{guest} over the USB device port");
+            Ok((listener, guest))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut device_serial = DeviceSerial::open(device_serial)?;
     let ram = serial_board::ram_bytes(args, 4096)?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
@@ -294,13 +304,9 @@ fn execute(args: &[String]) -> Result<(), String> {
             }
             if usb_device {
                 machine.attach_usb_device_pc(std::env::var_os("SBC_NET_LOG").is_some());
-                for &(host, guest) in &device_forwards {
-                    match machine.forward_usb_device_tcp(host, guest) {
-                        Ok(()) if !announced.get() => eprintln!("[{TAG}] forwarding {host} -> 192.168.55.1:{guest} over the USB device port"),
-                        Ok(()) => {}
-                        Err(e) if announced.get() => eprintln!("[{TAG}] --usb-device-fwd after the reboot: {e}"),
-                        Err(e) => return Err(format!("--usb-device-fwd: {e}")),
-                    }
+                for (listener, guest) in &device_forwards {
+                    let listener = listener.try_clone().map_err(|e| format!("--usb-device-fwd: {e}"))?;
+                    machine.forward_usb_device_tcp(listener, *guest).map_err(|e| format!("--usb-device-fwd: {e}"))?;
                 }
             }
             machine.multi = multi;

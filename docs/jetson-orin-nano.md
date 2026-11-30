@@ -370,7 +370,9 @@ disk), and its runtime script serves DHCP on the bridge. On the robot you reach 
 - `--usb-device-fwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT` (repeatable, QEMU's syntax)
   forwards a host TCP port to the board's 192.168.55.1 over the cable, once the PC has its
   DHCP lease. `--usb-device-fwd tcp::12222-:22` makes `ssh -p 12222 jetson@127.0.0.1` reach the
-  board's SSH server through its USB gadget.
+  board's SSH server through its USB gadget. The port is bound once for the whole run, so it
+  keeps working after the guest reboots (`scripts/jetson-orin-nano-usb-device-reboot.sh` checks
+  this).
 - `--usb-device-serial HOST:PORT` listens for a terminal on the gadget's serial port (the
   board's `/dev/ttyGS0`, where JetPack runs a login): `nc 127.0.0.1 PORT` is the PC's
   `/dev/ttyACM0`. One client at a time. The PC reads the port only while a client is
@@ -391,7 +393,9 @@ The model (`tegra234/src/xudc.rs`, `tegra234/src/usb_pc.rs`):
   SPI 166), as `drivers/usb/gadget/udc/tegra-xudc.c` programs it: its event ring of two
   segments, endpoint contexts in memory, a transfer ring per endpoint, the doorbell, endpoint
   halt and pause, the port's status and change bits. SETUP packets reach the driver as
-  setup-packet events.
+  setup-packet events. A full event ring holds the controller up, as a transfer completes only
+  with its event written: while events wait for room, no transfer or SETUP packet is taken
+  (the endpoints NAK) and a port status change already waiting is not queued again.
 - **The pad controller** (`0x03520000`, AO `0x03540000`): registers that keep what is written,
   tracking calibration done at once. Its VBUS override is the cable's VBUS for the controller.
   BPMP provides the USB clocks, the pad controller's reset and the XUSBA/XUSBB power domains;
@@ -689,7 +693,9 @@ executed; the falcons are modelled at the level of the protocols nvgpu speaks wi
   RTOS reads the command line (the super surface's GPU address and the PMU's instance block)
   and posts its INIT message in the super surface's message queue (SWGEN0, PMU interrupt
   vector 152). Commands are RPCs in the super surface's frame-buffer queues; each is answered in
-  place with a response message. Units: ACR (WPR region, bootstrapping FECS and GPCCS from the
+  place with a response message. The message queue has 16 elements: while the driver leaves it
+  full, the RTOS blocks on its next reply and takes no further command (the command queue's tail
+  stays) until the driver frees elements. Units: ACR (WPR region, bootstrapping FECS and GPCCS from the
   WPR), PERFMON (init and its INIT event, start/stop, the load query), PG_LOADING and PG (ELPG
   pre-init/init/post-init, the FECS register-list buffer, thresholds, sub-features, allow and
   disallow with its asynchronous acknowledgement, statistics, adaptive ELPG). The PMU's hardware

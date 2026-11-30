@@ -1,0 +1,22 @@
+# --usb-device-fwd across a guest reboot on a full JetPack 6 image (docs/jetson-orin-nano.md, "USB
+# device-mode port"). Run it with scripts/jetson-orin-nano-usb-device-reboot.sh, which forwards a
+# host port to the board's 192.168.55.1:7777 and keeps connecting to it from the host. Before and
+# after a `reboot -f`, the board answers one connection on port 7777 (USBFWD_ONE, then
+# USBFWD_TWO) once the PC has its DHCP lease; each SERVED line needs the host's connection to have
+# come through the forward.
+wait-serial login:
+serial jetson\r
+wait-serial Password:
+serial jetson\r
+wait-serial $ 
+serial for i in $(seq 120); do grep -q 192.168.55.100 /run/l4t-usb-devmode-dhcpd.leases 2>/dev/null && break; sleep 1; done; (while true; do echo USBFWD_ONE | nc -N -l 7777 && touch /tmp/usbfwd-served; done) >/dev/null 2>&1 & for i in $(seq 300); do [ -e /tmp/usbfwd-served ] && break; sleep 1; done; [ -e /tmp/usbfwd-served ] && echo "SERVED_" "ONE"\r
+wait-serial SERVED_ ONE
+serial echo jetson | sudo -S reboot -f\r
+wait-serial login:
+serial jetson\r
+wait-serial Password:
+serial jetson\r
+wait-serial $ 
+serial for i in $(seq 120); do grep -q 192.168.55.100 /run/l4t-usb-devmode-dhcpd.leases 2>/dev/null && break; sleep 1; done; rm -f /tmp/usbfwd-served; (while true; do echo USBFWD_TWO | nc -N -l 7777 && touch /tmp/usbfwd-served; done) >/dev/null 2>&1 & for i in $(seq 300); do [ -e /tmp/usbfwd-served ] && break; sleep 1; done; [ -e /tmp/usbfwd-served ] && echo "SERVED_" "TWO"\r
+wait-serial SERVED_ TWO
+quit
