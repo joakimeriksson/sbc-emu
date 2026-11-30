@@ -355,6 +355,13 @@ instruction: operands read first, uniform signals, the add and then the mul ALU'
 conditions and 16-bit packing), flag pushes and updates, result signals, and the one-instruction
 delay of SFU results (to r4) and of `ldvary`'s C coefficient (to r5).
 
+**Hosts.** The JIT runs on 64-bit ARM hosts (macOS, Linux) and in the browser build. On x86-64
+hosts there is no JIT (`simd_jit::available()` is false) and the QPU runs on the interpreter;
+the texturing fast path, the half conversions and the other changes in this section apply there
+too. On an Intel i9-12900F the replays' render jobs (one thread) took 29–35% less time with them
+in texture-bound scenes (effect2d, texture, desktop) and 5% less in phong, with the same memory
+hashes. Every other timing in this section is from Apple silicon (M5 Max).
+
 - **State.** The block works on the thread's registers as one array (rf0..63, r0..r5, the
   MULTOP carry: `qpu::Regs`) and on flags A and B. Uniforms the block reads (`ldunif`,
   `ldunifrf`, `wrtmuc`, TLBU/TMUAU writes) are fetched before it runs, as are its varyings
@@ -371,7 +378,8 @@ delay of SFU results (to r4) and of `ldvary`'s C coefficient (to r5).
   operations. A block starts only where nothing is pending (branch or thread-end delay slots,
   delayed writes).
 - Blocks are compiled once per run of instruction words (a cache shared by all render workers
-  and jobs) and found per worker through the instruction cache. Half conversions are made of
+  and jobs, looked up under a read lock so the workers do not wait for each other) and found
+  per worker through the instruction cache. Half conversions are made of
   integer operations and one float addition, so they need no per-lane helper call.
 
 `SBC_V3D_JIT=0` turns it off; `SBC_V3D_JIT_STATS=1` counts block runs by what ended them (shown
@@ -382,9 +390,17 @@ instructions a block.
 takes, a third ending with a branch and its delay slots, many with a thread switch) on random
 registers, flags, VPM and TMU queues, through the interpreter, through the block's IR (`eval`)
 and through its native code, and compares registers, flags, uniform pointer, TMU, VPM, delayed
-writes, thread-switch and branch state, and every TMU and TLB access in order;
-`node tools/wasm-v3d-jit-check.mjs` does the same in the browser build (and the crate's own
-random blocks). The replays of all twelve captures give the same memory hashes with the JIT on
+writes, thread-switch and branch state, and every TMU and TLB access in order. It also runs
+3,000 random whole programs (`jit_check::check_programs`: 4–63 instructions, 12% of them
+branches of every kind, with and without uniform reloads, so loops; random multisample flags
+and TMU queue depths) with and without the JIT, in up to four runs each with random instruction
+budgets, and compares the same after every run: blocks are entered at branch targets and after
+other blocks, programs are cut off and resumed in the middle, and they stop on barriers and
+faults. `tmu::tests` compares the RGBA8 fast path with the general path on random textures,
+samplers and coordinates (huge, NaN and infinite ones too).
+`node tools/wasm-v3d-jit-check.mjs` runs the blocks and a quarter as many programs in the
+browser build (and the crate's own random blocks; there, as WebAssembly leaves the payload of a
+NaN made by float arithmetic to the host, any NaN equals any NaN). The replays of all twelve captures give the same memory hashes with the JIT on
 and off, and as before these changes. The GL and Vulkan scenes (`tests/gpu/gltest.c`,
 `vktest.c`) give byte-identical images with the JIT on and off and on 1 and 16 threads, and so
 do the scenes under the Ubuntu snap's Mesa 25.2 (`tests/gpu/run-snap-mesa.sh`); `atlas_pbo`
@@ -457,6 +473,13 @@ again for each job; on one thread that costs little); load average 8–20 from o
 | loop | `fragment-steps=5:fragment-uniform=false:vertex-steps=5` | 22 fps | 31 fps | 123 fps | 193 fps |
 | loop | `fragment-steps=5:fragment-uniform=true:vertex-steps=5` | 15 fps | 22 fps | 93 fps | 159 fps |
 | **Score** |  | **18** | **21** | **98** | **132** |
+
+Not all of the 16-thread gain from 98 to 132 is the JIT's: the host's load (from other work)
+differed between the runs. Two more runs of the same build, the JIT-off one on a quieter host
+than the JIT-on one, scored 123 (off) and 133 (on). The JIT itself is worth somewhere between
+those two pairs, 123 → 133 and 98 → 132; scenes that are mostly
+shader code gain clearly in both (phong 131 → 158 fps, cel 124 → 161, conditionals with 5
+fragment steps 135 → 189, function medium 138 → 178).
 
 In the browser build (`tools/wasm-gpu-bench.mjs`, Node 26, 1024×768, one thread, `SBC_V3D_JIT=0`
 and 1): kmscube 45 / 44 fps (vsync-bound), the horse (build) 39 / 44 fps, Phong 15 / 24 fps,
