@@ -6,7 +6,7 @@
 //! any more, the topmost token is popped and its lanes go on.
 
 use crate::fp;
-use crate::host::{Handle, Host, IpaOp, SurfOp, TexOp};
+use crate::host::{Handle, Host, IpaOp, SurfOp, TexOp, Window};
 use crate::isa::*;
 use crate::program::Program;
 
@@ -73,7 +73,14 @@ pub struct Lanes<const N: usize> {
     written: usize,
     /// What the JIT's blocks read (kept to reuse its memory).
     pub(crate) frame: crate::jit::Frame,
+    /// The fuel `run` had when the program started (SM70's clock counts from it); 0: not yet.
+    fuel_origin: u64,
 }
+
+/// Local addresses are 24 bits; the top `LOCAL_TOP` bytes of that window are memory of their own
+/// beyond the program's (NVIDIA's compiler spills there around the code it adds for
+/// MEMBAR.SYS: `STL.64 [0xfffdf8], R2`).
+const LOCAL_TOP: usize = 0x400;
 
 /// All N lanes.
 pub const fn all<const N: usize>() -> u32 {
@@ -116,6 +123,7 @@ impl<const N: usize> Lanes<N> {
             sam: Vec::new(),
             written: 0,
             frame: Default::default(),
+            fuel_origin: 0,
         }
     }
 
@@ -125,7 +133,7 @@ impl<const N: usize> Lanes<N> {
         if bytes != self.local_size {
             self.local_size = bytes;
             self.local.clear();
-            self.local.resize(bytes * N, 0);
+            self.local.resize((bytes + LOCAL_TOP) * N, 0);
         }
     }
 
@@ -153,6 +161,22 @@ impl<const N: usize> Lanes<N> {
         self.killed = 0;
         self.stack.clear();
         self.sam.clear();
+        self.fuel_origin = 0;
+    }
+
+    /// Where lane `lane`'s local bytes `addr..addr + n` are in `local`: the program's local
+    /// memory, or the top of the 24-bit window (`LOCAL_TOP`).
+    fn local_at(&self, lane: usize, addr: u32, n: usize) -> Option<usize> {
+        let at = (addr & 0xff_ffff) as usize;
+        let top = 0x100_0000 - LOCAL_TOP;
+        let at = if at.checked_add(n)? <= self.local_size {
+            at
+        } else if at >= top && at + n <= 0x100_0000 {
+            self.local_size + (at - top)
+        } else {
+            return None;
+        };
+        Some(lane * (self.local_size + LOCAL_TOP) + at)
     }
 
     /// Lanes that executed KIL.
@@ -485,6 +509,24 @@ fn bools<const N: usize>(m: u32, float: bool) -> [u32; N] {
     std::array::from_fn(|i| if m >> i & 1 != 0 { t } else { 0 })
 }
 
+/// SM70 SGXT: the low `bits` bits of a, sign- or zero-extended (32 and more: a).
+pub(crate) fn sgxt(a: u32, bits: u32, signed: bool) -> u32 {
+    match bits {
+        0 => 0,
+        32.. => a,
+        n if signed => ((a << (32 - n)) as i32 >> (32 - n)) as u32,
+        n => a & ((1u32 << n) - 1),
+    }
+}
+
+/// SM70 BMSK: `width` one bits from bit `pos`; `wrap` takes both modulo 32, otherwise they
+/// are clamped to 32.
+pub(crate) fn bmsk(pos: u32, width: u32, wrap: bool) -> u32 {
+    let (pos, width) = if wrap { (pos & 31, width & 31) } else { (pos.min(32), width.min(32)) };
+    let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+    if pos >= 32 { 0 } else { mask << pos }
+}
+
 fn bfe(a: u32, pos: u32, len: u32, signed: bool) -> u32 {
     if len == 0 {
         return 0;
@@ -675,6 +717,9 @@ pub fn run<const N: usize, H: Host<N>>(
     fuel: &mut u64,
 ) -> Exit {
     let jit = if crate::jit::lanes_ok(N) { p.jit() } else { None };
+    if l.fuel_origin == 0 {
+        l.fuel_origin = *fuel;
+    }
     // (after the native code gave the lanes back: the interpreter runs one instruction first)
     let mut left = false;
     loop {
@@ -709,6 +754,9 @@ pub fn run<const N: usize, H: Host<N>>(
     }
 }
 
+/// The shader clock (SR_CLOCKLO/HI) advances this much for each instruction a warp runs.
+const CLOCK_PER_INSTRUCTION: u64 = 4;
+
 /// Runs the instruction at the lanes' program counter (one of the fuel): Some if the lanes stop.
 #[inline(always)]
 pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h: &mut H, fuel: &mut u64) -> Option<Exit> {
@@ -730,6 +778,48 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
 
     match inst.op {
         Op::Nop | Op::Fence => {}
+        // SR_CLOCKLO and SR_CLOCKHI: the warp's instructions so far (the fuel spent),
+        // CLOCK_PER_INSTRUCTION cycles each; CS2R reads HI as the step after LO.
+        Op::S2R { d, sys: sys @ (0x50 | 0x51) } => {
+            let spent = l.fuel_origin.saturating_sub(*fuel + 1).saturating_sub(u64::from(sys == 0x51));
+            let clock = spent * CLOCK_PER_INSTRUCTION;
+            l.put(d, m, [if sys == 0x50 { clock as u32 } else { (clock >> 32) as u32 }; N]);
+        }
+        Op::PLop3 { pd, a, b, c, lut } => {
+            let (x, y, z) = (l.p(a), l.p(b), l.p(c));
+            let r = (0..8).filter(|k| lut >> k & 1 != 0).fold(0u32, |r, k| {
+                let pick = |v: u32, bit: u32| if k >> bit & 1 != 0 { v } else { !v };
+                r | pick(x, 2) & pick(y, 1) & pick(z, 0)
+            });
+            l.putp(pd, m, r);
+        }
+        Op::Match { d, a, wide } => {
+            let lo = l.gpr[a as usize];
+            let hi = if wide { l.gpr[reg2(a) as usize] } else { [0; N] };
+            let r = std::array::from_fn(|i| m & mask::<N>(|j| lo[j] == lo[i] && hi[j] == hi[i]));
+            l.put(d, m, r);
+        }
+        Op::Redux { d, a, op, signed } => {
+            let v = l.gpr[a as usize];
+            let mut acc: Option<u32> = None;
+            for i in lanes(m) {
+                let x = v[i];
+                acc = Some(match acc {
+                    None => x,
+                    Some(r) => match op {
+                        AtomOp::And => r & x,
+                        AtomOp::Or => r | x,
+                        AtomOp::Xor => r ^ x,
+                        AtomOp::Add => r.wrapping_add(x),
+                        AtomOp::Min if signed => (r as i32).min(x as i32) as u32,
+                        AtomOp::Max if signed => (r as i32).max(x as i32) as u32,
+                        AtomOp::Min => r.min(x),
+                        _ => r.max(x),
+                    },
+                });
+            }
+            l.put(d, all::<N>(), [acc.unwrap_or(0); N]);
+        }
         // (the workgroups of a parallel launch share memory through relaxed atomics)
         Op::Membar => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
         Op::Invalid(_) | Op::Bpt => return Some(fault(p, pc)),
@@ -906,7 +996,8 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
         | Op::Dfma { .. }
         | Op::DMnMx { .. }
         | Op::DSet { .. }
-        | Op::DSetP { .. } => double(l, h, m, &inst.op),
+        | Op::DSetP { .. }
+        | Op::DSetPMax { .. } => double(l, h, m, &inst.op),
         Op::F2F { from: 4, to: 4, d, b, m: md, rnd, int, ftz, sat, cc, .. } => {
             let v = l.srcf(h, b, md, ftz);
             let v = if int { v.map(|x| fp::round_int32(x, rnd)) } else { v };
@@ -1379,6 +1470,16 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             }
             l.put(d, m, r);
         }
+        Op::Sgxt { d, a, b, signed } => {
+            let (u, v) = (l.gpr[a as usize], l.src(h, b));
+            let r = std::array::from_fn(|i| sgxt(u[i], v[i], signed));
+            l.put(d, m, r);
+        }
+        Op::Bmsk { d, a, b, wrap } => {
+            let (u, v) = (l.gpr[a as usize], l.src(h, b));
+            let r = std::array::from_fn(|i| bmsk(u[i], v[i], wrap));
+            l.put(d, m, r);
+        }
         Op::Flo { d, b, not, signed, shift, cc } => {
             let v = l.src(h, b);
             let r = v.map(|x| flo(if not { !x } else { x }, signed, shift));
@@ -1516,7 +1617,11 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
         | Op::Sts { .. }
         | Op::Ldgsts { .. }
         | Op::Atom { .. }
-        | Op::AtomS { .. } => {
+        | Op::AtomS { .. }
+        | Op::LdGen { .. }
+        | Op::StGen { .. }
+        | Op::AtomGen { .. }
+        | Op::CasS { .. } => {
             // which instruction a memory fault came from, for the GPU's fault reports
             LAST_MEMORY_PC.store(p.words.get(pc as usize).map_or(0, |w| w.0), std::sync::atomic::Ordering::Relaxed);
             memory(l, h, m, &inst.op)
@@ -1965,6 +2070,12 @@ fn double<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &H, m: u32, op: &Op) 
             }
             l.put(d, m, bools(r, bf));
         }
+        Op::DSetPMax { pd, pn, a, b } => {
+            let (x, y) = (l.srcd(h, Src::Reg(a), Mod::default()), l.srcd(h, b, Mod::default()));
+            let (sel, nan) = (mask::<N>(|i| dmax_takes_a(x[i], y[i])), mask::<N>(|i| x[i].is_nan() && y[i].is_nan()));
+            l.putp(pd, m, sel);
+            l.putp(pn, m, nan);
+        }
         Op::DSetP { pd, pn, cmp } => {
             let t = dcmp(l, h, &cmp);
             let q = l.p(cmp.p);
@@ -1973,6 +2084,17 @@ fn double<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &H, m: u32, op: &Op) 
         }
         _ => {}
     }
+}
+
+/// DSETP.MAX: whether max(a, b) is a (b is NaN, a is larger, or +0 against -0).
+pub(crate) fn dmax_takes_a(a: f64, b: f64) -> bool {
+    if b.is_nan() {
+        return true;
+    }
+    if a.is_nan() {
+        return false;
+    }
+    a > b || a == b && !(a.is_sign_negative() && !b.is_sign_negative())
 }
 
 fn dcmp<const N: usize, H: Host<N>>(l: &Lanes<N>, h: &H, c: &FCmpArgs) -> u32 {
@@ -2228,11 +2350,9 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
         }
         Op::Ldl { d, a, off, ty } => {
             for i in lanes(m) {
-                let at = near(l, a, off, i) as usize;
                 let n = ty.bytes();
                 let mut buf = [0; 16];
-                if at.checked_add(n).is_some_and(|e| e <= l.local_size) {
-                    let at = i * l.local_size + at;
+                if let Some(at) = l.local_at(i, near(l, a, off, i), n) {
                     buf[..n].copy_from_slice(&l.local[at..at + n]);
                 }
                 load(l, d, ty, i, &buf);
@@ -2240,11 +2360,9 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
         }
         Op::Stl { r, a, off, ty } => {
             for i in lanes(m) {
-                let at = near(l, a, off, i) as usize;
                 let n = ty.bytes();
-                if at.checked_add(n).is_some_and(|e| e <= l.local_size) {
+                if let Some(at) = l.local_at(i, near(l, a, off, i), n) {
                     let buf = data(l, r, ty, i);
-                    let at = i * l.local_size + at;
                     l.local[at..at + n].copy_from_slice(&buf[..n]);
                 }
             }
@@ -2296,6 +2414,117 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
                 if ty.bytes() == 8 {
                     l.put1(reg2(d), i, (old >> 32) as u32);
                 }
+            }
+        }
+        Op::LdGen { d, a, off, ty, wide } => {
+            let n = ty.bytes();
+            let mut at = [0u64; N];
+            for (i, x) in at.iter_mut().enumerate() {
+                *x = global(l, a, off, wide, i);
+            }
+            let mut buf = [[0u8; 16]; N];
+            let mut in_global = 0;
+            for i in lanes(m) {
+                match h.window(at[i]) {
+                    Window::Global => in_global |= 1 << i,
+                    Window::Shared(o) => {
+                        if let Some(s) = (o as usize).checked_add(n).and_then(|e| h.shared().get(o as usize..e)) {
+                            buf[i][..n].copy_from_slice(s);
+                        }
+                    }
+                    Window::Local(o) => {
+                        if let Some(at) = l.local_at(i, o, n) {
+                            buf[i][..n].copy_from_slice(&l.local[at..at + n]);
+                        }
+                    }
+                }
+            }
+            if in_global != 0 {
+                let mut g = [[0u8; 16]; N];
+                h.load_lanes(&at, in_global, n, &mut g);
+                for i in lanes(in_global) {
+                    buf[i] = g[i];
+                }
+            }
+            for i in lanes(m) {
+                load(l, d, ty, i, &buf[i]);
+            }
+        }
+        Op::StGen { r, a, off, ty, wide } => {
+            let m = m & !quiet;
+            let n = ty.bytes();
+            let mut at = [0u64; N];
+            for (i, x) in at.iter_mut().enumerate() {
+                *x = global(l, a, off, wide, i);
+            }
+            let buf: [[u8; 16]; N] = std::array::from_fn(|i| if m >> i & 1 != 0 { data(l, r, ty, i) } else { [0; 16] });
+            let mut in_global = 0;
+            for i in lanes(m) {
+                match h.window(at[i]) {
+                    Window::Global => in_global |= 1 << i,
+                    Window::Shared(o) => {
+                        if let Some(s) = (o as usize).checked_add(n).and_then(|e| h.shared().get_mut(o as usize..e)) {
+                            s.copy_from_slice(&buf[i][..n]);
+                        }
+                    }
+                    Window::Local(o) => {
+                        if let Some(at) = l.local_at(i, o, n) {
+                            l.local[at..at + n].copy_from_slice(&buf[i][..n]);
+                        }
+                    }
+                }
+            }
+            if in_global != 0 {
+                h.store_lanes(&at, in_global, n, &buf);
+            }
+        }
+        Op::AtomGen { d, a, b, off, op, ty, wide } => {
+            let n = ty.bytes();
+            for i in lanes(m) {
+                let x = operand(l, b, ty, i);
+                let y = operand(l, reg_at(b, n / 4), ty, i);
+                let at = global(l, a, off, wide, i);
+                let quiet_lane = quiet >> i & 1 != 0;
+                let rmw = |mem: &mut [u8]| -> u64 {
+                    let mut buf = [0; 8];
+                    buf[..n].copy_from_slice(mem);
+                    let old = u64::from_le_bytes(buf);
+                    if !quiet_lane {
+                        mem.copy_from_slice(&crate::host::atomic_apply(op, ty, old, x, y).to_le_bytes()[..n]);
+                    }
+                    old
+                };
+                let old = match h.window(at) {
+                    Window::Global if quiet_lane => 0,
+                    Window::Global => h.atomic(at, op, ty, x, y),
+                    Window::Shared(o) => (o as usize).checked_add(n).and_then(|e| h.shared().get_mut(o as usize..e)).map_or(0, rmw),
+                    Window::Local(o) => match l.local_at(i, o, n) {
+                        Some(at) => rmw(&mut l.local[at..at + n]),
+                        None => 0,
+                    },
+                };
+                l.put1(d, i, old as u32);
+                if n == 8 {
+                    l.put1(reg2(d), i, (old >> 32) as u32);
+                }
+            }
+        }
+        Op::CasS { d, a, off, b, c, wide } => {
+            let ty = if wide { AtomTy::U64 } else { AtomTy::U32 };
+            let n = ty.bytes();
+            for i in lanes(m) {
+                let at = near(l, a, off, i) as usize;
+                let (expect, new) = (operand(l, b, ty, i), operand(l, c, ty, i));
+                let mut stored = false;
+                if let Some(s) = at.checked_add(n).and_then(|e| h.shared().get_mut(at..e)) {
+                    let mut buf = [0; 8];
+                    buf[..n].copy_from_slice(s);
+                    if u64::from_le_bytes(buf) == expect && quiet >> i & 1 == 0 {
+                        s.copy_from_slice(&new.to_le_bytes()[..n]);
+                        stored = true;
+                    }
+                }
+                l.put1(d, i, stored as u32);
             }
         }
         Op::AtomS { d, a, b, off, op, ty } => {
@@ -2469,6 +2698,21 @@ fn surface<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sgxt_and_bmsk() {
+        use super::{bmsk, sgxt};
+        assert_eq!(sgxt(0x0000_0080, 8, true), 0xffff_ff80);
+        assert_eq!(sgxt(0x0000_0180, 8, false), 0x80);
+        assert_eq!(sgxt(0x00ff_7f00, 24, true), 0xffff_7f00);
+        assert_eq!(sgxt(0x1234_5678, 0, true), 0);
+        assert_eq!(sgxt(0x8000_0001, 40, true), 0x8000_0001);
+        assert_eq!(bmsk(4, 8, false), 0xff0);
+        assert_eq!(bmsk(28, 8, false), 0xf000_0000);
+        assert_eq!(bmsk(0, 32, false), u32::MAX);
+        assert_eq!(bmsk(32, 4, false), 0);
+        assert_eq!(bmsk(33, 4, true), 0x1e);
+    }
+
     use super::prmt;
 
     /// PRMT byte by byte, as the PTX manual describes it.

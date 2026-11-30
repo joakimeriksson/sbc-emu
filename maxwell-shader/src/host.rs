@@ -83,6 +83,16 @@ pub struct IpaOp<const N: usize> {
     pub offset: [[f32; N]; 2],
 }
 
+/// What a generic address (SM70's LD, ST and ATOM) points at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Window {
+    Global,
+    /// shared memory at this offset
+    Shared(u32),
+    /// the thread's local memory at this offset
+    Local(u32),
+}
+
 /// The rest of the GPU, as a shader sees it. Generic, so that calls inline.
 #[allow(unused_variables)]
 pub trait Host<const N: usize> {
@@ -133,6 +143,11 @@ pub trait Host<const N: usize> {
         let new = atomic_apply(op, ty, old, a, b);
         self.store(addr, &new.to_le_bytes()[..n]);
         old
+    }
+    /// Where a generic address points: the shared and local windows the launch set, or global
+    /// memory (the default).
+    fn window(&self, addr: u64) -> Window {
+        Window::Global
     }
     /// The workgroup's shared memory.
     fn shared(&mut self) -> &mut [u8] {
@@ -249,6 +264,22 @@ pub fn atomic_apply(op: AtomOp, ty: AtomTy, old: u64, a: u64, b: u64) -> u64 {
                 }
             }
         }) as u64
+    } else if ty == AtomTy::F64 {
+        let (fo, fa) = (f64::from_bits(old), f64::from_bits(a));
+        match op {
+            AtomOp::Add => (fo + fa).to_bits(),
+            AtomOp::Min => fo.min(fa).to_bits(),
+            AtomOp::Max => fo.max(fa).to_bits(),
+            AtomOp::Exch => a,
+            AtomOp::Cas => {
+                if old == a {
+                    b
+                } else {
+                    old
+                }
+            }
+            _ => old,
+        }
     } else {
         let signed = ty == AtomTy::S64;
         match op {

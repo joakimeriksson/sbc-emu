@@ -32,6 +32,6 @@ pub mod program;
 pub mod sph;
 
 pub use exec::{run, Exit, Lanes};
-pub use host::{atomic_apply, Handle, Host, IpaOp, SurfOp, TexOp};
+pub use host::{atomic_apply, Handle, Host, IpaOp, SurfOp, TexOp, Window};
 pub use program::Program;
 pub use sph::Sph;

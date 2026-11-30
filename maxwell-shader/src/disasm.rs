@@ -498,6 +498,16 @@ pub fn inst(x: &Inst, at: &dyn Fn(Target) -> u32) -> String {
             format!("bfe.{}{} {} {} {}", sign(signed), dot(rev, ".rev"), R(d), R(a), i(b))
         }
         Op::Bfi { d, a, b, c, .. } => format!("bfi {} {} {} {}", R(d), R(a), i(b), i(c)),
+        Op::LdGen { d, a, off, ty, wide } => format!("ld.generic.{ty:?}{} {} [{}{off:+#x}]", dot(wide, ".64"), R(d), R(a)),
+        Op::StGen { r, a, off, ty, wide } => format!("st.generic.{ty:?}{} [{}{off:+#x}] {}", dot(wide, ".64"), R(a), R(r)),
+        Op::AtomGen { d, a, b, off, op, ty, wide } => format!("atom.generic.{op:?}.{ty:?}{} {} [{}{off:+#x}] {}", dot(wide, ".64"), R(d), R(a), R(b)),
+        Op::CasS { d, a, off, b, c, wide } => format!("cas.shared{} {} [{}{off:+#x}] {} {}", dot(wide, ".64"), R(d), R(a), R(b), R(c)),
+        Op::Redux { d, a, op, signed } => format!("redux.{op:?}.{} {} {}", sign(signed), R(d), R(a)),
+        Op::PLop3 { pd, a, b, c, lut } => format!("plop3 p{pd} {a} {b} {c} {lut:#x}"),
+        Op::Match { d, a, wide } => format!("match.any{} {} {}", dot(wide, ".64"), R(d), R(a)),
+        Op::DSetPMax { pd, pn, a, b } => format!("dsetp.max p{pd} p{pn} {} {}", R(a), i(b)),
+        Op::Sgxt { d, a, b, signed } => format!("sgxt.{} {} {} {}", sign(signed), R(d), R(a), i(b)),
+        Op::Bmsk { d, a, b, wrap } => format!("bmsk{} {} {} {}", dot(wrap, ".w"), R(d), R(a), i(b)),
         Op::Flo { d, b, not, signed, shift, .. } => format!(
             "flo.{}{} {} {}{}",
             sign(signed),

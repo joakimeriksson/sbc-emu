@@ -121,6 +121,32 @@ struct Group<'a, 'm, const N: usize> {
     group: [u32; 3],
     /// each lane's thread
     local: [[u32; N]; 3],
+    /// where generic addresses reach shared and local memory (`Windows`)
+    windows: Windows,
+}
+
+/// The generic address space's shared and local windows (SM70's LD, ST and ATOM): the launch's
+/// SET_SHADER_SHARED_MEMORY_WINDOW and SET_SHADER_LOCAL_MEMORY_WINDOW, 16 MiB each (CUDA's
+/// `cvta.shared` and `cvta.local` add these bases). A base of 0 is no window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Windows {
+    pub shared: u64,
+    pub local: u64,
+}
+
+impl Windows {
+    const SIZE: u64 = 1 << 24;
+
+    pub fn resolve(&self, addr: u64) -> maxwell_shader::Window {
+        let within = |base: u64| (base != 0 && addr.wrapping_sub(base) < Self::SIZE).then(|| (addr - base) as u32);
+        if let Some(o) = within(self.shared) {
+            maxwell_shader::Window::Shared(o)
+        } else if let Some(o) = within(self.local) {
+            maxwell_shader::Window::Local(o)
+        } else {
+            maxwell_shader::Window::Global
+        }
+    }
 }
 
 /// SBC_TRACE_PC=offset[,reg...][;offset[,reg...]...]: print the lanes' predicates and those
@@ -198,6 +224,10 @@ impl<const N: usize> Host<N> for Group<'_, '_, N> {
     fn shared(&mut self) -> &mut [u8] {
         self.shared
     }
+
+    fn window(&self, addr: u64) -> maxwell_shader::Window {
+        self.windows.resolve(addr)
+    }
 }
 
 impl Compute {
@@ -207,6 +237,16 @@ impl Compute {
 
     fn address(&self, m: u32) -> u64 {
         ((self.r(m) & 0xff) as u64) << 32 | self.r(m + 4) as u64
+    }
+
+    /// The generic address windows (Volta and later compute classes: SET_SHADER_SHARED_MEMORY_
+    /// WINDOW_A/B at 0x2a0, SET_SHADER_LOCAL_MEMORY_WINDOW_A/B at 0x77c).
+    pub fn windows(&self) -> Windows {
+        if !self.sm70 {
+            return Windows::default();
+        }
+        let at = |m: u32| ((self.r(m) & 0x1_ffff) as u64) << 32 | self.r(m + 4) as u64;
+        Windows { shared: at(0x2a0), local: at(0x77c) }
     }
 
     /// A method; true if memory may have been written (what is cached is stale).
@@ -266,10 +306,10 @@ impl Compute {
         if let Some(program) = pipe.program(base, launch.entry, mem) {
             self.run(&launch, &program, pipe, mem);
             if let Some(started) = started {
-                let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
+                let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
                 eprintln!(
-                    "[launch] {} program {:#x} groups {:?} threads {:?}: {} workers{why}, {:.1} ms",
-                    self.launches, self.last.0, launch.groups, launch.threads, LAST_WORKERS.load(Ordering::Relaxed), started.elapsed().as_secs_f64() * 1e3
+                    "[launch] {} program {:#x} groups {:?} threads {:?}: {} workers{why}, {:.1} ms, windows {:x?}",
+                    self.launches, self.last.0, launch.groups, launch.threads, LAST_WORKERS.load(Ordering::Relaxed), started.elapsed().as_secs_f64() * 1e3, self.windows()
                 );
             }
         } else {
@@ -290,10 +330,11 @@ impl Compute {
         // Volta-and-later programs name bound textures by constant buffer and word
         let tex_cb = if self.sm70 { u32::MAX } else { self.r(0x2608) };
         let narrow = cfg!(target_arch = "wasm32") && narrow(program);
+        let windows = self.windows();
         if narrow {
-            run_lanes::<16>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb);
+            run_lanes::<16>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb, windows);
         } else {
-            run_lanes::<W>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb);
+            run_lanes::<W>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb, windows);
         }
     }
 }
@@ -310,12 +351,14 @@ fn narrow(program: &Program) -> bool {
 /// Whether a workgroup's threads meet through shared memory or wait for each other at barriers.
 fn shares_memory(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
-    program.any(|op| matches!(op, Op::Bar | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. }))
+    // (generic accesses may reach shared memory through its window)
+    program.any(|op| matches!(op, Op::Bar | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. }))
 }
 
 /// Run a launch's workgroups in batches of `N` lanes (a warp: 32), on the GPU worker pool unless
 /// the shader uses global atomics.
-fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe, mem: &mut dyn Memory, local_base: u64, shared_base: u64, tex_cb: u32) {
+#[allow(clippy::too_many_arguments)]
+fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe, mem: &mut dyn Memory, local_base: u64, shared_base: u64, tex_cb: u32, windows: Windows) {
     let [tx, ty, tz] = launch.threads.map(|t| t.max(1));
     let threads = tx as u64 * ty as u64 * tz as u64;
     if threads > MAX_THREADS {
@@ -339,7 +382,7 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
     let locals: Vec<[[u32; N]; 3]> = (0..batches).map(|b| std::array::from_fn(|k| std::array::from_fn(|l| thread(b, l)[k]))).collect();
     let [gx, gy, gz] = launch.groups;
     let groups = gx as u64 * gy as u64 * gz as u64;
-    let atomics = program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::Suatom { .. }));
+    let atomics = program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. }));
     // Warps of a workgroup that neither waits at barriers nor shares memory do not meet: they
     // are run as work of their own, which spreads a launch of few workgroups over more threads.
     let apart = batches > 1 && !shares_memory(program);
@@ -394,7 +437,7 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
                     if !left[b] {
                         continue;
                     }
-                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b] };
+                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b], windows };
                     match maxwell_shader::run(program, &mut lanes[b], &mut host, &mut fuel) {
                         Exit::Done => left[b] = false,
                         Exit::Barrier => {}
@@ -651,7 +694,7 @@ mod tests {
         let mut pipe = Pipe::default();
         let mut mem = Ram((0..0x400).map(|_| Word::new(0)).collect());
         let groups = 8;
-        run_lanes::<W>(&launch(groups), &p, &mut pipe, &mut mem, 0, 0, 0);
+        run_lanes::<W>(&launch(groups), &p, &mut pipe, &mut mem, 0, 0, 0, Windows::default());
         assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
         let mut b = [0u8; 4];
         mem.read(0x1000, &mut b);

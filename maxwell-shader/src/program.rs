@@ -268,7 +268,7 @@ impl Program {
     /// Whether the program writes memory (stores, atomics, images).
     pub fn writes_memory(&self) -> bool {
         self.any(|op| {
-            matches!(op, Op::St { .. } | Op::Atom { .. } | Op::Sust(_) | Op::Suatom { .. })
+            matches!(op, Op::St { .. } | Op::StGen { .. } | Op::Atom { .. } | Op::AtomGen { .. } | Op::CasS { .. } | Op::Sust(_) | Op::Suatom { .. })
         })
     }
 
@@ -345,6 +345,11 @@ fn highest_reg(op: &Op) -> u32 {
         | Op::Shf { d, .. }
         | Op::Bfe { d, .. }
         | Op::Bfi { d, .. }
+        | Op::Sgxt { d, .. }
+        | Op::CasS { d, .. }
+        | Op::Match { d, .. }
+        | Op::Redux { d, .. }
+        | Op::Bmsk { d, .. }
         | Op::Flo { d, .. }
         | Op::PopC { d, .. }
         | Op::Prmt { d, .. }
@@ -364,10 +369,11 @@ fn highest_reg(op: &Op) -> u32 {
         Op::F2F { d, to, .. } | Op::I2F { d, to, .. } => (d, if to == 8 { 2 } else { 1 }),
         Op::F2I { d, to, .. } | Op::I2I { d, to, .. } => (d, if to.bytes == 8 { 2 } else { 1 }),
         Op::Ldc { d, ty, .. }
+        | Op::LdGen { d, ty, .. }
         | Op::Ld { d, ty, .. }
         | Op::Ldl { d, ty, .. }
         | Op::Lds { d, ty, .. } => (d, (ty.bytes() as u32).div_ceil(4)),
-        Op::Atom { d, ty, .. } | Op::AtomS { d, ty, .. } | Op::Suatom { s: Surf { r: d, .. }, ty, .. } => {
+        Op::Atom { d, ty, .. } | Op::AtomS { d, ty, .. } | Op::AtomGen { d, ty, .. } | Op::Suatom { s: Surf { r: d, .. }, ty, .. } => {
             (d, ty.bytes() as u32 / 4)
         }
         Op::Ald { d, n, .. } | Op::Al2p { d, n, .. } => (d, n as u32),

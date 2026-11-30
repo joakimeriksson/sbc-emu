@@ -188,6 +188,39 @@ fn alu(w: W) -> Option<Alu> {
     Some(Alu { a: reg(24), am: m(73, 72), b, bm, c, cm, form })
 }
 
+/// An ATOM's type field.
+fn atom_ty(v: u32) -> Option<AtomTy> {
+    Some(match v {
+        0 => AtomTy::U32,
+        1 => AtomTy::S32,
+        2 => AtomTy::U64,
+        3 => AtomTy::F32,
+        5 => AtomTy::S64,
+        6 => AtomTy::F64,
+        _ => return None,
+    })
+}
+
+/// A float operand with |x| or -x applied: an immediate's sign bit is changed in place, a
+/// register or constant is added to -0.0 into the next free register of `free` (exact: x + -0.0
+/// is x, also for zeros).
+fn float_mod(ops: &mut Vec<Op>, s: Src, m: Mod, free: &mut impl Iterator<Item = Reg>) -> Option<Src> {
+    if let Src::Imm(v) = s {
+        let v = if m.abs { v & 0x7fff_ffff } else { v };
+        return Some(Src::Imm(if m.neg { v ^ 0x8000_0000 } else { v }));
+    }
+    let r = free.next()?;
+    let a = match s {
+        Src::Reg(a) => a,
+        other => {
+            ops.push(Op::Mov { d: r, b: other, lanes: 15 });
+            r
+        }
+    };
+    ops.push(Op::FAdd { d: r, a, am: m, b: Src::Imm(0x8000_0000), bm: Mod::default(), ftz: false, sat: false, cc: false, rnd: Rnd::N });
+    Some(Src::Reg(r))
+}
+
 fn reg_of(s: Src) -> Option<Reg> {
     match s {
         Src::Reg(r) => Some(r),
@@ -267,10 +300,11 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         0x947 => {
             // BRA.CONV ~URZ / BRA.DIV ~URZ (bits 32, 33): branch where the warp is converged /
             // diverged; warps here run converged at such points (around warp-wide shuffles).
-            match (w.f(32, 2), w.f(24, 8)) {
-                (0, _) => {}
-                (3, 0x7f) => return one(Op::Bra { t: rel(addr, w), cond: 15, all: false }),
-                (2, 0x7f) => return one(Op::Nop),
+            // (and on a uniform register's lanes, BRA.DIV URn: taken as converged too)
+            match w.f(32, 2) {
+                0 => {}
+                3 => return one(Op::Bra { t: rel(addr, w), cond: 15, all: false }),
+                2 => return one(Op::Nop),
                 _ => return None,
             }
             let p = w.pred(87, 90);
@@ -285,24 +319,70 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             return (p.idx == 7 && !p.not).then(|| vec![Op::Exit { cond: 15 }]);
         }
         0x945 => return one(Op::Ssy { t: rel(addr, w) }),
+        // BRX Rn offset: to the instruction offset Rn from the relative target
+        0x949 => {
+            let p = w.pred(87, 90);
+            return (p.idx == 7 && !p.not).then(|| vec![Op::Brx { a: w.reg(24), base: rel(addr, w), cond: 15 }]);
+        }
+        // NANOSLEEP: nothing to wait for here
+        0x95d | 0xb5d => return one(Op::Nop),
+        // BPT.TRAP: the kernel's trap (assert)
+        0x95c => return one(Op::Bpt),
         // ATOMG d, [a.64 + off], b and RED [a.64 + off], b (no result): the operation in bits
         // 87..91, the type in 73..76, a 64-bit address with bit 91.
-        0x9a8 | 0x98e => {
+        // ATOM (0x98a) is the same with a generic address.
+        0x9a8 | 0x98e | 0x98a => {
             let op = [AtomOp::Add, AtomOp::Min, AtomOp::Max, AtomOp::Inc, AtomOp::Dec, AtomOp::And, AtomOp::Or, AtomOp::Xor, AtomOp::Exch]
                 [*[0, 1, 2, 3, 4, 5, 6, 7, 8].get(w.f(87, if opcode == 0x98e { 3 } else { 4 }) as usize)?];
-            let ty = match w.f(73, 3) {
-                0 => AtomTy::U32,
-                1 => AtomTy::S32,
-                2 => AtomTy::U64,
-                3 => AtomTy::F32,
-                5 => AtomTy::S64,
-                _ => return None,
-            };
+            let ty = atom_ty(w.f(73, 3))?;
             let (d, b) = if opcode == 0x98e { (RZ, w.reg(32)) } else { (w.reg(16), w.reg(32)) };
-            if opcode == 0x9a8 && w.pdst(81) != 7 {
+            if opcode != 0x98e && w.pdst(81) != 7 {
                 return None;
             }
-            return one(Op::Atom { d, a: w.reg(24), b, off: w.sf(40, 24), op, ty, wide: w.b(91) });
+            let (a, off, wide) = (w.reg(24), w.sf(40, 24), w.b(91));
+            return one(if opcode == 0x98a { Op::AtomGen { d, a, b, off, op, ty, wide } } else { Op::Atom { d, a, b, off, op, ty, wide } });
+        }
+        // ATOMG.CAS d, [a + off], b (compare), c (new); the address is 64 bits with bit 72
+        0x3a9 => {
+            let ty = atom_ty(w.f(73, 3))?;
+            let (d, a, off, b, c) = (w.reg(16), w.reg(24), w.sf(40, 24), w.reg(32), w.reg(64));
+            if w.pdst(81) != 7 {
+                return None;
+            }
+            let wide = w.b(72);
+            if ty.bytes() == 8 {
+                // the new value must follow the compared one, as Atom reads them
+                return (b != RZ && c == b + 2).then(|| vec![Op::Atom { d, a, b, off, op: AtomOp::Cas, ty, wide }]);
+            }
+            return Some(vec![
+                Op::Mov { d: scratch(), b: Src::Reg(b), lanes: 15 },
+                Op::Mov { d: scratch() + 1, b: Src::Reg(c), lanes: 15 },
+                Op::Atom { d, a, b: scratch(), off, op: AtomOp::Cas, ty, wide },
+            ]);
+        }
+        // ATOMS d, [a + off], b: shared memory (0xf8c: ATOMS.POPC.INC, each lane adding one)
+        0x38c | 0xf8c => {
+            let (d, a, off) = (w.reg(16), w.reg(24), w.sf(40, 24));
+            if opcode == 0xf8c {
+                return Some(vec![Op::Mov { d: scratch(), b: Src::Imm(1), lanes: 15 }, Op::AtomS { d, a, b: scratch(), off, op: AtomOp::Add, ty: AtomTy::U32 }]);
+            }
+            let op = [AtomOp::Add, AtomOp::Min, AtomOp::Max, AtomOp::Inc, AtomOp::Dec, AtomOp::And, AtomOp::Or, AtomOp::Xor, AtomOp::Exch]
+                [*[0, 1, 2, 3, 4, 5, 6, 7, 8].get(w.f(87, 4) as usize)?];
+            return one(Op::AtomS { d, a, b: w.reg(32), off, op, ty: atom_ty(w.f(73, 3))? });
+        }
+        // ATOMS.CAST.SPIN d, [a + off], b, c: compare and store; d says whether it stored
+        0x38d => {
+            let wide = match w.f(73, 3) {
+                0 | 1 => false,
+                2 | 5 => true,
+                _ => return None,
+            };
+            return one(Op::CasS { d: w.reg(16), a: w.reg(24), off: w.sf(40, 24), b: w.reg(32), c: w.reg(64), wide });
+        }
+        // REDUX d (uniform), a: the operation in bits 78..80, signed with bit 73
+        0x3c4 => {
+            let op = [AtomOp::And, AtomOp::Or, AtomOp::Xor, AtomOp::Add, AtomOp::Min, AtomOp::Max][*[0, 1, 2, 3, 4, 5].get(w.f(78, 3) as usize)?];
+            return one(Op::Redux { d: w.ureg(16), a: w.reg(24), op, signed: w.b(73) });
         }
         // CALL.REL.NOINC and RET.REL.NODEC Rn: the return address the caller put in Rn is the
         // instruction after the call, which the call stack has.
@@ -375,7 +455,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             });
             return Some(ops);
         }
-        0x981 | 0x986 | 0x983 | 0x987 | 0x984 | 0x988 => {
+        // (0x980 LD and 0x985 ST: generic addresses, like the global ones)
+        0x980 | 0x985 | 0x981 | 0x986 | 0x983 | 0x987 | 0x984 | 0x988 => {
             let ty = mem_ty(w.f(73, 3))?;
             let a = w.reg(24);
             let off = w.sf(40, 24);
@@ -383,11 +464,11 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             // (desc[URn], a cache policy); with a 32-bit one the uniform register pair is the
             // base the register adds to: [R.U32+UR]. Local and shared uniform parts are not
             // modelled.
-            let uniform = if matches!(opcode, 0x981 | 0x983 | 0x984) { w.ureg(32) } else { w.ureg(64) };
+            let uniform = if matches!(opcode, 0x980 | 0x981 | 0x983 | 0x984) { w.ureg(32) } else { w.ureg(64) };
             let data = w.reg(32);
             let d = w.reg(16);
             let wide = w.b(90);
-            let global = matches!(opcode, 0x981 | 0x986);
+            let global = matches!(opcode, 0x980 | 0x985 | 0x981 | 0x986);
             // Shared and local: [R + UR + off], the register scaled first.
             if w.b(91) && uniform != RZ && !global {
                 let shift = if matches!(opcode, 0x984 | 0x988) { [0, 2, 3, 4][w.f(78, 2) as usize] } else { 0 };
@@ -403,7 +484,12 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             if w.b(91) && uniform != RZ && !(global && wide) {
                 let add = |d: Reg, a: Reg, b: Reg, x: bool| Op::IAdd3 { d, a, b: Src::Reg(b), c: RZ, neg: [false; 3], half: [0; 3], shift: 0, x, cc: true };
                 let a = scratch();
-                let access = if opcode == 0x981 { Op::Ld { d, a, off, ty, wide: true } } else { Op::St { r: data, a, off, ty, wide: true } };
+                let access = match opcode {
+                    0x981 => Op::Ld { d, a, off, ty, wide: true },
+                    0x980 => Op::LdGen { d, a, off, ty, wide: true },
+                    0x985 => Op::StGen { r: data, a, off, ty, wide: true },
+                    _ => Op::St { r: data, a, off, ty, wide: true },
+                };
                 return Some(vec![add(scratch(), w.reg(24), uniform, false), add(scratch() + 1, RZ, uniform + 1, true), access]);
             }
             // Shared accesses scale their register: .X4, .X8, .X16 (bits 78..80).
@@ -417,6 +503,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             ops.push(match opcode {
                 0x981 => Op::Ld { d, a, off, ty, wide },
                 0x986 => Op::St { r: data, a, off, ty, wide },
+                0x980 => Op::LdGen { d, a, off, ty, wide },
+                0x985 => Op::StGen { r: data, a, off, ty, wide },
                 0x983 => Op::Ldl { d, a, off, ty },
                 0x987 => Op::Stl { r: data, a, off, ty },
                 0x984 => Op::Lds { d, a, off, ty },
@@ -424,6 +512,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             });
             return Some(ops);
         }
+        // MATCH.ANY d, a (.U64: a pair): the lanes holding the same value
+        0x3a1 => return one(Op::Match { d: w.reg(16), a: w.reg(24), wide: w.b(73) }),
         0x321 => {
             return one(Op::Ald {
                 d: w.reg(16),
@@ -478,7 +568,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             // the third is a uniform predicate.
             let lut0 = (w.f(64, 3) | w.f(72, 5) << 3) as u8;
             let c = if w.b(67) { w.upred(68, 71) } else { w.pred(68, 71) };
-            return Some(plop3(w.pdst(81), w.pred(87, 90), w.pred(77, 80), c, lut0)?);
+            let (pd, a, b) = (w.pdst(81), w.pred(87, 90), w.pred(77, 80));
+            return Some(plop3(pd, a, b, c, lut0).unwrap_or_else(|| vec![Op::PLop3 { pd, a, b, c, lut: lut0 }]));
         }
         _ => {}
     }
@@ -563,6 +654,16 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
                 n => [1.0, 0.5, 0.25, 0.125, 1.0, 8.0, 4.0, 2.0][n as usize],
             };
             Op::FMul { d, a: s.a, b: s.b, neg: s.am.neg ^ s.bm.neg, fmz: Fmz { ftz, dnz: w.b(76) }, sat: w.b(77), cc: false, rnd: w.rnd(78), scale }
+        }
+        (0x023, false) if s.am.abs || s.bm.abs || s.cm.abs => {
+            // |x| operands first, into the scratch registers (an immediate's sign is cleared)
+            let mut ops = Vec::new();
+            let mut free = [scratch(), scratch() + 1].into_iter();
+            let a = if s.am.abs { float_mod(&mut ops, Src::Reg(s.a), Mod { abs: true, neg: false }, &mut free)? } else { Src::Reg(s.a) };
+            let b = if s.bm.abs { float_mod(&mut ops, s.b, Mod { abs: true, neg: false }, &mut free)? } else { s.b };
+            let c = if s.cm.abs { float_mod(&mut ops, s.c, Mod { abs: true, neg: false }, &mut free)? } else { s.c };
+            ops.push(Op::Ffma { d, a: reg_of(a)?, b, c, neg_ab: s.am.neg ^ s.bm.neg, neg_c: s.cm.neg, fmz: Fmz { ftz, dnz: w.b(76) }, sat: w.b(77), cc: false, rnd: w.rnd(78) });
+            return Some(ops);
         }
         (0x023, false) => {
             if s.am.abs || s.bm.abs || s.cm.abs {
@@ -667,13 +768,63 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         (0x03e, false) if w.f(72, 3) == 0 => Op::PackHalves { d, a: s.a, b: s.b, rnd: w.rnd(78) },
         // SEL (USEL selects on a uniform predicate)
         (0x007, _) => Op::Sel { d, a: s.a, b: s.b, p: if uniform { w.upred(87, 90) } else { w.pred(87, 90) } },
-        // FSEL: SEL of floats
+        // FSEL: SEL of floats (|x| and -x applied first, in the scratch registers)
         (0x008, false) => {
-            if s.am != Mod::default() || s.bm != Mod::default() {
+            let mut ops = Vec::new();
+            let mut free = [scratch(), scratch() + 1].into_iter();
+            let a = if s.am != Mod::default() { reg_of(float_mod(&mut ops, Src::Reg(s.a), s.am, &mut free)?)? } else { s.a };
+            let b = if s.bm != Mod::default() { float_mod(&mut ops, s.b, s.bm, &mut free)? } else { s.b };
+            ops.push(Op::Sel { d, a, b, p: w.pred(87, 90) });
+            return Some(ops);
+        }
+        // DADD, DMUL, DFMA, DSETP: as FADD, FMUL, FFMA and FSETP, on register pairs (an
+        // immediate is a double's high word)
+        // (DADD's second operand is in the c slot in every form: DADD R10, R2, R10 has R10 at
+        // bits 64..72)
+        (0x029, false) => Op::DAdd { d, a: s.a, am: s.am, b: s.c, bm: s.cm, cc: false, rnd: w.rnd(78) },
+        (0x028, false) => {
+            if s.am.abs || s.bm.abs {
                 return None;
             }
-            Op::Sel { d, a: s.a, b: s.b, p: w.pred(87, 90) }
+            Op::DMul { d, a: s.a, b: s.b, neg: s.am.neg ^ s.bm.neg, cc: false, rnd: w.rnd(78) }
         }
+        (0x02b, false) => {
+            if s.am.abs || s.bm.abs || s.cm.abs {
+                return None;
+            }
+            Op::Dfma { d, a: s.a, b: s.b, c: s.c, neg_ab: s.am.neg ^ s.bm.neg, neg_c: s.cm.neg, cc: false, rnd: w.rnd(78) }
+        }
+        // DSETP.MAX (condition 15, FSETP's T): DMNMX's replacement
+        (0x02a, false) if w.f(76, 4) == 15 => {
+            if s.am != Mod::default() || w.f(74, 2) != 0 || w.pred(87, 90) != (Pred { idx: 7, not: false }) {
+                return None;
+            }
+            Op::DSetPMax { pd: w.pdst(81), pn: w.pdst(84), a: s.a, b: if matches!(s.form, 2 | 3 | 7) { s.c } else { s.b } }
+        }
+        // (the second operand is b, or c in the immediate and constant forms, as FADD's)
+        (0x02a, false) => {
+            let (b, bm) = if matches!(s.form, 2 | 3 | 7) { (s.c, s.cm) } else { (s.b, s.bm) };
+            Op::DSetP {
+                pd: w.pdst(81),
+                pn: w.pdst(84),
+                cmp: FCmpArgs { a: s.a, am: s.am, b, bm, cond: w.f(76, 4) as u8, ftz: false, bop: w.bop(74)?, p: w.pred(87, 90) },
+            }
+        }
+        // BREV
+        (0x101, false) => {
+            let (a, mut ops) = match s.b {
+                Src::Reg(r) => (r, Vec::new()),
+                b => (scratch(), vec![Op::Mov { d: scratch(), b, lanes: 15 }]),
+            };
+            ops.push(Op::Bfe { d, a, b: Src::Imm(32 << 8), signed: false, rev: true, cc: false });
+            return Some(ops);
+        }
+        // UPOPC
+        (0x03f, true) => Op::PopC { d, b: s.b, not: s.bm.neg },
+        // SGXT (bit 73: signed; SGXT.U32 zero-extends)
+        (0x01a, _) => Op::Sgxt { d, a: s.a, b: s.b, signed: w.b(73) },
+        // BMSK (bit 75: .W, wrap)
+        (0x01b, _) => Op::Bmsk { d, a: s.a, b: s.b, wrap: w.b(75) },
         (0x016, _) => Op::Prmt { d, a: s.a, b: s.b, c: s.c, mode: w.f(72, 3) as u8 },
         // LEA.HI: b + the high word of (c:a) << shift
         // LEA.HI: b + the high word of (c:a) << shift; .X adds the carry of the LEA before it.
@@ -1241,6 +1392,11 @@ mod tests {
         assert_eq!(ops(0x000e6400000a0000_4000000004007902), vec![Op::FChk { pd: 5, a: 4, b: Src::Imm(0x4000_0000) }]);
         // UFLO.U32 UR4, UR5
         assert_eq!(ops(0x000fe200080e0000_00000005000472bd), vec![Op::Flo { d: ur(4), b: Src::Reg(ur(5)), not: false, signed: false, shift: false, cc: false }]);
+        // SGXT R4, R0, 0x18 (cuda-samples' cppIntegration, JIT-compiled by the driver); SGXT.U32
+        // and BMSK R5, R2, R3
+        assert_eq!(ops(0x044fe40000000200_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: true }]);
+        assert_eq!(ops(0x044fe40000000000_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: false }]);
+        assert_eq!(ops(0x000fe20000000000_000000030205721b), vec![Op::Bmsk { d: 5, a: 2, b: Src::Reg(3), wrap: false }]);
     }
 
     /// A program using vector registers up past R190 gets its uniform registers above them

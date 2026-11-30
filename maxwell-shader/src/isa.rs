@@ -146,12 +146,13 @@ pub enum AtomTy {
     U64,
     S64,
     F32,
+    F64,
 }
 
 impl AtomTy {
     pub fn bytes(self) -> usize {
         match self {
-            AtomTy::U64 | AtomTy::S64 => 8,
+            AtomTy::U64 | AtomTy::S64 | AtomTy::F64 => 8,
             _ => 4,
         }
     }
@@ -425,6 +426,9 @@ pub enum Op {
     DMnMx { d: Reg, a: Reg, am: Mod, b: Src, bm: Mod, cc: bool, p: Pred },
     DSet { d: Reg, cmp: FCmpArgs, bf: bool, cc: bool },
     DSetP { pd: u8, pn: u8, cmp: FCmpArgs },
+    /// SM80 DSETP.MAX (DMNMX's replacement): pd where a is the larger (or b is NaN), pn where
+    /// both are NaN.
+    DSetPMax { pd: u8, pn: u8, a: Reg, b: Src },
 
     // conversions; sizes in bytes
     F2F { d: Reg, b: Src, m: Mod, from: u8, to: u8, rnd: Rnd, int: bool, high: bool, ftz: bool, sat: bool, cc: bool },
@@ -476,6 +480,12 @@ pub enum Op {
     Shf { d: Reg, lo: Reg, hi: Reg, b: Src, right: bool, high: bool, wrap: bool, wide: bool, signed: bool, cc: bool },
     Bfe { d: Reg, a: Reg, b: Src, signed: bool, rev: bool, cc: bool },
     Bfi { d: Reg, a: Reg, b: Src, c: Src, cc: bool },
+    /// SM70 SGXT: the low `b` bits of a (b from 32 up: all of a), sign- (`signed`) or
+    /// zero-extended.
+    Sgxt { d: Reg, a: Reg, b: Src, signed: bool },
+    /// SM70 BMSK: `b` one bits from bit a up. `wrap`: a and b modulo 32; otherwise both are
+    /// clamped to 32 and the bits above bit 31 are dropped.
+    Bmsk { d: Reg, a: Reg, b: Src, wrap: bool },
     Flo { d: Reg, b: Src, not: bool, signed: bool, shift: bool, cc: bool },
     PopC { d: Reg, b: Src, not: bool },
     Prmt { d: Reg, a: Reg, b: Src, c: Src, mode: u8 },
@@ -486,6 +496,10 @@ pub enum Op {
     // predicates
     PSet { d: Reg, a: Pred, b: Pred, c: Pred, op1: BoolOp, op2: BoolOp, bf: bool, cc: bool },
     PSetP { pd: u8, pn: u8, a: Pred, b: Pred, c: Pred, op1: BoolOp, op2: BoolOp },
+    /// SM70 PLOP3 with a table that is no chain of two operations: pd = lut[a, b, c].
+    PLop3 { pd: u8, a: Pred, b: Pred, c: Pred, lut: u8 },
+    /// SM70 MATCH.ANY: the running lanes whose a (`wide`: a register pair) equals this lane's.
+    Match { d: Reg, a: Reg, wide: bool },
 
     S2R { d: Reg, sys: u8 },
     Vote { d: Reg, pd: u8, p: Pred, op: VoteOp },
@@ -503,6 +517,17 @@ pub enum Op {
     /// asynchronously); where `p` is false the shared bytes become zeros.
     Ldgsts { s: Reg, soff: i32, g: Reg, goff: i32, ty: MemTy, p: Pred },
     Atom { d: Reg, a: Reg, b: Reg, off: i32, op: AtomOp, ty: AtomTy, wide: bool },
+    /// SM70 generic addressing (LD, ST, ATOM): an address in the shared or local window
+    /// (`Host::window`) is shared or local memory, any other is global memory.
+    LdGen { d: Reg, a: Reg, off: i32, ty: MemTy, wide: bool },
+    StGen { r: Reg, a: Reg, off: i32, ty: MemTy, wide: bool },
+    AtomGen { d: Reg, a: Reg, b: Reg, off: i32, op: AtomOp, ty: AtomTy, wide: bool },
+    /// SM70 ATOMS.CAST.SPIN: where shared `[a + off]` holds b, c is stored; d is 1 where it
+    /// was, else 0. `wide`: b, c and the memory are register pairs and 64 bits.
+    CasS { d: Reg, a: Reg, off: i32, b: Reg, c: Reg, wide: bool },
+    /// SM80 REDUX: a reduced over the running lanes (And, Or, Xor, Add, Min, Max), to every
+    /// lane of d (a uniform register).
+    Redux { d: Reg, a: Reg, op: AtomOp, signed: bool },
     AtomS { d: Reg, a: Reg, b: Reg, off: i32, op: AtomOp, ty: AtomTy },
     Ald { d: Reg, a: Reg, v: Reg, addr: u16, n: u8, patch: bool, output: bool },
     Ast { r: Reg, a: Reg, v: Reg, addr: u16, n: u8, patch: bool },
