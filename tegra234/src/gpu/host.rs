@@ -84,6 +84,9 @@ struct Channel {
     /// Where an entry stopped (a semaphore acquire not yet satisfied, a fault): its push buffer and
     /// the word to go on from, so that the methods before it do not run again.
     resume: Option<(u64, u32)>,
+    /// GP_GET after the last entry this channel ran: a parked channel whose USERD no longer
+    /// reads so is a new channel at the same addresses (another process), not this one back.
+    last_get: Option<u32>,
 }
 
 /// The rest of a method packet: its data words still to come.
@@ -133,9 +136,11 @@ impl Host {
 
     /// A channel that was in a runlist before, with its state, if it is the same one (id,
     /// instance block and USERD).
-    fn unpark(&mut self, runlist: usize, id: u32, instance: u64, userd: u64) -> Option<Channel> {
+    fn unpark(&mut self, runlist: usize, id: u32, instance: u64, userd: u64, ram: &[u8]) -> Option<Channel> {
         let at = self.parked.iter().position(|(r, i, c)| *r == runlist && *i == id && c.instance == instance && c.userd == userd)?;
-        Some(self.parked.remove(at).2)
+        let channel = self.parked.remove(at).2;
+        let get = mmu::word(ram, userd.checked_add(GP_GET)?);
+        (channel.last_get.is_none() || channel.last_get == get).then_some(channel)
     }
 
     pub fn submit(&mut self, runlist: usize, lo: u32, hi: u32, count: u32, ram: &[u8]) {
@@ -171,7 +176,7 @@ impl Host {
                 }
                 None => None,
             };
-            let channel = channel.or_else(|| self.unpark(runlist, id, instance, userd)).unwrap_or(Channel {
+            let channel = channel.or_else(|| self.unpark(runlist, id, instance, userd, ram)).unwrap_or(Channel {
                 instance,
                 userd,
                 ..Channel::default()
@@ -279,6 +284,7 @@ impl Host {
             channel.threed.flush(&mut memory)?;
             get = (get + 1) & (entries - 1);
             memory.ram[get_offset..get_offset + 4].copy_from_slice(&get.to_le_bytes());
+            channel.last_get = Some(get);
             // The push-buffer GET pointers: drivers poll them to reuse push-buffer space.
             let end = address + u64::from(words) * 4;
             for (low, high) in [
@@ -624,6 +630,13 @@ mod tests {
         assert!(h.channels[1].is_empty());
         h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
         assert_eq!(h.channels[1][&0x1ff].classes[1], 0xc7c0);
+        // a new channel at the same addresses, after the old one ran (its USERD's GP_GET is back at
+        // 0), starts afresh: another process's channel (cuda-samples' simpleCUBLAS failed after
+        // 50 other programs inherited a stale one)
+        h.channels[1].get_mut(&0x1ff).unwrap().last_get = Some(5);
+        h.submit(1, 0, 0, 0, &ram);
+        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
+        assert_eq!(h.channels[1][&0x1ff].classes[1], 0);
         // a different channel under the same id starts afresh
         runlist(&mut ram, &[(0x1ff, inst + 0x8000, userd)]);
         h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
