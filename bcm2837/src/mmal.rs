@@ -245,7 +245,8 @@ struct Component {
     ports: Vec<Port>,
     inputs: usize,
     decoder: Option<Box<dyn VideoDecoder>>,
-    /// decoded pictures waiting for an output buffer
+    /// decoded pictures waiting for an output buffer (at most `video::READY_MAX`; the decoder
+    /// holds the stream behind them undecoded)
     frames: VecDeque<Picture>,
     /// the output format last announced with a format-changed event (coded and visible size)
     announced: Option<(u32, u32, u32, u32)>,
@@ -556,7 +557,12 @@ impl Mmal {
 
     fn run_decoder(&mut self, k: usize, ram: &mut [u8], out: &mut Outbox) {
         let inp = 1;
-        while self.components[k].ports[inp].enabled {
+        loop {
+            self.decoder_output(k, ram, out);
+            // the firmware decodes into the output buffers: while pictures wait for one, it
+            // takes no more input (the guest's input buffers stay queued, as on the hardware)
+            let c = &self.components[k];
+            if !c.ports[inp].enabled || c.frames.len() >= video::READY_MAX || c.decoder.as_ref().is_some_and(|d| d.busy()) { break; }
             let Some(b) = self.components[k].ports[inp].bufs.pop_front() else { break };
             let data = self.input_data(k, inp, &b, ram);
             let flags = get32(&b, buf::FLAGS);
@@ -567,17 +573,25 @@ impl Mmal {
             if let Some(d) = c.decoder.as_mut() {
                 if !data.is_empty() { d.push(&data, pts); }
                 if flags & FLAG_EOS != 0 { d.flush(); }
-                let before = c.frames.len();
-                while let Some(p) = d.pop() { c.frames.push_back(p); }
-                if trace { eprintln!("[mmal] component {}: {} bytes in (flags {flags:#x}, pts {pts:?}), {} pictures out", c.handle, data.len(), c.frames.len() - before); }
+                if trace { eprintln!("[mmal] component {}: {} bytes in (flags {flags:#x}, pts {pts:?}){}", c.handle, data.len(), if d.busy() { ", decoder busy" } else { "" }); }
             }
             if flags & FLAG_EOS != 0 { c.eos = true; }
             // the buffer comes back once what it gave is out (after the format-changed event,
             // as the firmware does)
             c.held.push_back(b);
-            self.decoder_output(k, ram, out);
         }
-        self.decoder_output(k, ram, out);
+    }
+
+    /// Take decoded pictures from the decoder, up to `video::READY_MAX` waiting; it decodes
+    /// more of the stream as they are taken. With fewer than that waiting afterwards, the
+    /// decoder has nothing more decoded or queued.
+    fn take_pictures(&mut self, k: usize) {
+        let c = &mut self.components[k];
+        let Some(d) = c.decoder.as_mut() else { return };
+        while c.frames.len() < video::READY_MAX {
+            let Some(p) = d.pop() else { break };
+            c.frames.push_back(p);
+        }
     }
 
     /// The format-changed event for pictures of `w` x `h` (`visible` of it shown), unless that
@@ -609,6 +623,7 @@ impl Mmal {
     fn decoder_output(&mut self, k: usize, ram: &mut [u8], out: &mut Outbox) {
         let outp = 2;
         loop {
+            self.take_pictures(k);
             let c = &mut self.components[k];
             let Some(p) = c.frames.front() else { break };
             let (w, h, visible) = (p.width, p.height, p.visible);
@@ -1004,6 +1019,54 @@ mod tests {
         let outs = c.buffer(dec, pout, out_h, 1 << 16, 0, 0, TIME_UNKNOWN);
         let ports: Vec<u32> = outs.iter().map(|o| match o { Out::Data(d) => get32(d, buf::DRV_PORT), _ => 0 }).collect();
         assert_eq!(ports, vec![pout, pin]);
+    }
+
+    /// One input buffer holding hundreds of pictures of a few bytes each (as skipped pictures
+    /// are) and no output buffers: at most `READY_MAX` decoded pictures wait, the rest of the
+    /// stream waits undecoded and the next input buffer stays queued, as with the firmware,
+    /// which decodes into the guest's buffers. Every picture still comes out, in order.
+    #[test]
+    fn decoded_pictures_waiting_for_buffers_are_bounded() {
+        let mut c = Client::new();
+        let (dec, _, _) = c.create("ril.video_decode");
+        let pin = port_handle(&c.port(dec, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(dec, PORT_OUTPUT, 0));
+        for p in [pin, pout] { c.param_set(dec, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[dec]));
+        c.action(dec, pin, ACTION_ENABLE);
+        c.action(dec, pout, ACTION_ENABLE);
+        let n = 300;
+        let stream = video::tests::stream(64, 64, n);
+        let in_h = c.import(0x10_0000, 1 << 16);
+        write_bytes(&mut c.ram, 0x10_0000, &stream);
+        let outs = c.buffer(dec, pin, in_h, 1 << 16, stream.len() as u32, 0, 0);
+        assert_eq!(outs.len(), 1, "the format-changed event only");
+        // the end of stream behind it
+        let eos_h = c.import(0x18_0000, 4096);
+        assert!(c.buffer(dec, pin, eos_h, 4096, 0, FLAG_EOS, TIME_UNKNOWN).is_empty());
+        let waiting = |c: &Client| c.mmal.components[0].frames.len();
+        assert!(waiting(&c) <= video::READY_MAX, "{} pictures decoded ahead", waiting(&c));
+        assert_eq!(c.mmal.components[0].ports[1].bufs.len(), 1, "the end-of-stream buffer stays queued");
+        // output buffers one at a time: every picture, in order, then the end of stream, and
+        // both input buffers back
+        let out_h = c.import(0x20_0000, 1 << 16);
+        let (mut pictures, mut eos, mut inputs) = (0, false, 0);
+        for _ in 0..n + 1 {
+            for o in c.buffer(dec, pout, out_h, 1 << 16, 0, 0, TIME_UNKNOWN) {
+                let Out::Data(m) = o else { continue };
+                if get32(&m, 4) != BUFFER_TO_HOST { continue; }
+                if get32(&m, buf::DRV_PORT) == pin { inputs += 1; continue; }
+                if get32(&m, buf::LENGTH) == 64 * 64 * 3 / 2 {
+                    // the stand-in's marker moves 8 pixels a picture: picture k has it at 8k % 48
+                    let x = (0..64).find(|&x| c.ram[0x20_0000 + 24 * 64 + x] == 235).unwrap();
+                    assert_eq!(x, pictures * 8 % 48, "picture {pictures} in order");
+                    pictures += 1;
+                }
+                if get32(&m, buf::FLAGS) & FLAG_EOS != 0 { eos = true; }
+            }
+            assert!(waiting(&c) <= video::READY_MAX);
+        }
+        assert_eq!((pictures, eos, inputs), (n, true, 2));
     }
 
     /// With the real decoder: the format is announced once the first picture starts, though

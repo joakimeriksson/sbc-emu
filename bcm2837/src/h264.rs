@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use rust_h264::decoder::{Frame, OrderedDecoder};
 
-use crate::video::{unescape, Bits, Picture, VideoDecoder, H264};
+use crate::video::{unescape, Bits, Picture, VideoDecoder, H264, READY_MAX};
 
 /// What a sequence parameter set says that the decoder's client needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,13 +183,17 @@ pub struct H264Decoder {
     /// the SPS of the picture last started: the format of the pictures to come
     active: Option<SpsInfo>,
     out: VecDeque<Picture>,
+    /// complete NAL units wait in `buf` ([`READY_MAX`] pictures were ready); the end of stream
+    /// seen, to finish once they are decoded
+    backlog: bool,
+    eos: bool,
     /// NAL units the decoder refused (corrupt or unsupported), for tracing
     pub errors: u32,
 }
 
 impl Default for H264Decoder {
     fn default() -> Self {
-        H264Decoder { buf: Vec::new(), base: 0, scanned: 0, starts: Vec::new(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), errors: 0 }
+        H264Decoder { buf: Vec::new(), base: 0, scanned: 0, starts: Vec::new(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), backlog: false, eos: false, errors: 0 }
     }
 }
 
@@ -203,7 +207,8 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl H264Decoder {
-    /// Hand every complete NAL unit in `buf` to the decoder; with `all`, the last one too.
+    /// Hand the complete NAL units in `buf` to the decoder while fewer than [`READY_MAX`]
+    /// pictures are ready; with `all`, the last one too.
     fn scan(&mut self, all: bool) {
         let mut k = self.scanned;
         while k + 3 <= self.buf.len() {
@@ -212,6 +217,7 @@ impl H264Decoder {
         }
         self.scanned = k;
         let n = self.starts.len();
+        self.backlog = false;
         if n == 0 {
             // no start code yet: keep a little in case one is split across buffers
             if all || self.buf.len() > MAX_NAL {
@@ -225,21 +231,26 @@ impl H264Decoder {
         }
         let complete = if all { n } else { n - 1 };
         let buf = std::mem::take(&mut self.buf);
-        for w in 0..complete {
-            let begin = self.starts[w];
-            let mut end = self.starts.get(w + 1).copied().unwrap_or(buf.len());
+        let mut done = 0;
+        while done < complete && self.out.len() < READY_MAX {
+            let begin = self.starts[done];
+            let mut end = self.starts.get(done + 1).copied().unwrap_or(buf.len());
             // a 4-byte start code (or trailing_zero_8bits) leaves zeros after the unit
             while end > begin + 3 && buf[end - 1] == 0 { end -= 1; }
             self.nal(&buf[begin..end], self.base + begin as u64 + 3);
+            done += 1;
         }
         self.buf = buf;
-        let used = if all { self.buf.len() } else { self.starts[n - 1] };
+        self.backlog = done < complete;
+        // what is left starts at the first unit not handed over (the last, incomplete one
+        // when there is no backlog)
+        let used = if done == n { self.buf.len() } else { self.starts[done] };
         self.buf.drain(..used);
         self.base += used as u64;
         self.scanned -= used.min(self.scanned);
-        self.starts.clear();
-        if !all { self.starts.push(0); }
-        if self.buf.len() > MAX_NAL {
+        self.starts.drain(..done);
+        for s in self.starts.iter_mut() { *s -= used; }
+        if !self.backlog && self.buf.len() > MAX_NAL {
             // a unit this long is not a picture's: drop it
             self.base += self.buf.len() as u64;
             self.buf.clear();
@@ -428,7 +439,28 @@ impl VideoDecoder for H264Decoder {
     }
 
     fn flush(&mut self) {
-        self.scan(true);
+        self.eos = true;
+        self.pump();
+    }
+
+    fn pop(&mut self) -> Option<Picture> {
+        if self.out.len() < READY_MAX { self.pump(); }
+        self.out.pop_front()
+    }
+
+    fn reset(&mut self) { *self = H264Decoder::default(); }
+
+    fn format(&self) -> Option<(u32, u32, (u32, u32))> { self.active.map(|s| (s.width, s.height, s.visible)) }
+
+    fn busy(&self) -> bool { self.backlog || self.eos }
+}
+
+impl H264Decoder {
+    /// Decode what the ready pictures leave room for; at the end of stream, once every unit is
+    /// decoded, release the pictures held for reordering and start a new decoder.
+    fn pump(&mut self) {
+        self.scan(self.eos);
+        if !self.eos || self.backlog { return; }
         if let Some(dec) = self.dec.as_mut() {
             if let Some(f) = guarded(|| dec.flush_with_meta()) {
                 for (frame, m) in f { self.emit(frame, m); }
@@ -439,12 +471,6 @@ impl VideoDecoder for H264Decoder {
         let (out, params, sps, pps) = (std::mem::take(&mut self.out), std::mem::take(&mut self.params), std::mem::take(&mut self.sps), std::mem::take(&mut self.pps));
         *self = H264Decoder { out, params, sps, pps, errors: self.errors, ..H264Decoder::default() };
     }
-
-    fn pop(&mut self) -> Option<Picture> { self.out.pop_front() }
-
-    fn reset(&mut self) { *self = H264Decoder::default(); }
-
-    fn format(&self) -> Option<(u32, u32, (u32, u32))> { self.active.map(|s| (s.width, s.height, s.visible)) }
 }
 
 #[cfg(test)]

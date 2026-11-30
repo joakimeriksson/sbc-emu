@@ -339,7 +339,18 @@ pub trait VideoDecoder: Send {
     /// a picture, before that picture is out (a decoder that holds pictures for reordering
     /// would otherwise announce it late); None if not known (the first picture announces it).
     fn format(&self) -> Option<(u32, u32, (u32, u32))> { None }
+    /// Stream is queued that the decoder has not decoded yet, because [`READY_MAX`] pictures
+    /// wait to be popped: the caller holds back further input until `pop` has taken some.
+    fn busy(&self) -> bool { false }
 }
+
+/// The most decoded pictures a decoder keeps ready to `pop`; it decodes more of the queued
+/// stream as they are taken (`push` and `flush` decode only that far). The firmware decodes
+/// into the guest's output buffers and stops, input buffers and all, while it has none, so the
+/// pictures waiting for a buffer stay few however many a guest packs into one input buffer
+/// (a few bytes of skipped pictures each). With the reorder buffer (at most 16 pictures) this
+/// bounds a decoder's host memory.
+pub const READY_MAX: usize = 4;
 
 /// The decoders this build has, by input encoding: H.264 with the `h264` feature (`h264.rs`),
 /// otherwise the stand-in.
@@ -454,25 +465,41 @@ pub struct TestPatternDecoder {
     sps: Option<SpsSize>,
     out: std::collections::VecDeque<Picture>,
     count: u32,
+    /// complete NAL units wait in `buf` ([`READY_MAX`] pictures were ready); the end of stream
+    /// seen, to finish once they are decoded
+    backlog: bool,
+    eos: bool,
 }
 
 impl TestPatternDecoder {
-    /// Handle complete NAL units in `buf`; with `all`, the last one too (end of stream).
+    /// Handle complete NAL units in `buf` while fewer than [`READY_MAX`] pictures are ready;
+    /// with `all`, the last one too (end of stream).
     fn scan(&mut self, all: bool) {
         let starts: Vec<usize> = (0..self.buf.len().saturating_sub(2)).filter(|&k| self.buf[k] == 0 && self.buf[k + 1] == 0 && self.buf[k + 2] == 1).collect();
         let n = starts.len();
+        self.backlog = false;
         if n == 0 { return; }
         // the last unit is complete only at the end of the stream
-        for w in 0..if all { n } else { n - 1 } {
-            let begin = starts[w] + 3;
-            let mut end = starts.get(w + 1).copied().unwrap_or(self.buf.len());
+        let complete = if all { n } else { n - 1 };
+        let mut done = 0;
+        while done < complete && self.out.len() < READY_MAX {
+            let begin = starts[done] + 3;
+            let mut end = starts.get(done + 1).copied().unwrap_or(self.buf.len());
             // a 4-byte start code (or trailing_zero_8bits) leaves zeros after the unit
             while end > begin && self.buf[end - 1] == 0 { end -= 1; }
             let nal = self.buf[begin..end].to_vec();
             self.nal(&nal);
+            done += 1;
         }
-        let used = if all { self.buf.len() } else { starts[n - 1] };
+        self.backlog = done < complete;
+        let used = if done == n { self.buf.len() } else { starts[done] };
         self.buf.drain(..used);
+    }
+
+    /// Decode what the ready pictures leave room for; finish the end of stream once all is.
+    fn pump(&mut self) {
+        self.scan(self.eos);
+        if self.eos && !self.backlog { self.buf.clear(); self.eos = false; }
     }
 
     fn nal(&mut self, nal: &[u8]) {
@@ -521,9 +548,13 @@ impl VideoDecoder for TestPatternDecoder {
         self.buf.extend_from_slice(data);
         self.scan(false);
     }
-    fn flush(&mut self) { self.scan(true); self.buf.clear(); }
-    fn pop(&mut self) -> Option<Picture> { self.out.pop_front() }
+    fn flush(&mut self) { self.eos = true; self.pump(); }
+    fn pop(&mut self) -> Option<Picture> {
+        if self.out.len() < READY_MAX { self.pump(); }
+        self.out.pop_front()
+    }
     fn reset(&mut self) { *self = TestPatternDecoder::default(); }
+    fn busy(&self) -> bool { self.backlog || self.eos }
 }
 
 #[cfg(test)]
