@@ -425,6 +425,21 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             let add = |d: Reg, a: Reg, b: Reg, x: bool| Op::IAdd3 { d, a, b: Src::Reg(b), c: RZ, neg: [false; 3], half: [0; 3], shift: 0, x, cc: true };
             return Some(vec![add(scratch(), g, uniform, false), add(scratch() + 1, g + 1, uniform + 1, true), Op::Ldgsts { s, soff, g: scratch(), goff, ty, p }]);
         }
+        // LDGSTS [Rs + URn + soff], [Rg.64 + goff]: the uniform register (bits 64..) on the shared
+        // side (batchCUBLAS: LDGSTS.E.LTC128B.64 [R64+UR19], [R76.64])
+        0xdae => {
+            let ty = mem_ty(w.f(73, 3))?;
+            let (s, soff, g, goff) = (w.reg(16), w.sf(44, 20), w.reg(24), w.sf(32, 12));
+            let uniform = w.ureg(64);
+            let p = w.pred(87, 90);
+            if uniform == RZ {
+                return one(Op::Ldgsts { s, soff, g, goff, ty, p });
+            }
+            return Some(vec![
+                Op::IScAdd { d: scratch(), a: s, b: Src::Reg(uniform), shift: 0, neg_a: false, neg_b: false, cc: false },
+                Op::Ldgsts { s: scratch(), soff, g, goff, ty, p },
+            ]);
+        }
         0x941 => return one(Op::Sync { cond: 15 }),
         0x95b => return one(Op::Kil { cond: 15 }),
         // BAR.SYNC; BAR.RED.POPC/AND/OR (bit 78, the operation in bits 74..76) of a predicate
@@ -463,6 +478,13 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             return one(Op::Ldc { d: w.reg(16), idx: w.f(54, 5) as u8, a: w.reg(24), off: w.sf(38, 16), ty, mode: w.f(78, 2) as u8 });
         }
         // (0x38x: the same without a uniform register)
+        // ST [a + off], data with a generic address and no uniform register: unlike STG's, its
+        // offset is at bits 32..56 and its data register at 64 (batchCUBLAS: @P4 ST.E.64
+        // [R56+0x100], R16, nvdisasm); bit 72 is .E, a 64-bit address
+        0x385 => {
+            let ty = mem_ty(w.f(73, 3))?;
+            return one(Op::StGen { r: w.reg(64), a: w.reg(24), off: w.sf(32, 24), ty, wide: w.b(72) });
+        }
         0x381 | 0x386 | 0x383 | 0x387 | 0x384 | 0x388 => {
             let ty = mem_ty(w.f(73, 3))?;
             let (a, off, data, d) = (w.reg(24), w.sf(40, 24), w.reg(32), w.reg(16));
@@ -841,7 +863,13 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             if !w.b(76) && !w.b(80) {
                 return one(Op::Shl { d, a: s.a, b: s.b, wrap: w.b(75), x: false, cc: false });
             }
-            Op::Shf { d, lo: s.a, hi: reg_of(s.c)?, b: s.b, right: w.b(76), high: w.b(80), wrap: w.b(75), wide: ty < 2, signed: ty == 0 || ty == 2, cc: false }
+            // (a constant high word goes through the scratch register: matrixMulDrv's
+            // SHF.L.U64.HI R6, R2, R5, c[0x0][0x184])
+            let shf = |hi| Op::Shf { d, lo: s.a, hi, b: s.b, right: w.b(76), high: w.b(80), wrap: w.b(75), wide: ty < 2, signed: ty == 0 || ty == 2, cc: false };
+            match s.c {
+                Src::Reg(hi) => shf(hi),
+                c => return Some(vec![Op::Mov { d: scratch(), b: c, lanes: 15 }, shf(scratch())]),
+            }
         }
         // F2FP.PACK_AB (bits 72.. 0: two F32 into F16)
         (0x03e, false) if w.f(72, 3) == 0 => Op::PackHalves { d, a: s.a, b: s.b, rnd: w.rnd(78) },
@@ -1485,6 +1513,12 @@ mod tests {
         assert_eq!(ops(0x000fe20000000000_000000030205721b), vec![Op::Bmsk { d: 5, a: 2, b: Src::Reg(3), wrap: false }]);
         // @!P2 BRA.U 0xb0 at 0 (cuBLAS, nvdisasm)
         assert_eq!(decode(0, 0x000fea0003800000_000000a10000a947)[0], Inst { pred: Pred { idx: 2, not: true }, op: Op::Bra { t: 0xb0, cond: 15, all: false } });
+        // @P3 ST.E.64 [R56], R18 (generic, batchCUBLAS); LDGSTS.E.LTC128B.64 [R64+UR19], [R76.64];
+        // SHF.L.U64.HI R6, R2, R5, c[0x0][0x184] (nvdisasm)
+        assert_eq!(ops(0x00c5e80000100b12_0000000038003385), vec![Op::StGen { r: 18, a: 56, off: 0, ty: MemTy::B64, wide: true }]);
+        assert_eq!(ops(0x0025e40000100b10_0000010038004385), vec![Op::StGen { r: 16, a: 56, off: 0x100, ty: MemTy::B64, wide: true }]);
+        assert!(matches!(ops(0x0005e2000b920b53_000000004c400dae)[..], [Op::IScAdd { a: 64, b: Src::Reg(_), .. }, Op::Ldgsts { g: 76, ty: MemTy::B64, .. }]));
+        assert!(matches!(ops(0x040fe40000010205_0000610002067619)[..], [Op::Mov { b: Src::Cb(0, 0x184), .. }, Op::Shf { d: 6, lo: 2, b: Src::Reg(5), .. }]));
         // MUFU.TANH R0, R0 (cuBLAS, nvdisasm)
         assert_eq!(ops(0x000e240000002400_0000000000007308), vec![Op::Mufu { d: 0, a: 0, m: Mod::default(), op: Mufu::Tanh, sat: false }]);
         // UBREV UR4, UR5 (SobolQRNG, JIT-compiled by the driver)

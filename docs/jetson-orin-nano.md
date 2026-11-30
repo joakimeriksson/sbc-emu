@@ -781,14 +781,14 @@ same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2),
 `tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
 8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
 
-The list has 66 programs, all passing (SAMPLES_TIME):
+The list has 64 programs, all passing (SAMPLES_TIME). The GPU stays powered while they run, except
+for `idle`, which lets Linux runtime-suspend it:
 
 - utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
   `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
   `cppIntegration`, `cppOverload`, `fp16ScalarProduct`, `matrixMul`, `matrixMulDrv`, `mergeSort`,
-  `simpleAtomicIntrinsics`, `simpleCallback`, `simpleCooperativeGroups`, `simpleHyperQ`,
-  `simpleMultiCopy`, `simpleOccupancy`, `simplePitchLinearTexture`, `simplePrintf`,
-  `simpleStreams`, `simpleSurfaceWrite`, `simpleTemplates`, `simpleTexture`, `simpleTextureDrv`,
+  `simpleAtomicIntrinsics`, `simpleCallback`, `simpleHyperQ`, `simpleMultiCopy`,
+  `simpleOccupancy`, `simplePitchLinearTexture`, `simpleStreams`, `simpleSurfaceWrite`, `simpleTemplates`, `simpleTexture`, `simpleTextureDrv`,
   `simpleVoteIntrinsics`, `simpleZeroCopy`, `template`;
 - concepts and features: `convolutionSeparable`, `histogram`, `inlinePTX`, `MC_EstimatePiInlineP`,
   `reduction`, `reductionMultiBlockCG`, `scalarProd`, `shfl_scan`, `sortingNetworks`,
@@ -921,9 +921,13 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   `radixSortThrust`'s (CUB's onesweep sort) kernels write past their buffers (GPU page faults);
   `scan`'s results differ; `eigenvalues` and `UnifiedMemoryPerf` spin (above); the CUDA graph
   samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
-  hang with a channel at a semaphore acquire that nothing releases.
+  hang with a channel at a semaphore acquire that nothing releases; `simplePrintf` and
+  `simpleCooperativeGroups` call the driver's routines through a register (CALL.ABS.NOINC Rn,
+  not decoded). `simpleCUBLAS` failed (wrong result, no fault) the first time it ran right after
+  boot with the GPU left to runtime-suspend, and passed after that and with the GPU kept on.
 - The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
-  register, and DSETP's MIN form (only MAX was seen); a kernel stops at the first such
+  register, generic LD without a uniform register (0x380), and DSETP's MIN form (only MAX was
+  seen); a kernel stops at the first such
   instruction (`[maxwell] sm70 unknown`). The tensor cores' FP16/FP32 sums are made in f64 and
   rounded once per instruction, not as the hardware's adders do.
 - A kernel whose uniform registers do not fit below RZ keeps them past R255 and runs

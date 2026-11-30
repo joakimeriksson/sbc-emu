@@ -71,7 +71,10 @@ cp "$cudalib/libcudart.so.12.6.68" "$work/root/lib/libcudart.so.12"
 
 # the samples, and a runner that prints one SAMPLE_RESULT line for each
 need_cublas=
-printf '#!/bin/sh\ncd /s\n' > "$work/root/s/run.sh"
+# The GPU stays powered (Linux would runtime-suspend it between samples); `idle` lets it
+# suspend, to check that a CUDA context survives the resume.
+power=/sys/bus/platform/devices/17000000.gpu/power/control
+printf '#!/bin/sh\ncd /s\necho on > %s\n' "$power" > "$work/root/s/run.sh"
 while read -r name dir libs args; do
     case "$name" in '#'* | '') continue ;; esac
     if [ $# -gt 0 ]; then
@@ -80,10 +83,12 @@ while read -r name dir libs args; do
     [ -x "$samples/bin/$name/$name" ] || { echo "not built: $name" >&2; continue; }
     cp -R "$samples/bin/$name" "$work/root/s/"
     case "$libs" in *cublas*) need_cublas=1 ;; esac
+    [ "$name" = idle ] && echo "echo auto > $power" >> "$work/root/s/run.sh"
     cat >> "$work/root/s/run.sh" <<EOF
 cd /s/$name; s=\$(date +%s); timeout ${SBC_SAMPLE_TIMEOUT:-600} ./$name $args < /dev/null > /tmp/out 2>&1; rc=\$?
 cat /tmp/out; echo "SAMPLE_""RESULT $name rc=\$rc secs=\$((\$(date +%s) - s))"
 EOF
+    [ "$name" = idle ] && echo "echo on > $power" >> "$work/root/s/run.sh"
 done < tests/gpu/orin/samples.txt
 if [ -n "$need_cublas" ]; then
     cp "$cudalib/libcublas.so.12.6.1.4" "$work/root/lib/libcublas.so.12"
@@ -98,8 +103,7 @@ chmod +x "$work/root/s/run.sh"
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
     -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
     scripts/jetson-orin-nano-gpu-power.txt > "$work/samples.txt"
-# nvgpu's channel watchdog off (an interpreted kernel can take longer than it allows). Linux
-# runtime-suspends the GPU between samples, as on the module: each sample resumes it.
+# nvgpu's channel watchdog off (an interpreted kernel can take longer than it allows)
 cat >> "$work/samples.txt" <<'EOF'
 serial mount -t debugfs none /sys/kernel/debug 2>/dev/null; for t in /sys/kernel/debug/*gpu*/timeouts_enabled; do echo 0 > $t; done; mkdir -p /tmp; mount -t tmpfs tmp /tmp; export LD_LIBRARY_PATH=/lib; /s/run.sh\r
 wait-serial SAMPLES_DONE

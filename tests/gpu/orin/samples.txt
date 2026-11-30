@@ -4,7 +4,8 @@
 # whose clang-made PTX NVIDIA's compiler rejects, as ptxas does; and the ones that fail here,
 # docs/jetson-orin-nano.md, "Known not to work": simpleCubemapTexture, simpleLayeredTexture,
 # dct8x8, eigenvalues, radixSortThrust, scan, the CUDA graph samples (graphMemoryFootprint,
-# graphMemoryNodes, jacobiCudaGraphs, simpleCudaGraphs) and UnifiedMemoryPerf)
+# graphMemoryNodes, jacobiCudaGraphs, simpleCudaGraphs), UnifiedMemoryPerf, and simplePrintf and
+# simpleCooperativeGroups, which call through a register: CALL.ABS.NOINC Rn)
 # NAME  DIRECTORY-UNDER-Samples  EXTRA-LINK-LIBRARIES (- for none)  [ARGUMENTS for the run]
 deviceQuery 1_Utilities/deviceQuery -
 deviceQueryDrv 1_Utilities/deviceQueryDrv -lcuda
@@ -21,12 +22,10 @@ matrixMul 0_Introduction/matrixMul -
 mergeSort 0_Introduction/mergeSort -
 simpleAtomicIntrinsics 0_Introduction/simpleAtomicIntrinsics -
 simpleCallback 0_Introduction/simpleCallback -lpthread
-simpleCooperativeGroups 0_Introduction/simpleCooperativeGroups -
 simpleHyperQ 0_Introduction/simpleHyperQ -
 simpleMultiCopy 0_Introduction/simpleMultiCopy -
 simpleOccupancy 0_Introduction/simpleOccupancy -
 simplePitchLinearTexture 0_Introduction/simplePitchLinearTexture -
-simplePrintf 0_Introduction/simplePrintf -
 simpleStreams 0_Introduction/simpleStreams -
 simpleSurfaceWrite 0_Introduction/simpleSurfaceWrite -
 simpleTemplates 0_Introduction/simpleTemplates -
