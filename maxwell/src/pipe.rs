@@ -247,6 +247,15 @@ impl Pipe {
         self.programs.clear();
     }
 
+    /// Drops what only speeds up the next work: the workers (with their compute warps and
+    /// local memory), the binning lists and the decoded programs. For an engine kept while
+    /// its channel is out of the runlists.
+    pub fn release(&mut self) {
+        self.workers = Vec::new();
+        self.bins = Vec::new();
+        self.invalidate_shaders();
+    }
+
     /// Memory may have changed behind the engine's back (a new submission).
     pub fn invalidate(&mut self) {
         self.invalidate_textures();

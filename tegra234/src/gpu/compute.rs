@@ -43,6 +43,16 @@ impl Compute {
         self.pipe.invalidate();
     }
 
+    /// The channel is parked: its workers and caches go (`Pipe::release`).
+    pub fn release(&mut self) {
+        self.pipe.release();
+    }
+
+    #[cfg(test)]
+    pub fn pipe(&mut self) -> &mut maxwell::pipe::Pipe {
+        &mut self.pipe
+    }
+
     fn launch(&mut self, qmd: u64, memory: &mut View) -> Option<()> {
         let mut guest = Guest::new(memory);
         self.engine

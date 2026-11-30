@@ -24,7 +24,12 @@ const MAX_WORDS: u32 = (1 << 21) - 1;
 const PBDMA: u32 = 0x040000;
 const PBDMA_STRIDE: u64 = 0x800;
 const PBDMA_COUNT: u64 = 6;
-const CHANNEL_RAM: u32 = 0x900000;
+pub(super) const CHANNEL_RAM: u32 = 0x900000;
+/// CHRAM: a word per channel id, from `CHANNEL_RAM` for runlist 0 and 0x10000 on for runlist 1.
+const CHRAM_CHANNELS: u64 = 512;
+/// NV_CHRAM_CHANNEL_UPDATE_CLEAR_CHANNEL: nvgpu unbinds a channel it frees so (ga10b's
+/// channel unbind), before the runlist update that takes it out.
+const CLEAR_CHANNEL: u32 = 0xffff_ffff;
 const VALID: u32 = 1 << 31;
 
 pub(super) fn read_config(offset: u64) -> Option<u32> {
@@ -61,6 +66,8 @@ pub(super) struct Host {
     /// where they stopped): a channel's context lives in its instance block, not in the runlist,
     /// so the same channel coming back goes on as it was. Oldest first, at most `PARKED`.
     parked: Vec<(usize, u32, Channel)>,
+    /// Channel ids (by runlist) whose CHRAM entry was last written CLEAR_CHANNEL: unbound.
+    cleared: [std::collections::HashSet<u32>; 2],
     pub submissions: u64,
     pub nonstall_pending: bool,
     /// The instance block of the channel the graphics engine last ran: FECS's current context.
@@ -87,6 +94,13 @@ struct Channel {
     /// GP_GET after the last entry this channel ran: a parked channel whose USERD no longer
     /// reads so is a new channel at the same addresses (another process), not this one back.
     last_get: Option<u32>,
+    /// Parked after nvgpu unbound it (CLEAR_CHANNEL), with no GPU reset since: the channel was
+    /// freed, and one at the same id, instance block and USERD is another (a new process).
+    /// Runtime suspend unbinds the channels too, but a reset follows, which keeps them.
+    unbound: bool,
+    /// Parked by a GPU reset (runtime suspend), which keeps a channel that has not finished an
+    /// entry yet; a runlist update without one keeps only a channel whose GP_GET is where it was.
+    through_reset: bool,
 }
 
 /// The rest of a method packet: its data words still to come.
@@ -102,14 +116,35 @@ struct Packet {
 const PARKED: usize = 64;
 
 impl Host {
-    /// Keeps the channels a runlist no longer has, in case they come back.
+    /// Keeps the channels a runlist no longer has, in case they come back, without their
+    /// engines' workers and caches (each compute engine's can hold up to `MAX_LOCAL` of local
+    /// memory). One nvgpu unbound is marked so (`Channel::unbound`).
     fn park(&mut self, runlist: usize, gone: HashMap<u32, Channel>) {
-        for (id, channel) in gone {
+        for (id, mut channel) in gone {
+            channel.unbound = self.cleared[runlist].remove(&id);
+            channel.through_reset = false;
+            channel.release();
             self.parked.retain(|(r, i, c)| !(*r == runlist && *i == id && c.instance == channel.instance));
             self.parked.push((runlist, id, channel));
         }
         let extra = self.parked.len().saturating_sub(PARKED);
         self.parked.drain(..extra);
+    }
+
+    /// A write to a channel's CHRAM word (`offset` from BAR0): CLEAR_CHANNEL marks the channel
+    /// unbound, anything else (enable, disable, fault resets) bound.
+    pub fn chram_write(&mut self, offset: u64, value: u32) {
+        for runlist in 0..2 {
+            let start = u64::from(CHANNEL_RAM) + 0x10000 * runlist as u64;
+            if (start..start + 4 * CHRAM_CHANNELS).contains(&offset) {
+                let id = ((offset - start) / 4) as u32;
+                if value == CLEAR_CHANNEL {
+                    self.cleared[runlist].insert(id);
+                } else {
+                    self.cleared[runlist].remove(&id);
+                }
+            }
+        }
     }
 
     /// The engines' reset (power gating): the registers and runlists go, the channels' contexts
@@ -120,11 +155,18 @@ impl Host {
         let mut parked = std::mem::take(&mut self.parked);
         let channels = std::mem::take(&mut self.channels);
         *self = Host::default();
+        // (the channels runtime suspend unbound and took out of the runlists come back)
+        for (_, _, channel) in &mut parked {
+            channel.unbound = false;
+            channel.through_reset = true;
+        }
         for (runlist, gone) in channels.into_iter().enumerate() {
             for (id, mut channel) in gone {
                 // what was being decoded is not resumed: the driver submits again from GP_GET
                 channel.packet = None;
                 channel.resume = None;
+                channel.release();
+                channel.through_reset = true;
                 parked.retain(|(r, i, c)| !(*r == runlist && *i == id && c.instance == channel.instance));
                 parked.push((runlist, id, channel));
             }
@@ -134,13 +176,18 @@ impl Host {
         self.parked = parked;
     }
 
-    /// A channel that was in a runlist before, with its state, if it is the same one (id,
-    /// instance block and USERD).
+    /// A channel that was in a runlist before, with its state, if it is the same one: the same
+    /// id, instance block and USERD, not unbound since (`Channel::unbound`), and its USERD's
+    /// GP_GET where it left it (one that never finished an entry only through a reset).
     fn unpark(&mut self, runlist: usize, id: u32, instance: u64, userd: u64, ram: &[u8]) -> Option<Channel> {
         let at = self.parked.iter().position(|(r, i, c)| *r == runlist && *i == id && c.instance == instance && c.userd == userd)?;
         let channel = self.parked.remove(at).2;
         let get = mmu::word(ram, userd.checked_add(GP_GET)?);
-        (channel.last_get.is_none() || channel.last_get == get).then_some(channel)
+        let same = match channel.last_get {
+            Some(last) => get == Some(last),
+            None => channel.through_reset,
+        };
+        (!channel.unbound && same).then_some(channel)
     }
 
     pub fn submit(&mut self, runlist: usize, lo: u32, hi: u32, count: u32, ram: &[u8]) {
@@ -303,6 +350,12 @@ impl Host {
 }
 
 impl Channel {
+    /// Out of the runlists: what the engines keep only to be faster goes.
+    fn release(&mut self) {
+        self.compute.release();
+        self.threed.release();
+    }
+
     fn execute(
         &mut self,
         memory: &mut mmu::View,
@@ -602,6 +655,17 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::Gpu;
+    use crate::host1x::Host1x;
+
+    const BASE: u64 = crate::RAM_BASE;
+    const INST: u64 = BASE + 0x10_0000;
+    const USERD: u64 = BASE + 0x20_0000;
+
+    /// RAM up to past the USERDs.
+    fn ram() -> Vec<u8> {
+        vec![0u8; 0x20_1000]
+    }
 
     /// A runlist of channels (id, instance block, USERD) at RAM's start.
     fn runlist(ram: &mut [u8], channels: &[(u32, u64, u64)]) {
@@ -613,49 +677,140 @@ mod tests {
         }
     }
 
+    /// The USERD's GP_GET, as the channel's entries left it (or a new channel's 0).
+    fn set_get(ram: &mut [u8], userd: u64, get: u32) {
+        let at = (userd - BASE + GP_GET) as usize;
+        ram[at..at + 4].copy_from_slice(&get.to_le_bytes());
+    }
+
+    /// The graphics runlist, submitted through BAR0 as nvgpu does.
+    fn submit(gpu: &mut Gpu, ram: &mut [u8], count: u32) {
+        let h1x = &mut Host1x::default();
+        gpu.write(GR_RUNLIST + 0x80, BASE as u32, ram, h1x, 0);
+        gpu.write(GR_RUNLIST + 0x84, (BASE >> 32) as u32, ram, h1x, 0);
+        gpu.write(GR_SUBMIT, count, ram, h1x, 0);
+    }
+
+    /// nvgpu's unbind of a graphics channel: CLEAR_CHANNEL in its CHRAM word.
+    fn unbind(gpu: &mut Gpu, ram: &mut [u8], id: u32) {
+        gpu.write(u64::from(CHANNEL_RAM) + 0x10000 + 4 * u64::from(id), CLEAR_CHANNEL, ram, &mut Host1x::default(), 0);
+    }
+
+    /// A channel that ran entries up to GP_GET 3 (its USERD says so too) and bound C7C0.
+    fn ran(gpu: &mut Gpu, ram: &mut [u8], id: u32) {
+        let c = gpu.host.channels[1].get_mut(&id).unwrap();
+        c.classes[1] = 0xc7c0;
+        c.last_get = Some(3);
+        set_get(ram, c.userd, 3);
+    }
+
     /// CUDA 12.6 empties the graphics runlist and submits it again (after cudaFuncSetAttribute
     /// for more shared memory, cuda-samples' bf16TensorCoreGemm): the channels coming back keep
     /// their subchannel classes. They were lost before, and the next compute method failed on
     /// class 0, stopping the channel for good.
     #[test]
     fn channels_keep_their_state_through_an_empty_runlist() {
-        let mut ram = vec![0u8; 0x1000];
-        let base = crate::RAM_BASE;
-        let (inst, userd) = (base + 0x10_0000, base + 0x20_0000);
-        runlist(&mut ram, &[(0x1ff, inst, userd), (0x1fe, inst + 0x1000, userd + 0x200)]);
-        let mut h = Host::default();
-        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
-        h.channels[1].get_mut(&0x1ff).unwrap().classes[1] = 0xc7c0;
-        h.submit(1, 0, 0, 0, &ram);
-        assert!(h.channels[1].is_empty());
-        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
-        assert_eq!(h.channels[1][&0x1ff].classes[1], 0xc7c0);
-        // a new channel at the same addresses, after the old one ran (its USERD's GP_GET is back at
-        // 0), starts afresh: another process's channel (cuda-samples' simpleCUBLAS failed after
+        let mut ram = ram();
+        runlist(&mut ram, &[(0x1ff, INST, USERD), (0x1fe, INST + 0x1000, USERD + 0x200)]);
+        let mut gpu = Gpu::default();
+        submit(&mut gpu, &mut ram, 2);
+        ran(&mut gpu, &mut ram, 0x1ff);
+        submit(&mut gpu, &mut ram, 0);
+        assert!(gpu.host.channels[1].is_empty());
+        submit(&mut gpu, &mut ram, 2);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0xc7c0);
+        // a new channel at the same addresses, after the old one ran (its USERD's GP_GET is back
+        // at 0), starts afresh: another process's channel (cuda-samples' simpleCUBLAS failed after
         // 50 other programs inherited a stale one)
-        h.channels[1].get_mut(&0x1ff).unwrap().last_get = Some(5);
-        h.submit(1, 0, 0, 0, &ram);
-        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
-        assert_eq!(h.channels[1][&0x1ff].classes[1], 0);
+        submit(&mut gpu, &mut ram, 0);
+        set_get(&mut ram, USERD, 0);
+        submit(&mut gpu, &mut ram, 2);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0);
+        // so does one whose predecessor never finished an entry (killed at a semaphore acquire)
+        gpu.host.channels[1].get_mut(&0x1ff).unwrap().classes[1] = 0xc7c0;
+        submit(&mut gpu, &mut ram, 0);
+        submit(&mut gpu, &mut ram, 2);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0);
         // a different channel under the same id starts afresh
-        runlist(&mut ram, &[(0x1ff, inst + 0x8000, userd)]);
-        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
-        assert_eq!(h.channels[1][&0x1ff].classes[1], 0);
+        ran(&mut gpu, &mut ram, 0x1ff);
+        runlist(&mut ram, &[(0x1ff, INST + 0x8000, USERD)]);
+        submit(&mut gpu, &mut ram, 1);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0);
     }
 
-    /// The GPU's reset (runtime suspend) keeps the channels' contexts for the runlist submits
-    /// after the resume (tests/gpu/orin/cuda/idle).
+    /// A process exits: nvgpu unbinds its channel (CLEAR_CHANNEL) and takes it out of the
+    /// runlist. The next process's channel may get the same id, instance block and USERD, with
+    /// GP_GET where the old one stopped: it starts afresh all the same.
+    #[test]
+    fn an_unbound_channel_does_not_come_back() {
+        let mut ram = ram();
+        runlist(&mut ram, &[(0x1ff, INST, USERD)]);
+        let mut gpu = Gpu::default();
+        submit(&mut gpu, &mut ram, 1);
+        ran(&mut gpu, &mut ram, 0x1ff);
+        unbind(&mut gpu, &mut ram, 0x1ff);
+        submit(&mut gpu, &mut ram, 0);
+        submit(&mut gpu, &mut ram, 1);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0);
+        // a CLEAR followed by another CHRAM update (the channel bound again) is not an unbind
+        ran(&mut gpu, &mut ram, 0x1ff);
+        unbind(&mut gpu, &mut ram, 0x1ff);
+        gpu.write(u64::from(CHANNEL_RAM) + 0x10000 + 4 * 0x1ff, 2, &mut ram, &mut Host1x::default(), 0);
+        submit(&mut gpu, &mut ram, 0);
+        submit(&mut gpu, &mut ram, 1);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0xc7c0);
+    }
+
+    /// The GPU's reset (runtime suspend: nvgpu unbinds the channels, empties the runlists, and
+    /// the GPU is reset) keeps the channels' contexts for the runlist submits after the resume
+    /// (tests/gpu/orin/cuda/idle), also one that has not finished an entry.
     #[test]
     fn channels_keep_their_state_through_a_reset() {
-        let mut ram = vec![0u8; 0x1000];
-        let base = crate::RAM_BASE;
-        runlist(&mut ram, &[(0x1ff, base + 0x10_0000, base + 0x20_0000)]);
-        let mut h = Host::default();
-        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
-        h.channels[1].get_mut(&0x1ff).unwrap().classes[1] = 0xc7c0;
-        h.reset();
-        assert!(h.channels[1].is_empty());
-        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
-        assert_eq!(h.channels[1][&0x1ff].classes[1], 0xc7c0);
+        let mut ram = ram();
+        runlist(&mut ram, &[(0x1ff, INST, USERD), (0x1fe, INST + 0x1000, USERD + 0x200)]);
+        let mut gpu = Gpu::default();
+        submit(&mut gpu, &mut ram, 2);
+        ran(&mut gpu, &mut ram, 0x1ff);
+        gpu.host.channels[1].get_mut(&0x1fe).unwrap().classes[1] = 0xc7c0;
+        unbind(&mut gpu, &mut ram, 0x1ff);
+        unbind(&mut gpu, &mut ram, 0x1fe);
+        submit(&mut gpu, &mut ram, 0);
+        gpu.reset();
+        assert!(gpu.host.channels[1].is_empty());
+        submit(&mut gpu, &mut ram, 2);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0xc7c0);
+        assert_eq!(gpu.host.channels[1][&0x1fe].classes[1], 0xc7c0);
+        // and channels still in the runlist at the reset
+        gpu.reset();
+        submit(&mut gpu, &mut ram, 2);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0xc7c0);
+    }
+
+    /// A parked channel keeps its classes and method state but not its engines' workers, whose
+    /// warps hold registers and local memory from the last launch.
+    #[test]
+    fn parked_channels_release_their_workers() {
+        let mut ram = ram();
+        runlist(&mut ram, &[(0x1ff, INST, USERD)]);
+        let mut gpu = Gpu::default();
+        let fill = |gpu: &mut Gpu| {
+            let c = gpu.host.channels[1].get_mut(&0x1ff).unwrap();
+            c.compute.pipe().need_workers(4);
+            c.threed.pipe().need_workers(4);
+        };
+        let held = |gpu: &mut Gpu| {
+            let c = &mut gpu.host.parked.last_mut().unwrap().2;
+            c.compute.pipe().workers.len() + c.threed.pipe().workers.len()
+        };
+        submit(&mut gpu, &mut ram, 1);
+        ran(&mut gpu, &mut ram, 0x1ff);
+        fill(&mut gpu);
+        submit(&mut gpu, &mut ram, 0);
+        assert_eq!(held(&mut gpu), 0);
+        submit(&mut gpu, &mut ram, 1);
+        assert_eq!(gpu.host.channels[1][&0x1ff].classes[1], 0xc7c0);
+        fill(&mut gpu);
+        gpu.reset();
+        assert_eq!(held(&mut gpu), 0);
     }
 }

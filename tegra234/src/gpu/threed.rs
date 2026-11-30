@@ -61,6 +61,16 @@ impl ThreeD {
         self.engine.pipe.invalidate();
     }
 
+    /// The channel is parked: its workers and caches go (`Pipe::release`).
+    pub fn release(&mut self) {
+        self.engine.pipe.release();
+    }
+
+    #[cfg(test)]
+    pub fn pipe(&mut self) -> &mut maxwell::pipe::Pipe {
+        &mut self.engine.pipe
+    }
+
     /// Before another engine or the CPU looks at memory: render-target tiles go out.
     pub fn flush(&mut self, memory: &mut View) -> Option<()> {
         let mut guest = Guest::new(memory);
