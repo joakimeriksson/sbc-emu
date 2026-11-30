@@ -5,14 +5,20 @@
 //! Wi-Fi and Bluetooth) come from the `bcm2711` crate with this SoC's addresses and interrupt
 //! numbers; the SD card's `sdhost` is here. Only what the reduced device tree (`fdt.rs`)
 //! describes is modelled, the rest of the peripheral window reads as zero and is logged once.
+//! The VideoCore firmware's services reached through VCHIQ (`vchiq.rs`: MMAL media components,
+//! shared memory, audio) are modelled on the host side of that queue.
 pub mod boot;
 pub mod fdt;
 pub mod intc;
 pub mod machine;
+pub mod mmal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod mt;
 pub mod periph;
 pub mod sdhost;
+pub mod vcaudio;
+pub mod vchiq;
+pub mod video;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
@@ -87,7 +93,7 @@ impl Model {
     /// UART (the PL011 is wired to Bluetooth on every member), serial1 the PL011, which Linux
     /// numbers `ttyAMA1` by that alias; 32-bit kernels by default.
     pub fn firmware(self) -> bcm2711::boot::Firmware<'static> {
-        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true }
+        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true }
     }
 }
 

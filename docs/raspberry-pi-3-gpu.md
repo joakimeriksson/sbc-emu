@@ -46,9 +46,8 @@ The binner keeps a job's tile lists on the host until the job ends, so one job m
 the tile allocation memory plus 16 MiB (all the overflow memory Linux's vc4 has to give). A job
 that needs more stops binning there and waits with OUTOMEM up for ever, taking any overflow memory
 it is given, as the hardware does once the kernel has none left; the kernel's hang check then
-resets the GPU. When the firmware switches the V3D power domain off (Linux suspends the GPU
-between programs), the block is reset. Dropping the machine waits for a job still on the GPU
-thread (it writes guest RAM).
+resets the GPU. Dropping the machine waits for a job still on the GPU thread (it writes guest
+RAM).
 
 ## Tests
 
