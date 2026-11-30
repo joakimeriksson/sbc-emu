@@ -755,6 +755,31 @@ fn binning_past_all_overflow_memory_stops_at_the_budget() {
     assert!(!v.busy());
 }
 
+/// The tile allocation size in `TILE_BINNING_MODE_CONFIG` is the guest's (a root guest can set
+/// 4 GiB through `/dev/mem`): the budget counts only the part in RAM, so the lists held on the
+/// host stop at RAM plus the overflow memory, not at 4 GiB.
+#[test]
+fn binning_budget_ends_where_ram_does() {
+    let (w, h) = (2048, 2048);
+    let mut s = Scene::new(w, h);
+    s.tile_alloc_size = u32::MAX;
+    s.begin(ALL_FACES);
+    // 9000 triangles over all 1024 tiles: 74 MB of lists, more than RAM (48 MiB) and the
+    // overflow memory together
+    let tri = [vx(px(w, h, 0.0, 0.0, 0.5)), vx(px(w, h, 4090.0, 0.0, 0.5)), vx(px(w, h, 0.0, 4090.0, 0.5))];
+    let ix: Vec<u16> = (0..9000 * 3).map(|k| (k % 3) as u16).collect();
+    s.draw(&tri, 0, &flat_fs(false), &[RED], cl::PRIM_TRIANGLES, Some(&ix));
+    s.bcl.u8(cl::INCREMENT_SEMAPHORE).u8(cl::FLUSH);
+    let bcl = std::mem::take(&mut s.bcl).0;
+    put(&mut s.ram, BCL, &bcl);
+    let budget = (s.ram.len() - TILE_ALLOC as usize) as u64 + crate::bin::MAX_OVERFLOW;
+    let mut m = crate::mem::Mem::new(&mut s.ram);
+    let out = crate::bin::run(BCL | BUS, (BCL + bcl.len() as u32) | BUS, &mut m, &mut crate::qpu::Code::default(), &mut crate::par::Par::default(), &mut 0);
+    let held: u64 = out.lists.iter().map(|l| l.len() as u64).sum();
+    assert!(out.overflow, "{held} bytes held, budget {budget}");
+    assert!(held > budget - (1 << 20) && held <= budget + 1024 * 64, "{held} bytes held, budget {budget}");
+}
+
 #[test]
 fn done_interrupts_follow_host_time() {
     let (w, h) = (64, 64);

@@ -56,8 +56,12 @@ impl TileCfg {
     /// The most list bytes a job may bin: the tile allocation memory and all the overflow
     /// memory a kernel ever has (Linux's vc4 gives out 512 KiB slots of one 16 MiB buffer).
     /// The lists are kept on the host until the job ends, so this bounds the host memory a
-    /// guest job can take.
-    pub fn budget(&self) -> u64 { self.alloc_size as u64 + MAX_OVERFLOW }
+    /// guest job can take. The tile allocation size is the guest's (a root guest driving the
+    /// V3D through `/dev/mem` may say 4 GiB): only what lies in RAM (`ram` bytes) counts, as
+    /// the binner's writes past it go nowhere.
+    pub fn budget(&self, ram: usize) -> u64 {
+        (self.alloc_size as u64).min(ram.saturating_sub(crate::mem::pa(self.alloc)) as u64) + MAX_OVERFLOW
+    }
 }
 
 /// See [`TileCfg::budget`].
@@ -161,6 +165,8 @@ fn project(st: &GlState, c: &[f32; 4]) -> (i32, i32, f32, f32) {
 
 struct Binner<'a> {
     cfg: TileCfg,
+    /// [`TileCfg::budget`]
+    budget: u64,
     st: GlState,
     out: &'a mut BinOutput,
     /// state packets as of now, a version for them, and per tile the version and packets its
@@ -205,7 +211,7 @@ impl Binner<'_> {
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 { self.emit((ty * self.cfg.tiles_x as i32 + tx) as usize, rec); }
         }
-        if self.out.bytes > self.cfg.budget() { self.out.overflow = true; }
+        if self.out.bytes > self.budget { self.out.overflow = true; }
     }
 
     fn set_state(&mut self, st: GlState) {
@@ -326,7 +332,7 @@ pub fn run(start: u32, end: u32, mem: &mut Mem, code: &mut Code, par: &mut crate
                     let (len, first) = (cl::le32(&p[2..]), cl::le32(&p[6..]));
                     (0..len.min(MAX_DRAW)).map(|k| first.wrapping_add(k)).collect()
                 };
-                let mut b = Binner { cfg: c, st, out: &mut out, cur, ver, tile_ver: std::mem::take(&mut tile_ver), tile_state: std::mem::take(&mut tile_state) };
+                let mut b = Binner { cfg: c, budget: c.budget(mem.len()), st, out: &mut out, cur, ver, tile_ver: std::mem::take(&mut tile_ver), tile_state: std::mem::take(&mut tile_state) };
                 b.set_state(st);
                 draw(&mut b, &r, mode, &idx, &mut cache, mem, code, insns);
                 cur = b.cur;
