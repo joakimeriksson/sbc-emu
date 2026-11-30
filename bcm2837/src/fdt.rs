@@ -25,10 +25,10 @@ pub struct BootInfo<'a> {
     pub kms: bool,
     /// the VideoCore IV 3D block (with `kms`)
     pub v3d: bool,
-    /// the Bluetooth controller on UART0 (else UART0 is a plain serial port)
-    pub bluetooth: bool,
     /// the outputs of the KMS pipeline: HDMI (unless `nohdmi`), composite (the VEC)
     pub outputs: bcm2711::boot::KmsOutputs,
+    /// the Bluetooth controller on UART0 (else UART0 is a plain serial port)
+    pub bluetooth: bool,
 }
 
 /// Interrupt flags in the two controllers' second cell.
@@ -71,8 +71,10 @@ pub fn tree(b: &BootInfo) -> Vec<u8> {
     f.str("sdhost", &format!("/soc/mmc@{}", node(m::SDHOST)));
     f.str("mmc1", &format!("/soc/mmc@{}", node(m::SDHCI)));
     if bluetooth { f.str("bluetooth", &format!("/soc/serial@{}/bluetooth", node(m::UART0))); }
-    if b.model == crate::Model::B3Plus {
-        f.str("ethernet0", &format!("/soc/usb@{}/usb-port@1/usb-port@1/ethernet@1", node(m::USB)));
+    match b.model {
+        crate::Model::B3Plus => f.str("ethernet0", &format!("/soc/usb@{}/usb-port@1/usb-port@1/ethernet@1", node(m::USB))),
+        crate::Model::B3 => f.str("ethernet0", &format!("/soc/usb@{}/usb-port@1/ethernet@1", node(m::USB))),
+        _ => {}
     }
     f.end();
 
@@ -431,6 +433,20 @@ pub fn tree(b: &BootInfo) -> Vec<u8> {
         f.end();
         f.end();
     }
+    if b.model == crate::Model::B3 {
+        // the LAN9514: its hub on the root port, the Ethernet controller on the hub's port 1
+        f.begin("usb-port@1");
+        f.str("compatible", "usb424,9514");
+        f.cells("reg", &[1]);
+        f.cells("#address-cells", &[1]);
+        f.cells("#size-cells", &[0]);
+        f.begin("ethernet@1");
+        f.str("compatible", "usb424,ec00");
+        f.cells("reg", &[1]);
+        f.prop("local-mac-address", &m::ETH_MAC);
+        f.end();
+        f.end();
+    }
     f.end();
 
     if b.kms { display(&mut f, b, Phandles { fwclk, power, gpio, dma, ddc, expgpio, clk_core }); }
@@ -542,8 +558,8 @@ mod tests {
 
     #[test]
     fn tree_parses_and_names_the_board() {
-        let blob = tree(&BootInfo { model: crate::Model::B3Plus, ram: 948 << 20, bootargs: "console=ttyS0", initrd: Some((0x400_0000, 0x410_0000)), fb: None, cpus: 4, kms: true, v3d: true, bluetooth: true,
-                                   outputs: bcm2711::boot::KmsOutputs { hdmi: true, composite: true } });
+        let blob = tree(&BootInfo { model: crate::Model::B3Plus, ram: 948 << 20, bootargs: "console=ttyS0", initrd: Some((0x400_0000, 0x410_0000)), fb: None, cpus: 4, kms: true, v3d: true,
+                                   outputs: bcm2711::boot::KmsOutputs { hdmi: true, composite: true }, bluetooth: true });
         let root = emu_core::fdt::Node::parse(&blob).unwrap();
         let model = root.prop("model").unwrap();
         assert!(model.starts_with(b"Raspberry Pi 3 Model B Plus Rev 1.3"));
@@ -553,15 +569,28 @@ mod tests {
         assert_eq!(bus(crate::machine::USB), 0x7e98_0000);
         assert!(blob.windows(b"usb424,7800".len()).any(|w| w == b"usb424,7800"));
         assert!(blob.windows(6).any(|w| w == crate::machine::ETH_MAC));
+        assert!(blob.windows(b"brcm,bcm2835-vec".len()).any(|w| w == b"brcm,bcm2835-vec"));
+        assert!(blob.windows(b"brcm,bcm2836-vchiq".len()).any(|w| w == b"brcm,bcm2836-vchiq"));
         let child = |n: &'_ emu_core::fdt::Node, name: &str| n.children.iter().find(|c| c.name == name).cloned();
         let soc = child(&root, "soc").unwrap();
         let sdhost = child(&soc, "mmc@7e202000").unwrap();
         assert_eq!(sdhost.prop("compatible").unwrap(), b"brcm,bcm2835-sdhost\0");
         assert!(child(&child(&soc, "serial@7e201000").unwrap(), "bluetooth").is_some());
         assert!(child(&child(&soc, "mmc@7e300000").unwrap(), "wifi@1").is_some());
-        assert!(blob.windows(b"brcm,bcm2835-vec".len()).any(|w| w == b"brcm,bcm2835-vec"));
         assert_eq!(bus(crate::machine::V3D), 0x7ec0_0000);
         assert_eq!(gpu(crate::machine::GPU_V3D as u32), [1, 10]);
-        assert!(blob.windows(b"brcm,bcm2836-vchiq".len()).any(|w| w == b"brcm,bcm2836-vchiq"));
+    }
+
+    #[test]
+    fn each_model_lists_its_usb_devices() {
+        let out = bcm2711::boot::KmsOutputs { hdmi: true, composite: false };
+        for model in crate::Model::ALL {
+            let blob = tree(&BootInfo { model, ram: 400 << 20, bootargs: "", initrd: None, fb: None, cpus: 4, kms: false, v3d: false, outputs: out, bluetooth: false });
+            let has = |s: &[u8]| blob.windows(s.len()).any(|w| w == s);
+            assert_eq!(has(b"usb424,7800"), model == crate::Model::B3Plus);
+            assert_eq!(has(b"usb424,ec00") && has(b"usb424,9514"), model == crate::Model::B3);
+            let root = emu_core::fdt::Node::parse(&blob).unwrap();
+            assert!(root.prop("model").unwrap().starts_with(model.name().as_bytes()));
+        }
     }
 }

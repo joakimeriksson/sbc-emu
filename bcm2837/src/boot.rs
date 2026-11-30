@@ -53,3 +53,19 @@ pub fn boot_linux(m: &mut Machine, kernel: &[u8], initrd: Option<&[u8]>, cmdline
     m.boot_linux(entry, DTB);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::Model;
+    use bcm2711::boot::parse_config;
+
+    #[test]
+    fn zero_2_w_sees_the_pi_zero_sections() {
+        let fw = Model::Zero2W.firmware();
+        for s in ["pi0", "pi0w", "pi02"] {
+            assert_eq!(parse_config(&format!("[{s}]\nkernel=z.img\n"), &fw).kernel, "z.img", "[{s}]");
+        }
+        assert_ne!(parse_config("[pi3]\nkernel=z.img\n", &fw).kernel, "z.img");
+        assert_ne!(parse_config("[pi0]\nkernel=z.img\n", &Model::B3.firmware()).kernel, "z.img");
+    }
+}

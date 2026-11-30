@@ -393,13 +393,13 @@ impl UsbDevice for Lan78xx {
 
 // ---------------------------------------------------------------------- offloads
 
-fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
+pub(crate) fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
     let mut c = data.chunks_exact(2);
     for w in &mut c { sum += u16::from_be_bytes([w[0], w[1]]) as u32; }
     if let [b] = c.remainder() { sum += (*b as u32) << 8; }
     sum
 }
-fn csum_fold(mut sum: u32) -> u16 {
+pub(crate) fn csum_fold(mut sum: u32) -> u16 {
     while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16); }
     !(sum as u16)
 }
@@ -772,6 +772,22 @@ mod tests {
         l.phy.set_cable(true);
         assert_eq!(poll(&mut l), word);
         assert_eq!(poll(&mut l), None);
+    }
+
+    /// Once the PHY's flags are read, the next link change is reported again.
+    #[test]
+    fn interrupt_endpoint_reports_the_next_phy_event() {
+        let mut l = Lan78xx::new();
+        l.st.configured = true;
+        wr(&mut l, INT_EP_CTL, INT_STS_PHY_INT);
+        l.phy.write(INT_MASK, INT_LINK_CHANGE);
+        l.phy.set_cable(false);
+        assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
+        assert!(!l.has_input_ep(3));
+        assert_eq!(mdio(&mut l, INT_STAT as u32) & INT_LINK_CHANGE, INT_LINK_CHANGE);
+        l.phy.set_cable(true);
+        assert!(l.has_input_ep(3), "the cable coming back not reported");
+        assert_eq!(l.data_in(3, 16), Some(INT_STS_PHY_INT.to_le_bytes().to_vec()));
     }
 
     #[test]
