@@ -187,14 +187,10 @@ fn execute(args: &[String]) -> Result<(), String> {
     }
     // The ports are bound once for the whole run and each machine gets a clone: on a guest reboot
     // the serial runner builds the new machine while the old one still holds them.
-    let forwards = forwards
-        .into_iter()
-        .map(|(host, guest)| {
-            let listener = std::net::TcpListener::bind(host).map_err(|e| format!("--hostfwd {host}: {e}"))?;
-            eprintln!("[{TAG}] forwarding {host} -> guest port {guest}");
-            Ok((listener, guest))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let forwards = crate::BoundForwards::bind("--hostfwd", forwards)?;
+    for (host, guest) in forwards.specs() {
+        eprintln!("[{TAG}] forwarding {host} -> guest port {guest}");
+    }
     // --usb-device on: a PC plugged into the USB-C device-mode port; --usb-device-fwd forwards a
     // host port to the board's 192.168.55.1 over it, --usb-device-serial HOST:PORT listens for a
     // terminal on the gadget's serial port (both imply --usb-device on)
@@ -220,16 +216,11 @@ fn execute(args: &[String]) -> Result<(), String> {
     if usb_device && crate::arg(args, "--bpmp") == Some("off") {
         return Err("--usb-device needs BPMP (its clocks, reset and power domains)".into());
     }
-    // Bound once for the whole run, as the --hostfwd ports: each machine (a guest reboot builds a
-    // new one while the old one still exists) gets a clone.
-    let device_forwards = device_forwards
-        .into_iter()
-        .map(|(host, guest)| {
-            let listener = std::net::TcpListener::bind(host).map_err(|e| format!("--usb-device-fwd {host}: {e}"))?;
-            eprintln!("[{TAG}] forwarding {host} -> 192.168.55.1:{guest} over the USB device port");
-            Ok((listener, guest))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    // bound once for the whole run, as the --hostfwd ports
+    let device_forwards = crate::BoundForwards::bind("--usb-device-fwd", device_forwards)?;
+    for (host, guest) in device_forwards.specs() {
+        eprintln!("[{TAG}] forwarding {host} -> 192.168.55.1:{guest} over the USB device port");
+    }
     let mut device_serial = DeviceSerial::open(device_serial)?;
     let ram = serial_board::ram_bytes(args, 4096)?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
@@ -287,9 +278,8 @@ fn execute(args: &[String]) -> Result<(), String> {
             if let Some(network) = &wifi {
                 machine.connect_wifi(vec![network.clone()], wifi_nat, std::env::var_os("SBC_NET_LOG").is_some());
             }
-            for (listener, guest) in &forwards {
-                let listener = listener.try_clone().map_err(|e| format!("--hostfwd: {e}"))?;
-                machine.forward_tcp(listener, *guest).map_err(|e| format!("--hostfwd: {e}"))?;
+            for (listener, guest) in forwards.for_machine()? {
+                machine.forward_tcp(listener, guest).map_err(|e| format!("--hostfwd: {e}"))?;
             }
             // --usb-serial HOST:PORT: a USB serial port (/dev/ttyACM0) whose bytes a TCP peer sends and reads
             if usb_serial.is_some() {
@@ -304,9 +294,8 @@ fn execute(args: &[String]) -> Result<(), String> {
             }
             if usb_device {
                 machine.attach_usb_device_pc(std::env::var_os("SBC_NET_LOG").is_some());
-                for (listener, guest) in &device_forwards {
-                    let listener = listener.try_clone().map_err(|e| format!("--usb-device-fwd: {e}"))?;
-                    machine.forward_usb_device_tcp(listener, *guest).map_err(|e| format!("--usb-device-fwd: {e}"))?;
+                for (listener, guest) in device_forwards.for_machine()? {
+                    machine.forward_usb_device_tcp(listener, guest).map_err(|e| format!("--usb-device-fwd: {e}"))?;
                 }
             }
             machine.multi = multi;

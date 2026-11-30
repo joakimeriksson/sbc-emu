@@ -1797,10 +1797,10 @@ mod tests {
         assert_eq!(machine.cpus[0].x[3], 1);
     }
 
-    /// Regression: `--usb-device-fwd` bound its port for each machine, so the machine a guest
-    /// reboot builds (while the old one still exists) failed with "address in use" and the
-    /// forward was gone. The port is bound once and each machine takes a clone: the new machine
-    /// accepts it beside the old one, and the port keeps listening once the old one is gone.
+    /// `--usb-device-fwd` binds its port once per run (the CLI's `BoundForwards`, whose test is
+    /// the regression test for a bind per machine) and each machine takes a clone: the new
+    /// machine a guest reboot builds accepts it beside the old one, and the port keeps listening
+    /// once the old one is gone.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn usb_device_forward_survives_a_new_machine() {
