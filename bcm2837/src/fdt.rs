@@ -521,7 +521,7 @@ fn display(f: &mut Fdt, b: &BootInfo, p: Phandles) {
         f.str("compatible", "brcm,vc4-v3d");
         f.cells("reg", &[bus(m::V3D), 0x1000]);
         f.cells("interrupts", &gpu(m::GPU_V3D as u32));
-        f.cells("power-domains", &[p.power, 10]);
+        f.cells("power-domains", &[p.power, m::POWER_DOMAIN_V3D]);
         f.cells("clocks", &[p.fwclk, 5]);
         f.end();
     }
@@ -551,5 +551,7 @@ mod tests {
         assert!(child(&child(&soc, "serial@7e201000").unwrap(), "bluetooth").is_some());
         assert!(child(&child(&soc, "mmc@7e300000").unwrap(), "wifi@1").is_some());
         assert!(blob.windows(b"brcm,bcm2835-vec".len()).any(|w| w == b"brcm,bcm2835-vec"));
+        assert_eq!(bus(crate::machine::V3D), 0x7ec0_0000);
+        assert_eq!(gpu(crate::machine::GPU_V3D as u32), [1, 10]);
     }
 }

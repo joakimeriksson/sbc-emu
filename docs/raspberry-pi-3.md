@@ -193,8 +193,8 @@ transfers, `SBC_NET_LOG=1` the virtual network, `SBC_TRACE_VC4=1` the display re
 - Ethernet: the statistics counters (`ethtool -S`) read zero, wake-on-LAN and EEE do nothing,
   the receive filters (perfect, hash, VLAN) are not applied: every frame from the network is
   delivered.
-- No VideoCore IV 3D (the device tree's V3D node waits for its model), no DSI or DPI displays, no
-  video decode.
+- No DSI or DPI displays, no video decode. The VideoCore IV 3D GPU:
+  [raspberry-pi-3-gpu.md](raspberry-pi-3-gpu.md).
 - Wireless only on the 3B+ and 3A+ (CYW43455). The 3B's BCM43438 and the Zero 2 W's CYW43436
   are another chip family (a Cortex-M3 with SOCRAM instead of the CR4, another backplane layout
   and download path in `brcmfmac`), not just another chip ID: those models come up without Wi-Fi
