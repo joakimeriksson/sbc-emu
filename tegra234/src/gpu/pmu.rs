@@ -10,7 +10,10 @@
 //!   surface's message queue and raises SWGEN0.
 //! - Commands: RPCs in the super surface's frame-buffer command queues (HPQ, LPQ). Writing a
 //!   queue's head register submits elements; each RPC is executed here, its status (and output)
-//!   written back in place, and a response with the command's sequence posted.
+//!   written back in place, and a response with the command's sequence posted. The message
+//!   queue has 16 elements; when the driver does not free them (advance its tail), the RTOS's
+//!   command task blocks on its next reply: at most one command's replies wait, and the command
+//!   queues are not consumed (their tails stay) until the message queue has room again.
 //! - Units: ACR (WPR init, bootstrapping FECS and GPCCS from the WPR), PERFMON (the GPU load:
 //!   busy when a sample saw GPU work, approximated: engines complete work as it is submitted),
 //!   PG and PG_LOADING (ELPG). ELPG is accepted and reported allowed, but graphics is never
@@ -126,7 +129,8 @@ pub(super) struct Pmu {
     mutex: [u8; MUTEXES as usize],
     /// Owner IDs handed out (bit per ID).
     mutex_ids: [u64; 4],
-    /// Messages that did not fit in the message queue yet.
+    /// Messages that did not fit in the message queue yet: those of at most one command (and
+    /// INIT), because commands are not consumed while any wait.
     backlog: std::collections::VecDeque<Vec<u8>>,
     /// GPU work submitted so far (the host's submission count), set by the GPU before each
     /// register write; PERFMON's load compares it with the previous query's.
@@ -227,6 +231,12 @@ impl Pmu {
             MSGQ_TAIL => {
                 self.msgq_tail = value % MSG_ELEMENTS;
                 self.flush_backlog(ram);
+                // The command task, blocked on a full message queue, carries on.
+                if self.running {
+                    for queue in 0..QUEUES as usize {
+                        self.process(queue, ram, effects);
+                    }
+                }
             }
             o if (QUEUE_HEAD..QUEUE_HEAD + 4 * QUEUES).contains(&o) => {
                 let queue = ((o - QUEUE_HEAD) / 4) as usize;
@@ -329,6 +339,12 @@ impl Pmu {
     /// Execute the RPCs between the queue's tail and its new head.
     fn process(&mut self, queue: usize, ram: &mut [u8], effects: &mut Vec<Effect>) {
         while self.queue_tail[queue] != self.queue_head[queue] {
+            // The RTOS blocks while its replies wait for room in the message queue: the next
+            // element stays in the queue (its tail does not move), so a driver that never drains
+            // messages cannot grow the backlog.
+            if !self.backlog.is_empty() {
+                return;
+            }
             let position = self.queue_tail[queue];
             let element = self.super_surface.wrapping_add(
                 SS_CMD_QUEUES + (queue as u64 * u64::from(CMD_ELEMENTS) + u64::from(position)) * CMD_ELEMENT,
@@ -644,6 +660,52 @@ mod tests {
             assert_eq!(pmu.read(QUEUE_TAIL + 4, &mut ram), Some(position as u32 + 1));
         }
         assert_eq!(pmu.read(MSGQ_HEAD, &mut ram), Some(1), "no responses");
+    }
+
+    /// Regression: a guest that submits commands but never drains the message queue made every
+    /// RPC queue its reply (and event) in an unbounded backlog. The RTOS blocks instead: the
+    /// command queue's tail stops, and the commands run once the driver frees messages.
+    #[test]
+    fn a_full_message_queue_blocks_the_command_queue() {
+        let mut ram = setup();
+        let mut pmu = running(&mut ram);
+        let mut effects = Vec::new();
+        // PERFMON_INIT RPCs (a response and an event each) in every LPQ element.
+        let element = SS_PA + SS_CMD_QUEUES + u64::from(CMD_ELEMENTS) * CMD_ELEMENT;
+        for position in 0..u64::from(CMD_ELEMENTS) {
+            let mut command = vec![0u8; 8 + 12 + 12];
+            command[6..8].copy_from_slice(&HEAP_OFFSET.to_le_bytes());
+            command[8..12].copy_from_slice(&[UNIT_PERFMON, 12, 3, position as u8]);
+            command[12] = RPC_CMD;
+            command[14..16].copy_from_slice(&12u16.to_le_bytes());
+            command[16..20].copy_from_slice(&(u32::from(HEAP_OFFSET) + 20).to_le_bytes());
+            command[20..24].copy_from_slice(&[UNIT_PERFMON, PERFMON_INIT, 0, 0xff]);
+            put(&mut ram, element + position * CMD_ELEMENT, &command);
+        }
+        // The driver keeps submitting the whole queue and never moves MSGQ_TAIL (0; INIT is in
+        // element 0, so 14 more messages fit).
+        for round in 0..100_000u32 {
+            pmu.write(QUEUE_HEAD + 4, round % CMD_ELEMENTS, &mut ram, true, &mut effects);
+            assert!(pmu.backlog.len() <= 2, "backlog {} after {round} writes", pmu.backlog.len());
+        }
+        assert_eq!(pmu.read(MSGQ_HEAD, &mut ram), Some(MSG_ELEMENTS - 1), "the message queue is full");
+        // 7 commands fit 14 messages; the 8th waits with its 2, and the tail stops after it.
+        assert_eq!(pmu.backlog.len(), 2);
+        assert_eq!(pmu.read(QUEUE_TAIL + 4, &mut ram), Some(8));
+
+        // The driver drains everything: the waiting replies go out and the RTOS carries on with
+        // the rest of the queue (head 15, the last value written).
+        let mut tail = 0;
+        let mut messages = 0;
+        while pmu.read(MSGQ_HEAD, &mut ram) != Some(tail) || !pmu.backlog.is_empty() {
+            let head = pmu.read(MSGQ_HEAD, &mut ram).unwrap();
+            messages += (head + MSG_ELEMENTS - tail) % MSG_ELEMENTS;
+            tail = head;
+            pmu.write(MSGQ_TAIL, tail, &mut ram, true, &mut effects);
+        }
+        assert_eq!(pmu.read(QUEUE_TAIL + 4, &mut ram), Some(15));
+        // INIT, then a response and an event for each of the 15 commands.
+        assert_eq!(messages, 1 + 2 * 15);
     }
 
     #[test]

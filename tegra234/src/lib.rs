@@ -744,17 +744,19 @@ impl Machine {
         self.soc.xudc.is_some()
     }
 
-    /// Forward a host TCP address to a TCP port of the board's 192.168.55.1, through the
-    /// device-mode port's network (the PC connects once it has its DHCP lease).
-    pub fn forward_usb_device_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+    /// Forward connections accepted on a host TCP `listener` to a TCP port of the board's
+    /// 192.168.55.1, through the device-mode port's network (the PC connects once it has its DHCP
+    /// lease). As for `forward_tcp`, the caller binds the port once per run and hands each
+    /// machine a clone: a guest reboot builds the new machine while the old one still holds it.
+    pub fn forward_usb_device_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         let xudc = self.soc.xudc.as_mut().ok_or("the USB device port is not enabled")?;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            xudc.pc.net.nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+            xudc.pc.net.nat.add_forward_listener(listener, guest_port).map_err(|e| e.to_string())
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (xudc, host, guest_port);
+            let _ = (xudc, listener, guest_port);
             Err("port forwarding needs host sockets".into())
         }
     }
@@ -1812,5 +1814,30 @@ mod tests {
         assert_eq!(machine.cpus[0].x[0], 0x17b0_00a1);
         assert_eq!(machine.cpus[0].x[2], 3);
         assert_eq!(machine.cpus[0].x[3], 1);
+    }
+
+    /// `--usb-device-fwd` binds its port once per run (the CLI's `BoundForwards`, whose test is
+    /// the regression test for a bind per machine) and each machine takes a clone: the new
+    /// machine a guest reboot builds accepts it beside the old one, and the port keeps listening
+    /// once the old one is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn usb_device_forward_survives_a_new_machine() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap();
+        let machine = |listener: &std::net::TcpListener| {
+            let mut machine = Machine::new(256 << 20, 1).unwrap();
+            machine.attach_usb_device_pc(false);
+            machine.forward_usb_device_tcp(listener.try_clone().unwrap(), 22).unwrap();
+            machine
+        };
+        let old = machine(&listener);
+        let new = machine(&listener);
+        drop(old);
+        drop(listener);
+        // only the new machine holds the port now
+        assert!(std::net::TcpStream::connect(host).is_ok(), "the port still listens");
+        drop(new);
+        assert!(std::net::TcpStream::connect(host).is_err(), "the new machine held it");
     }
 }

@@ -76,6 +76,13 @@ jobs:
         run: |
           sh tools/wasm-build.sh
           node tools/wasm-shader-jit-check.mjs 20000
+      # the QPU JITs of the Raspberry Pi 4 (V3D 4.2) and Pi 3 (VideoCore IV) the same way: random
+      # blocks and whole programs against the interpreters, here on x86-64 V8, whose NaN payloads
+      # differ from an ARM host's (simd-jit/src/check.rs)
+      - name: QPU JITs in the browser build (Raspberry Pi 4 and 3)
+        run: |
+          node tools/wasm-v3d-jit-check.mjs 5000
+          node tools/wasm-qpu-jit-check.mjs 5000
       # a GPU compute launch as CUDA makes them on the Jetsons, and again after the CPU's JIT freed the table
       - name: GPU compute in the browser build
         run: node tests/gpu/orin/wasm-compute.mjs
