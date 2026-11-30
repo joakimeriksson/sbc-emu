@@ -1,13 +1,17 @@
 // The QPU JIT in the browser build: the shared simd-jit backend against its IR (random blocks),
-// then the Raspberry Pi 4 (V3D 4.2) front end against its interpreter (random blocks), in
+// then the Raspberry Pi 4 (V3D 4.2) front end against its interpreter (random blocks, then a
+// quarter as many random whole programs with branches and instruction budgets), in
 // web/wasm/sbc-emu.wasm (simd-jit/src/check.rs, v3d/src/jit_check.rs).
+// Build: tools/wasm-build.sh (or its cargo line), then copy the .wasm to web/wasm/sbc-emu.wasm.
 //   node tools/wasm-v3d-jit-check.mjs [cases] [seed]     (SBC_WASM picks another build)
 import fs from 'node:fs';
 
-// Each case's module runs only in that case, so slots are taken back from the oldest on (a slot
-// per module of tens of thousands would not fit in Node's heap).
+// Each case's modules run only in that case (the program check empties the QPU JIT's block
+// cache between programs), so slots are taken back from the oldest on (a slot per module of tens
+// of thousands would not fit in Node's heap). A program has far fewer blocks than KEEP (at most
+// 18 in 120,000 programs natively).
 let ex, jitFree = [], jitUsed = new Set(), modules = 0;
-const KEEP = 64;
+const KEEP = 256;
 function jitCompile(ptr, len) {
   ptr >>>= 0;
   const t = ex.__indirect_function_table;

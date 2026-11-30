@@ -28,7 +28,7 @@
 //! delay slots).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use simd_jit::{Bin, Builder, Id, SOp, Un};
 
@@ -185,15 +185,23 @@ struct Cache {
     by_words: HashMap<Vec<u64>, Option<Arc<Blk>>>,
     by_first: HashMap<u64, Vec<Vec<u64>>>,
 }
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+/// Looking up takes the read lock, so render workers look up at the same time; adding a block
+/// takes the write lock (compiling happens outside both).
+static CACHE: RwLock<Option<Cache>> = RwLock::new(None);
 const CACHE_MAX: usize = 8192;
+
+/// Empties the shared block cache (the random program check, between programs: in the browser
+/// build its harness takes the table slots of earlier programs' blocks back).
+pub(crate) fn clear_cache() {
+    *CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// The block starting with the instructions `fetch(k)` gives (decoded, with their words), if
 /// there is one worth running. Instructions are fetched only as far as the block reaches.
 pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>> {
     let first = fetch(0);
     {
-        let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let c = CACHE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = c.as_ref() {
             for key in c.by_first.get(&first.1).into_iter().flatten() {
                 if (1..key.len()).all(|k| fetch(k).1 == key[k]) { return c.by_words[key].clone(); }
@@ -202,18 +210,43 @@ pub fn block_for(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> Option<Arc<Blk>
     }
     let blk = make_block(&mut |k| if k == 0 { first } else { fetch(k) });
     let (key, blk) = blk;
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = CACHE.write().unwrap_or_else(|e| e.into_inner());
     let c = c.get_or_insert_with(Cache::default);
     if c.by_words.len() >= CACHE_MAX { *c = Cache::default(); }
-    if !c.by_words.contains_key(&key) {
-        c.by_first.entry(key[0]).or_default().push(key.clone());
-        c.by_words.insert(key, blk.clone());
-    }
+    // (another worker may have made the same block meanwhile: everyone keeps that one)
+    if let Some(b) = c.by_words.get(&key) { return b.clone(); }
+    c.by_first.entry(key[0]).or_default().push(key.clone());
+    c.by_words.insert(key, blk.clone());
     blk
 }
 
 /// `block_for` without the cache: the block, and the words of every instruction looked at.
 fn make_block(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> (Vec<u64>, Option<Arc<Blk>>) {
+    let (key, n, low, stop) = lower(fetch);
+    if n < MIN_INSNS { return (key, None); }
+    if stats_on() {
+        let raw = low.b.len();
+        let b = low.clone_block();
+        let ops = |b: &simd_jit::Block, f: &dyn Fn(&simd_jit::Node) -> bool| b.ir.iter().filter(|x| f(x)).count();
+        eprintln!("v3d jit: {n} insns: {raw} nodes built, {} after finish ({} Ftz, {} Sel, {} Bits/Expand, {} Reg/Store)", b.ir.len(),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Un(Un::Ftz, _))), ops(&b, &|x| matches!(x, simd_jit::Node::Sel(..))),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Bits(_) | simd_jit::Node::Expand(_))),
+                  ops(&b, &|x| matches!(x, simd_jit::Node::Reg(_) | simd_jit::Node::Store(..) | simd_jit::Node::StoreAll(..))));
+    }
+    let blk = low.finish(n as u32).map(|mut b| { if let Some(x) = Arc::get_mut(&mut b) { x.stop = stop; } b });
+    (key, blk)
+}
+
+/// Whether `block_for` would make a block of these instructions, without compiling it (for
+/// `jit_check::check_from`, which skips blocks; a block that does not validate or compile counts
+/// as made, which the check reports when it runs it).
+pub(crate) fn block_would_be_made(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> bool {
+    lower(fetch).1 >= MIN_INSNS
+}
+
+/// Lowers the block starting at `fetch(0)`: the words of every instruction looked at, its length
+/// in instructions, the lowering, and what stopped it (with `stats_on`).
+fn lower(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> (Vec<u64>, usize, Low, String) {
     let mut low = Low::new();
     let mut insts: Vec<(Inst, u64)> = Vec::new();
     let mut get = |insts: &mut Vec<(Inst, u64)>, k: usize| -> Inst { while insts.len() <= k { insts.push(fetch(insts.len())); } insts[k].0 };
@@ -241,18 +274,7 @@ fn make_block(fetch: &mut dyn FnMut(usize) -> (Inst, u64)) -> (Vec<u64>, Option<
     }
     let stop = if stats_on() { describe(Some(&get(&mut insts, n))) } else { String::new() };
     let key: Vec<u64> = insts.iter().map(|x| x.1).collect();
-    if n < MIN_INSNS { return (key, None); }
-    if stats_on() {
-        let raw = low.b.len();
-        let b = low.clone_block();
-        let ops = |b: &simd_jit::Block, f: &dyn Fn(&simd_jit::Node) -> bool| b.ir.iter().filter(|x| f(x)).count();
-        eprintln!("v3d jit: {n} insns: {raw} nodes built, {} after finish ({} Ftz, {} Sel, {} Bits/Expand, {} Reg/Store)", b.ir.len(),
-                  ops(&b, &|x| matches!(x, simd_jit::Node::Un(Un::Ftz, _))), ops(&b, &|x| matches!(x, simd_jit::Node::Sel(..))),
-                  ops(&b, &|x| matches!(x, simd_jit::Node::Bits(_) | simd_jit::Node::Expand(_))),
-                  ops(&b, &|x| matches!(x, simd_jit::Node::Reg(_) | simd_jit::Node::Store(..) | simd_jit::Node::StoreAll(..))));
-    }
-    let blk = low.finish(n as u32).map(|mut b| { if let Some(x) = Arc::get_mut(&mut b) { x.stop = stop; } b });
-    (key, blk)
+    (key, n, low, stop)
 }
 
 /// Lowering state: what the block has read and written so far.
@@ -836,6 +858,37 @@ mod tests {
         match crate::jit_check::check(0x2545_f491_4f6c_dd1d, n) {
             Ok(r) => eprintln!("{r}"),
             Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A seed whose block 23379 reads more TMU results than the check used to queue (8; a block
+    /// can read 15), which the check reported as "a block refused to run". A debug build runs
+    /// only the blocks around it.
+    #[test]
+    fn random_blocks_reading_many_tmu_results() {
+        let (skip, n) = if cfg!(debug_assertions) { (23300, 23400) } else { (0, 30000) };
+        if let Err(e) = crate::jit_check::check_from(0x8ff3_4785_799e_5cbd, skip, n) { panic!("{e}") }
+    }
+
+    /// Random whole programs (branches, loops, thread switches, budget cuts) with the JIT and
+    /// without (`jit_check::check_programs`).
+    #[test]
+    fn random_programs_match_interpreter() {
+        let n = if cfg!(debug_assertions) { 300 } else { 3000 };
+        match crate::jit_check::check_programs(0x9e37_79b9_7f4a_7c15, n) {
+            Ok(r) => eprintln!("{r}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Render workers look blocks up at the same time (the cache's read lock): random blocks
+    /// from four threads at once, two by two the same blocks.
+    #[test]
+    fn random_blocks_from_several_threads() {
+        let n = if cfg!(debug_assertions) { 100 } else { 3000 };
+        let threads: Vec<_> = (0..4u64).map(|k| std::thread::spawn(move || crate::jit_check::check(0x5851_f42d_4c95_7f2d ^ (k & 1) << 32, n))).collect();
+        for t in threads {
+            if let Err(e) = t.join().unwrap() { panic!("{e}") }
         }
     }
 }
