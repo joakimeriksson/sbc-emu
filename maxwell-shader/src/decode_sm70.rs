@@ -402,7 +402,14 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         }
         0x941 => return one(Op::Sync { cond: 15 }),
         0x95b => return one(Op::Kil { cond: 15 }),
+        // BAR.SYNC; BAR.RED.POPC/AND/OR (bit 78, the operation in bits 74..76) of a predicate
+        0xb1d if w.b(78) => {
+            let op = w.f(74, 2) as u8;
+            return (op < 3).then(|| vec![Op::BarRed { op, p: w.pred(87, 90) }]);
+        }
         0xb1d => return one(Op::Bar),
+        // B2R.RESULT d, pd
+        0x31c => return one(Op::B2r { d: w.reg(16), pd: w.pdst(81) }),
         0x992 | 0x98f | 0x9af => return one(Op::Fence),
         0x919 => return one(Op::S2R { d: w.reg(16), sys: w.f(72, 8) as u8 }),
         0x9c3 => return one(Op::S2R { d: w.ureg(16), sys: w.f(72, 8) as u8 }),
@@ -511,6 +518,53 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
                 _ => Op::Sts { r: data, a, off, ty },
             });
             return Some(ops);
+        }
+        // SULD.D.BA, SUST.D.BA and SUST.P on a bound surface: the handle in constant buffer
+        // (bits 54..59) word (bits 40..54), the dimensions in bits 61..64 (1D, -, -, 2D,
+        // 2D_ARRAY, 3D), the access size in bits 73..76 (.D) or the components in 72..76 (.P)
+        0xb99 | 0xb9d | 0xb9b => {
+            let dim = match w.f(61, 3) {
+                0 => SurfDim::D1,
+                3 => SurfDim::D2,
+                4 => SurfDim::D2Array,
+                5 => SurfDim::D3,
+                _ => return None,
+            };
+            let handle = Src::Imm(w.f(54, 5) << 14 | w.f(40, 14));
+            let raw = opcode != 0xb9b;
+            let (ty, mask) = if raw { (mem_ty(w.f(73, 3))?, 0xf) } else { (MemTy::B128, w.f(72, 4) as u8) };
+            let r = if opcode == 0xb99 { w.reg(16) } else { w.reg(32) };
+            let s = Surf { dim, raw, ty, mask, coord: w.reg(24), handle, r, ba: raw };
+            return one(if opcode == 0xb99 { Op::Suld(s) } else { Op::Sust(s) });
+        }
+        // HMMA.16816/.1688/.1684: bit 75 K16 (else K8, or K4 with bit 78), bit 76 F32
+        // accumulators, bits 82..84 the inputs (F16, BF16, TF32)
+        0x23c => {
+            let input = [MmaIn::F16, MmaIn::Bf16, MmaIn::Tf32][*[0, 1, 2].get(w.f(82, 2) as usize)?];
+            let k = match (w.b(75), w.b(78), input) {
+                (true, false, MmaIn::F16 | MmaIn::Bf16) => 16,
+                (false, false, MmaIn::F16 | MmaIn::Tf32) => 8,
+                (false, true, MmaIn::Tf32) => 4,
+                _ => return None,
+            };
+            if input == MmaIn::Bf16 && !w.b(76) {
+                return None;
+            }
+            return one(Op::Mma { d: w.reg(16), a: w.reg(24), b: w.reg(32), c: w.reg(64), input, k, f32: w.b(76), sat: false });
+        }
+        // IMMA.16816/.16832 on 8-bit integers: bit 75 K32, bits 76 and 78 A and B signed, bit
+        // 82 .SAT
+        0x237 if w.b(74) && w.b(86) => {
+            let input = MmaIn::I8 { a_signed: w.b(76), b_signed: w.b(78) };
+            let k = if w.b(75) { 32 } else { 16 };
+            return one(Op::Mma { d: w.reg(16), a: w.reg(24), b: w.reg(32), c: w.reg(64), input, k, f32: false, sat: w.b(82) });
+        }
+        // DMMA.884
+        0x23f => return one(Op::Mma { d: w.reg(16), a: w.reg(24), b: w.reg(32), c: w.reg(64), input: MmaIn::F64, k: 4, f32: false, sat: false }),
+        // LDSM.16.M88/.MT88 (bit 78) .1/.2/.4 (bits 72..74): shared [a + off]
+        0x83b => {
+            let count = [1, 2, 4][*[0, 1, 2].get(w.f(72, 2) as usize)?];
+            return one(Op::Ldsm { d: w.reg(16), a: w.reg(24), off: w.sf(40, 24), count, trans: w.b(78) });
         }
         // MATCH.ANY d, a (.U64: a pair): the lanes holding the same value
         0x3a1 => return one(Op::Match { d: w.reg(16), a: w.reg(24), wide: w.b(73) }),
@@ -1397,6 +1451,14 @@ mod tests {
         assert_eq!(ops(0x044fe40000000200_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: true }]);
         assert_eq!(ops(0x044fe40000000000_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: false }]);
         assert_eq!(ops(0x000fe20000000000_000000030205721b), vec![Op::Bmsk { d: 5, a: 2, b: Src::Reg(3), wrap: false }]);
+        // surfaces (ptxas for sust.b/suld.b/sust.p, nvdisasm): SUST.D.BA.2D.STRONG.SM.TRAP [R8], R18,
+        // 0x0, 0x5c; SULD.D.BA.2D.128 R4, [R8], 0x0, 0x5c; SULD.D.BA.3D R13, [R28], 0x0, 0x5e;
+        // SUST.P.2D [R8], R24, 0x0, 0x5c
+        let surf = |dim, raw, ty, mask, coord, handle, r| Surf { dim, raw, ty, mask, coord, handle: Src::Imm(handle), r, ba: raw };
+        assert_eq!(ops(0x004fe2000010a900_70005c1208007b9d), vec![Op::Sust(surf(SurfDim::D2, true, MemTy::B32, 0xf, 8, 0x5c, 18))]);
+        assert_eq!(ops(0x001f6200001ead00_70005c0008047b99), vec![Op::Suld(surf(SurfDim::D2, true, MemTy::B128, 0xf, 8, 0x5c, 4))]);
+        assert_eq!(ops(0x002fe200001ea900_b0005e001c0d7b99), vec![Op::Suld(surf(SurfDim::D3, true, MemTy::B32, 0xf, 28, 0x5e, 13))]);
+        assert_eq!(ops(0x000fe2000010af00_70005c1808007b9b), vec![Op::Sust(surf(SurfDim::D2, false, MemTy::B128, 0xf, 8, 0x5c, 24))]);
     }
 
     /// A program using vector registers up past R190 gets its uniform registers above them

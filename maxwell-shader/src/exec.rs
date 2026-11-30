@@ -785,6 +785,44 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             let clock = spent * CLOCK_PER_INSTRUCTION;
             l.put(d, m, [if sys == 0x50 { clock as u32 } else { (clock >> 32) as u32 }; N]);
         }
+        Op::B2r { d, pd } => {
+            let v = h.barrier_result();
+            l.put(d, m, [v; N]);
+            l.putp(pd, m, if v != 0 { !0 } else { 0 });
+        }
+        Op::Mma { .. } => {
+            // the fragments are spread over the warp's lanes: all of them have to run
+            if N != 32 || m != all::<N>() {
+                return Some(fault(p, pc));
+            }
+            mma(l, &inst.op);
+        }
+        Op::Ldsm { d, a, off, count, trans } => {
+            if N != 32 || m != all::<N>() {
+                return Some(fault(p, pc));
+            }
+            let rows: [u32; N] = std::array::from_fn(|i| l.gpr[a as usize][i].wrapping_add(off as u32));
+            let shared = h.shared();
+            let half = |at: u32| -> u32 {
+                let at = at as usize;
+                shared.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32)
+            };
+            for j in 0..count as usize {
+                let v: [u32; N] = std::array::from_fn(|i| {
+                    let (g, t) = (i / 4, i % 4);
+                    if trans {
+                        // elements (2t, g) and (2t + 1, g) of matrix j: column g of rows 2t, 2t + 1
+                        let r0 = rows[(8 * j + 2 * t) % N];
+                        let r1 = rows[(8 * j + 2 * t + 1) % N];
+                        half(r0 + 2 * g as u32) | half(r1 + 2 * g as u32) << 16
+                    } else {
+                        let r = rows[(8 * j + g) % N];
+                        half(r + 4 * t as u32) | half(r + 4 * t as u32 + 2) << 16
+                    }
+                });
+                l.put(reg_at(d, j), m, v);
+            }
+        }
         Op::PLop3 { pd, a, b, c, lut } => {
             let (x, y, z) = (l.p(a), l.p(b), l.p(c));
             let r = (0..8).filter(|k| lut >> k & 1 != 0).fold(0u32, |r, k| {
@@ -1856,6 +1894,15 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             }
         }
         Op::Bar => return Some(Exit::Barrier),
+        Op::BarRed { op, p } => {
+            let t = l.active & l.p(p);
+            h.barrier_reduce(op, match op {
+                0 => t.count_ones(),
+                1 => (t == l.active) as u32,
+                _ => (t != 0) as u32,
+            });
+            return Some(Exit::Barrier);
+        }
     }
     None
 }
@@ -2083,6 +2130,108 @@ fn double<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &H, m: u32, op: &Op) 
             l.putp(pn, m, bool_op(cmp.bop, !t, q));
         }
         _ => {}
+    }
+}
+
+/// SM80's warp-wide matrix multiply-add, with PTX's fragment layouts for mma.sync: lane i is in
+/// group g = i / 4 at position t = i % 4. A is M x K (row major), B is K x N (column major), C
+/// and D are M x N. Products and sums are made in f64 (f32 inputs are exact there) and rounded
+/// once per K step into the accumulator's type.
+fn mma<const N: usize>(l: &mut Lanes<N>, op: &Op) {
+    let Op::Mma { d, a, b, c, input, k, f32, sat } = *op else { return };
+    let k = k as usize;
+    let (m_rows, n_cols) = if input == MmaIn::F64 { (8, 8) } else { (16, 8) };
+    let reg = |r: Reg, n: usize, lane: usize| l.gpr[reg_at(r, n) as usize][lane];
+    // element (row, col) of A, as f64 (or i64 for integers), by where its fragment puts it
+    let elem_bits = match input {
+        MmaIn::F16 | MmaIn::Bf16 => 16,
+        MmaIn::I8 { .. } => 8,
+        _ => 32,
+    };
+    let per_reg = 32 / elem_bits;
+    let decode = |bits: u32, signed: bool| -> f64 {
+        match input {
+            MmaIn::F16 => fp::half_to_f32(bits as u16) as f64,
+            MmaIn::Bf16 => f32::from_bits(bits << 16) as f64,
+            MmaIn::Tf32 => f32::from_bits(bits & 0xffff_e000) as f64,
+            MmaIn::I8 { .. } => {
+                if signed {
+                    bits as u8 as i8 as f64
+                } else {
+                    bits as u8 as f64
+                }
+            }
+            MmaIn::F64 => 0.0,
+        }
+    };
+    let (a_signed, b_signed) = match input {
+        MmaIn::I8 { a_signed, b_signed } => (a_signed, b_signed),
+        _ => (true, true),
+    };
+    // A: rows g and g + 8, the K range in chunks of 4 / per_reg columns per register:
+    // register r of lane (g, t) holds row g + 8 * (r % 2), columns per_reg * t + kc * (r / 2)
+    // where kc = 4 * per_reg (the K covered by one register column of the warp)
+    let kc = 4 * per_reg;
+    let mut am = vec![0f64; m_rows * k];
+    let mut bm = vec![0f64; k * n_cols];
+    if input == MmaIn::F64 {
+        for lane in 0..32 {
+            let (g, t) = (lane / 4, lane % 4);
+            let pair = |r: Reg| f64::from_bits(reg(r, 0, lane) as u64 | (reg(r, 1, lane) as u64) << 32);
+            am[g * k + t] = pair(a);
+            bm[t * n_cols + g] = pair(b);
+        }
+    } else {
+        for lane in 0..32 {
+            let (g, t) = (lane / 4, lane % 4);
+            for r in 0..(m_rows * k / 32 / per_reg) {
+                let (row, col0) = (g + 8 * (r % 2), per_reg * t + kc * (r / 2));
+                let w = reg(a, r, lane);
+                for e in 0..per_reg {
+                    am[row * k + col0 + e] = decode(w >> (elem_bits * e), a_signed);
+                }
+            }
+            for r in 0..(k * n_cols / 32 / per_reg) {
+                let row0 = per_reg * t + kc * r;
+                let w = reg(b, r, lane);
+                for e in 0..per_reg {
+                    bm[(row0 + e) * n_cols + g] = decode(w >> (elem_bits * e), b_signed);
+                }
+            }
+        }
+    }
+    // C and D: lane (g, t) holds (g, 2t), (g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1); F16
+    // accumulators pack each pair into one register; F64 ones are register pairs.
+    let int = matches!(input, MmaIn::I8 { .. });
+    let mut out = vec![[0u32; 4]; 32];
+    for (lane, o) in out.iter_mut().enumerate() {
+        let (g, t) = (lane / 4, lane % 4);
+        let cells: Vec<(usize, usize)> = if input == MmaIn::F64 { vec![(g, 2 * t), (g, 2 * t + 1)] } else { vec![(g, 2 * t), (g, 2 * t + 1), (g + 8, 2 * t), (g + 8, 2 * t + 1)] };
+        for (n, &(row, col)) in cells.iter().enumerate() {
+            let dot = |acc: f64| (0..k).fold(acc, |s, kk| s + am[row * k + kk] * bm[kk * n_cols + col]);
+            if input == MmaIn::F64 {
+                let cv = if c == RZ { 0.0 } else { f64::from_bits(reg(c, 2 * n, lane) as u64 | (reg(c, 2 * n + 1, lane) as u64) << 32) };
+                let v = (0..k).fold(cv, |s, kk| am[row * k + kk].mul_add(bm[kk * n_cols + col], s)).to_bits();
+                o[2 * n] = v as u32;
+                o[2 * n + 1] = (v >> 32) as u32;
+            } else if int {
+                let cv = reg(c, n, lane) as i32 as i64;
+                let v = dot(0.0) as i64 + cv;
+                o[n] = if sat { v.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32 } else { v as i32 as u32 };
+            } else if f32 {
+                let cv = f32::from_bits(reg(c, n, lane)) as f64;
+                o[n] = (dot(cv) as f32).to_bits();
+            } else {
+                let cv = fp::half_to_f32((reg(c, n / 2, lane) >> (16 * (n % 2))) as u16) as f64;
+                let h = fp::f32_to_half(dot(cv) as f32, Rnd::N) as u32;
+                o[n / 2] |= h << (16 * (n % 2));
+            }
+        }
+    }
+    let regs = if f32 || int || input == MmaIn::F64 { 4 } else { 2 };
+    for r in 0..regs {
+        let v: [u32; N] = std::array::from_fn(|lane| out[lane][r]);
+        l.put(reg_at(d, r), all::<N>(), v);
     }
 }
 
@@ -2647,7 +2796,7 @@ fn surface<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: 
     };
     let coord =
         std::array::from_fn(|c| if c < n { l.gpr[reg_at(s.coord, c) as usize] } else { [0; N] });
-    let so = SurfOp { dim: s.dim, handle, coord, raw: s.raw, ty: s.ty, mask: s.mask, lanes: m };
+    let so = SurfOp { dim: s.dim, handle, coord, raw: s.raw, ba: s.ba, ty: s.ty, mask: s.mask, lanes: m };
     match *op {
         Op::Suld(s) => {
             let mut v = h.surface_load(&so);

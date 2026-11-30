@@ -79,7 +79,9 @@ rustlib=$("$rustc_path" --print sysroot)/lib
 lld="$rustlib/rustlib/$("$rustc_path" -vV | sed -n 's/^host: //p')/bin/rust-lld"
 L=$sysroot/usr/lib/aarch64-linux-gnu
 G=$sysroot/usr/lib/gcc/aarch64-linux-gnu/12
-flags="--target=aarch64-linux-gnu --sysroot=$sysroot -O2 -std=c++17 -I $src/Common -I $src/Common/UtilNPP -Wno-unknown-cuda-version -Wno-deprecated-declarations"
+flags="--target=aarch64-linux-gnu --sysroot=$sysroot -O2 -fwrapv -std=c++17 -I $src/Common -I $src/Common/UtilNPP -Wno-unknown-cuda-version -Wno-deprecated-declarations"
+# (-fwrapv: the samples count on signed overflow wrapping, as GCC, nvcc's host compiler, does in
+# practice: simpleOccupancy compares i * i past 2^31)
 # nvcc's host side has min/max overloads that clang's CUDA headers declare device-only
 cuda_flags="--cuda-path=$cuda --cuda-gpu-arch=sm_87 -include $repo/tests/gpu/orin/clang-cuda-host.h"
 
@@ -90,6 +92,15 @@ build() {
     obj=$out/obj/$name
     rm -rf "${obj:?}"
     mkdir -p "$obj" "$out/bin/$name"
+    # The tensor-core GEMMs multiply 4096 x 4096 (and larger) matrices and check nothing unless
+    # CPU_DEBUG is set: here 256 x 256 x 256, checked against the CPU.
+    case "$name" in
+        *TensorCoreGemm)
+            cp -R "$dir" "$obj/src"
+            dir=$obj/src
+            sed -i.orig -e 's/^#define \([MNK]\)_TILES [0-9]*$/#define \1_TILES 16/' -e 's/^#define CPU_DEBUG 0$/#define CPU_DEBUG 1/' "$dir"/*.cu
+            ;;
+    esac
     objs=
     for f in "$dir"/*.cu "$dir"/*.cpp "$dir"/src/*.cu "$dir"/src/*.cpp; do
         [ -e "$f" ] || continue
@@ -115,6 +126,10 @@ build() {
         -L "$cuda/targets/aarch64-linux/lib" -L "$cuda/targets/aarch64-linux/lib/stubs" -L "$G" -L "$L" -L "$sysroot/lib/aarch64-linux-gnu" \
         "$@" -lcudart -lstdc++ -lm -lgcc_s -lc "$G/crtendS.o" "$L/crtn.o" -o "$out/bin/$name/$name" || return 1
     [ -d "$dir/data" ] && cp -R "$dir/data" "$out/bin/$name/"
+    # the driver-API samples load their kernels from NAME_kernel64.fatbin next to them
+    for f in "$obj"/*_kernel.fatbin; do
+        [ -e "$f" ] && cp "$f" "$out/bin/$name/$(basename "$f" .fatbin)64.fatbin"
+    done
     return 0
 }
 

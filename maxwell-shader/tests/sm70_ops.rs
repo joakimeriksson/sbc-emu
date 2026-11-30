@@ -261,3 +261,120 @@ fn clock_advances() {
     assert_eq!(regs.len(), 2);
     assert!(l.gpr[regs[1] as usize][0] > l.gpr[regs[0] as usize][0]);
 }
+
+/// Two warps of a workgroup through BAR.RED.POPC + B2R.RESULT and BAR.RED.AND + B2R.RESULT
+/// (`__syncthreads_count`, `__syncthreads_and`), scheduled as the compute engine does: every
+/// warp to the barrier, then on.
+#[test]
+fn barrier_reductions() {
+    #[derive(Default)]
+    struct Wg {
+        acc: Option<u32>,
+        result: u32,
+        op: u8,
+    }
+    impl Host<32> for Wg {
+        fn cbuf(&self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn barrier_reduce(&mut self, op: u8, v: u32) {
+            self.op = op;
+            self.acc = Some(match self.acc {
+                None => v,
+                Some(a) if op == 0 => a + v,
+                Some(a) if op == 1 => a & v,
+                Some(a) => a | v,
+            });
+        }
+        fn barrier_result(&mut self) -> u32 {
+            self.result
+        }
+    }
+    let p = program(&[
+        0x000fe20000814000_0000000000007b1d, // BAR.RED.POPC.DEFER_BLOCKING 0x0, P1
+        0x000e2800000e4000_000000000014731c, // B2R.RESULT R20
+        0x000fec0000814400_0000000000007b1d, // BAR.RED.AND.DEFER_BLOCKING 0x0, P1
+        0x000e640000004000_0000000000ff731c, // B2R.RESULT RZ, P0
+    ]);
+    let mut warps: Vec<Lanes<32>> = (0..2).map(|_| Lanes::new()).collect();
+    for (k, l) in warps.iter_mut().enumerate() {
+        l.start(&p, !0, 0);
+        // warp 0: P1 in 5 lanes; warp 1: in all of them
+        l.pred[1] = if k == 0 { 0b11111 } else { !0 };
+    }
+    let mut h = Wg::default();
+    let mut left = [true; 2];
+    while left.iter().any(|&x| x) {
+        if let Some(v) = h.acc.take() {
+            h.result = v;
+        }
+        for (k, l) in warps.iter_mut().enumerate() {
+            if left[k] {
+                let mut fuel = 1000;
+                match run(&p, l, &mut h, &mut fuel) {
+                    maxwell_shader::Exit::Done => left[k] = false,
+                    maxwell_shader::Exit::Barrier => {}
+                    e => panic!("{e:?}"),
+                }
+            }
+        }
+    }
+    assert!(warps.iter().all(|l| l.gpr[20][7] == 37), "{}", warps[0].gpr[20][7]);
+    assert!(warps.iter().all(|l| l.pred[0] == 0), "not every thread holds P1");
+}
+
+/// HMMA.16816.F32 R24, R16, R20, R32 (ptxas for mma.sync.m16n8k16.row.col.f32.f16.f16.f32) with
+/// A the 16 x 16 identity: D is B's first 16 rows plus C, at the places PTX's fragment layouts
+/// give (lane i: group g = i / 4, t = i % 4; A's registers hold rows g and g + 8, columns 2t, 2t + 1
+/// and 2t + 8, 2t + 9; B's rows 2t, 2t + 1 and 2t + 8, 2t + 9 of column g; D's (g, 2t), (g, 2t + 1),
+/// (g + 8, 2t), (g + 8, 2t + 1)).
+#[test]
+fn hmma_fragments() {
+    let half = |x: f32| -> u32 {
+        // small integers are exact in f16: sign 0, exponent and mantissa by hand
+        if x == 0.0 {
+            return 0;
+        }
+        let e = x.log2().floor() as i32;
+        let m = (x / 2f32.powi(e) - 1.0) * 1024.0;
+        (((e + 15) as u32) << 10) | m as u32
+    };
+    let a = |row: usize, col: usize| if row == col { 1.0 } else { 0.0 };
+    let b = |k: usize, n: usize| (k * 8 + n) as f32;
+    let (_, l) = exec(&[0x0e0fe40000001820_000000141018723c], !0, &mut Gpu::default(), |l| {
+        for lane in 0..32 {
+            let (g, t) = (lane / 4, lane % 4);
+            let pair = |x: f32, y: f32| half(x) | half(y) << 16;
+            l.gpr[16][lane] = pair(a(g, 2 * t), a(g, 2 * t + 1));
+            l.gpr[17][lane] = pair(a(g + 8, 2 * t), a(g + 8, 2 * t + 1));
+            l.gpr[18][lane] = pair(a(g, 2 * t + 8), a(g, 2 * t + 9));
+            l.gpr[19][lane] = pair(a(g + 8, 2 * t + 8), a(g + 8, 2 * t + 9));
+            l.gpr[20][lane] = pair(b(2 * t, g), b(2 * t + 1, g));
+            l.gpr[21][lane] = pair(b(2 * t + 8, g), b(2 * t + 9, g));
+            for r in 0..4 {
+                l.gpr[32 + r][lane] = 0.5f32.to_bits();
+            }
+        }
+    });
+    for lane in 0..32 {
+        let (g, t) = (lane / 4, lane % 4);
+        let want = [b(g, 2 * t), b(g, 2 * t + 1), b(g + 8, 2 * t), b(g + 8, 2 * t + 1)].map(|x| x + 0.5);
+        let got: Vec<f32> = (0..4).map(|r| f32::from_bits(l.gpr[24 + r][lane])).collect();
+        assert_eq!(got, want, "lane {lane}");
+    }
+}
+
+/// LDSM.16.M88.4 R20, [R16]: lane i gives the address of row i % 8 of matrix i / 8 and gets, in
+/// register j, elements 2(i % 4) and 2(i % 4) + 1 of row i / 4 of matrix j.
+#[test]
+fn ldsm_rows() {
+    let mut gpu = Gpu { shared: (0..1024u32).flat_map(|h| (h as u16).to_le_bytes()).collect(), ..Default::default() };
+    // matrix j, row r at shared halves 64 j + 8 r: halves numbered by their position
+    let (_, l) = exec(&[0x000e680000000200_000000001014783b], !0, &mut gpu, |l| l.gpr[16] = std::array::from_fn(|i| (2 * (64 * (i / 8) + 8 * (i % 8))) as u32));
+    for i in 0..32 {
+        for j in 0..4 {
+            let first = (64 * j + 8 * (i / 4) + 2 * (i % 4)) as u32;
+            assert_eq!(l.gpr[20 + j][i], first | (first + 1) << 16, "lane {i} matrix {j}");
+        }
+    }
+}

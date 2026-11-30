@@ -66,6 +66,8 @@ pub struct SurfOp<const N: usize> {
     pub coord: [[u32; N]; 3],
     /// Raw texel bits of type `ty` instead of components converted by the format.
     pub raw: bool,
+    /// x counts bytes (SM70's .BA)
+    pub ba: bool,
     pub ty: MemTy,
     pub mask: u8,
     /// Lanes that do the access (never helper lanes for writes).
@@ -148,6 +150,13 @@ pub trait Host<const N: usize> {
     /// memory (the default).
     fn window(&self, addr: u64) -> Window {
         Window::Global
+    }
+    /// BAR.RED: a warp's part of the barrier's reduction (`op` 0: a count, 1: AND, 2: OR of
+    /// 0/1 values). The workgroup's warps all add theirs before any reads `barrier_result`.
+    fn barrier_reduce(&mut self, op: u8, v: u32) {}
+    /// B2R.RESULT: the reduction of the last barrier the warps all passed.
+    fn barrier_result(&mut self) -> u32 {
+        0
     }
     /// The workgroup's shared memory.
     fn shared(&mut self) -> &mut [u8] {

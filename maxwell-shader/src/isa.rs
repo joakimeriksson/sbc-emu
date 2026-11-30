@@ -301,6 +301,8 @@ pub struct Surf {
     pub handle: Src,
     /// Destination or data.
     pub r: Reg,
+    /// The x coordinate counts bytes, not texels (SM70's SULD.D.BA and SUST.D.BA).
+    pub ba: bool,
 }
 
 /// Address of a vertex or patch attribute.
@@ -525,6 +527,13 @@ pub enum Op {
     /// SM70 ATOMS.CAST.SPIN: where shared `[a + off]` holds b, c is stored; d is 1 where it
     /// was, else 0. `wide`: b, c and the memory are register pairs and 64 bits.
     CasS { d: Reg, a: Reg, off: i32, b: Reg, c: Reg, wide: bool },
+    /// SM80 HMMA/IMMA/DMMA: D = A x B + C for the warp's fragments (PTX's mma.sync layouts):
+    /// M x N = 16 x 8 (8 x 8 for F64) and K = `k`; `f32`: F32 accumulators (else F16, for
+    /// HMMA); `sat`: IMMA's saturation. The 32 lanes must all run.
+    Mma { d: Reg, a: Reg, b: Reg, c: Reg, input: MmaIn, k: u8, f32: bool, sat: bool },
+    /// SM75 LDSM (ldmatrix): `count` 8x8 matrices of 16-bit elements from shared memory, the
+    /// rows' addresses from the lanes (8 per matrix), optionally transposed.
+    Ldsm { d: Reg, a: Reg, off: i32, count: u8, trans: bool },
     /// SM80 REDUX: a reduced over the running lanes (And, Or, Xor, Add, Min, Max), to every
     /// lane of d (a uniform register).
     Redux { d: Reg, a: Reg, op: AtomOp, signed: bool },
@@ -562,11 +571,28 @@ pub enum Op {
     Sam,
     Ram,
     Bar,
+    /// SM70 BAR.RED: a barrier that also reduces a predicate over the workgroup's threads
+    /// (`op` 0 POPC: how many hold it, 1 AND, 2 OR), for B2R.RESULT after it.
+    BarRed { op: u8, p: Pred },
+    /// SM70 B2R.RESULT: the last BAR.RED's result: the count into d, whether it is non-zero
+    /// into pd.
+    B2r { d: Reg, pd: u8 },
     /// Cache control and DEPBAR: nothing to do here.
     Fence,
     /// MEMBAR: the memory accesses before it are seen before those after it, by every thread.
     Membar,
     Bpt,
+}
+
+/// The inputs of a warp-wide matrix multiply-add (SM80's HMMA, IMMA, DMMA).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MmaIn {
+    F16,
+    Bf16,
+    Tf32,
+    /// 8-bit integers, A's and B's signedness
+    I8 { a_signed: bool, b_signed: bool },
+    F64,
 }
 
 /// One decoded instruction: runs in the lanes where `pred` holds.

@@ -57,6 +57,10 @@ pub(super) fn read_config(offset: u64) -> Option<u32> {
 #[derive(Default)]
 pub(super) struct Host {
     channels: [HashMap<u32, Channel>; 2],
+    /// Channels a runlist update took out, with their state (subchannel classes, engine state,
+    /// where they stopped): a channel's context lives in its instance block, not in the runlist,
+    /// so the same channel coming back goes on as it was. Oldest first, at most `PARKED`.
+    parked: Vec<(usize, u32, Channel)>,
     pub submissions: u64,
     pub nonstall_pending: bool,
     /// The instance block of the channel the graphics engine last ran: FECS's current context.
@@ -91,11 +95,31 @@ struct Packet {
     remaining: u32,
 }
 
+/// The most channels kept out of the runlists (`Host::parked`).
+const PARKED: usize = 64;
+
 impl Host {
+    /// Keeps the channels a runlist no longer has, in case they come back.
+    fn park(&mut self, runlist: usize, gone: HashMap<u32, Channel>) {
+        for (id, channel) in gone {
+            self.parked.retain(|(r, i, c)| !(*r == runlist && *i == id && c.instance == channel.instance));
+            self.parked.push((runlist, id, channel));
+        }
+        let extra = self.parked.len().saturating_sub(PARKED);
+        self.parked.drain(..extra);
+    }
+
+    /// A channel that was in a runlist before, with its state, if it is the same one (id,
+    /// instance block and USERD).
+    fn unpark(&mut self, runlist: usize, id: u32, instance: u64, userd: u64) -> Option<Channel> {
+        let at = self.parked.iter().position(|(r, i, c)| *r == runlist && *i == id && c.instance == instance && c.userd == userd)?;
+        Some(self.parked.remove(at).2)
+    }
+
     pub fn submit(&mut self, runlist: usize, lo: u32, hi: u32, count: u32, ram: &[u8]) {
-        let channels = &mut self.channels[runlist];
         if count == 0 {
-            channels.clear();
+            let gone = std::mem::take(&mut self.channels[runlist]);
+            self.park(runlist, gone);
             return;
         }
         if count > MAX_ENTRIES {
@@ -106,7 +130,8 @@ impl Host {
         let Some(offset) = mmu::physical(ram, base, bytes) else {
             return;
         };
-        let mut previous = std::mem::take(channels);
+        let mut previous = std::mem::take(&mut self.channels[runlist]);
+        let mut channels = HashMap::new();
         for entry in ram[offset..offset + bytes].chunks_exact(16) {
             let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
             let (userd_lo, userd_hi, inst_lo, inst_hi) = (word(0), word(4), word(8), word(12));
@@ -116,16 +141,23 @@ impl Host {
             let id = inst_lo & 0xfff;
             let userd = u64::from(userd_lo & !0xff) | u64::from(userd_hi) << 32;
             let instance = u64::from(inst_lo & !0xfff) | u64::from(inst_hi) << 32;
-            let channel = previous
-                .remove(&id)
-                .filter(|c| c.instance == instance && c.userd == userd)
-                .unwrap_or(Channel {
-                    instance,
-                    userd,
-                    ..Channel::default()
-                });
+            let channel = match previous.remove(&id) {
+                Some(c) if c.instance == instance && c.userd == userd => Some(c),
+                Some(other) => {
+                    self.park(runlist, HashMap::from([(id, other)]));
+                    None
+                }
+                None => None,
+            };
+            let channel = channel.or_else(|| self.unpark(runlist, id, instance, userd)).unwrap_or(Channel {
+                instance,
+                userd,
+                ..Channel::default()
+            });
             channels.insert(id, channel);
         }
+        self.channels[runlist] = channels;
+        self.park(runlist, previous);
     }
 
     /// Rings again the channels stopped at a semaphore acquire, while any of them gets further:
@@ -536,5 +568,43 @@ impl Channel {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runlist of channels (id, instance block, USERD) at RAM's start.
+    fn runlist(ram: &mut [u8], channels: &[(u32, u64, u64)]) {
+        for (k, &(id, instance, userd)) in channels.iter().enumerate() {
+            let words = [userd as u32, (userd >> 32) as u32, instance as u32 | id, (instance >> 32) as u32];
+            for (n, w) in words.iter().enumerate() {
+                ram[16 * k + 4 * n..16 * k + 4 * n + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+
+    /// CUDA 12.6 empties the graphics runlist and submits it again (after cudaFuncSetAttribute
+    /// for more shared memory, cuda-samples' bf16TensorCoreGemm): the channels coming back keep
+    /// their subchannel classes. They were lost before, and the next compute method failed on
+    /// class 0, stopping the channel for good.
+    #[test]
+    fn channels_keep_their_state_through_an_empty_runlist() {
+        let mut ram = vec![0u8; 0x1000];
+        let base = crate::RAM_BASE;
+        let (inst, userd) = (base + 0x10_0000, base + 0x20_0000);
+        runlist(&mut ram, &[(0x1ff, inst, userd), (0x1fe, inst + 0x1000, userd + 0x200)]);
+        let mut h = Host::default();
+        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
+        h.channels[1].get_mut(&0x1ff).unwrap().classes[1] = 0xc7c0;
+        h.submit(1, 0, 0, 0, &ram);
+        assert!(h.channels[1].is_empty());
+        h.submit(1, base as u32, (base >> 32) as u32, 2, &ram);
+        assert_eq!(h.channels[1][&0x1ff].classes[1], 0xc7c0);
+        // a different channel under the same id starts afresh
+        runlist(&mut ram, &[(0x1ff, inst + 0x8000, userd)]);
+        h.submit(1, base as u32, (base >> 32) as u32, 1, &ram);
+        assert_eq!(h.channels[1][&0x1ff].classes[1], 0);
     }
 }

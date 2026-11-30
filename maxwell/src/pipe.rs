@@ -518,7 +518,8 @@ impl Common<'_> {
             Handle::Bound(w) => self.bound(w),
         };
         let t = self.texture_at(h & 0xf_ffff);
-        let c = |k: usize| op.coord[k][l] as i32;
+        // (.BA: x in bytes)
+        let c = |k: usize| if k == 0 && op.ba { op.coord[0][l] as i32 / t.format.bytes.max(1) as i32 } else { op.coord[k][l] as i32 };
         let (p, layer) = match op.dim {
             SurfDim::D1 | SurfDim::Buffer => ([c(0), 0, 0], 0),
             SurfDim::D1Array => ([c(0), 0, 0], c(1) as u32),

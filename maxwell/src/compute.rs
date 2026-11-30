@@ -123,6 +123,8 @@ struct Group<'a, 'm, const N: usize> {
     local: [[u32; N]; 3],
     /// where generic addresses reach shared and local memory (`Windows`)
     windows: Windows,
+    /// BAR.RED's reduction: (the one being made, the last barrier's)
+    barrier: &'a mut (Option<(u8, u32)>, u32),
 }
 
 /// The generic address space's shared and local windows (SM70's LD, ST and ATOM): the launch's
@@ -228,6 +230,22 @@ impl<const N: usize> Host<N> for Group<'_, '_, N> {
     fn window(&self, addr: u64) -> maxwell_shader::Window {
         self.windows.resolve(addr)
     }
+
+    fn barrier_reduce(&mut self, op: u8, v: u32) {
+        let acc = &mut self.barrier.0;
+        *acc = Some(match *acc {
+            None => (op, v),
+            Some((_, a)) => (op, match op {
+                0 => a + v,
+                1 => a & v,
+                _ => a | v,
+            }),
+        });
+    }
+
+    fn barrier_result(&mut self) -> u32 {
+        self.barrier.1
+    }
 }
 
 impl Compute {
@@ -303,7 +321,14 @@ impl Compute {
         let trace = *LAUNCHES.get_or_init(|| std::env::var_os("SBC_TRACE_LAUNCHES").is_some());
         // (the host clock only when tracing: Instant::now panics in the browser, wasm32 has none)
         let started = trace.then(std::time::Instant::now);
-        if let Some(program) = pipe.program(base, launch.entry, mem) {
+        // An empty grid runs nothing, and its program address may be 0: CUDA launches such
+        // descriptors only for their semaphore releases (stream ordering, as for a launch with
+        // stream attributes in cuda-samples' simpleAttributes).
+        if launch.groups.contains(&0) {
+            if trace {
+                eprintln!("[launch] {} empty grid {:?}: releases only", self.launches, launch.groups);
+            }
+        } else if let Some(program) = pipe.program(base, launch.entry, mem) {
             self.run(&launch, &program, pipe, mem);
             if let Some(started) = started {
                 let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
@@ -352,7 +377,7 @@ fn narrow(program: &Program) -> bool {
 fn shares_memory(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
     // (generic accesses may reach shared memory through its window)
-    program.any(|op| matches!(op, Op::Bar | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. }))
+    program.any(|op| matches!(op, Op::Bar | Op::BarRed { .. } | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. }))
 }
 
 /// Run a launch's workgroups in batches of `N` lanes (a warp: 32), on the GPU worker pool unless
@@ -432,12 +457,17 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
             }
             // everyone to the next barrier, until all are done
             let mut stop = None;
+            let mut barrier = (None, 0);
             while stop.is_none() && left.iter().any(|&l| l) {
+                // (a BAR.RED's result is there once every warp has reached the barrier)
+                if let Some((_, v)) = barrier.0.take() {
+                    barrier.1 = v;
+                }
                 for b in 0..batches {
                     if !left[b] {
                         continue;
                     }
-                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b], windows };
+                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b], windows, barrier: &mut barrier };
                     match maxwell_shader::run(program, &mut lanes[b], &mut host, &mut fuel) {
                         Exit::Done => left[b] = false,
                         Exit::Barrier => {}
@@ -703,6 +733,25 @@ mod tests {
             mem.read(0x1100 + 4 * g, &mut b);
             assert_eq!(b, 20000u32.to_le_bytes(), "group {g}");
         }
+    }
+
+    /// A QMD v3 with an empty grid and no program (what CUDA 12.6 sends after a launch on a
+    /// stream with attributes, simpleAttributes): its release is written, nothing runs or faults.
+    #[test]
+    fn empty_grid_only_releases() {
+        let mut w = [0u32; 64];
+        (w[4], w[5]) = (0x7f, 0x3e00_0000);
+        (w[18], w[19]) = (0x0001_0030, 0x0001_0001);
+        (w[24], w[25], w[26]) = (0x1000, 0x4080_0000, 6);
+        let mut mem = Ram((0..0x400).map(|_| Word::new(0)).collect());
+        mem.write(0x800, &w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let mut c = Compute { sm70: true, ..Default::default() };
+        let mut pipe = Pipe::default();
+        c.launch_at(0x800, &mut pipe, &mut mem, 0);
+        assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
+        let mut b = [0u8; 4];
+        mem.read(0x1000, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 6);
     }
 
     #[test]
