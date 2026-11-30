@@ -427,8 +427,10 @@ pub trait VideoDecoder: Send {
 /// stream as they are taken (`push` and `flush` decode only that far). The firmware decodes
 /// into the guest's output buffers and stops, input buffers and all, while it has none, so the
 /// pictures waiting for a buffer stay few however many a guest packs into one input buffer
-/// (a few bytes of skipped pictures each). With the reorder buffer (at most 16 pictures) this
-/// bounds a decoder's host memory.
+/// (a few bytes of skipped pictures each). Pictures the reorder buffer releases beyond it (one
+/// NAL unit or the end of stream can release several) wait in the decoder, which decodes nothing
+/// more until `pop` takes them; with the reorder buffer (at most 16 pictures) this bounds a
+/// decoder's host memory.
 pub const READY_MAX: usize = 4;
 
 /// The decoders this build has, by input encoding: H.264 with the `h264` feature (`h264.rs`),
