@@ -13,6 +13,10 @@ pub struct Program {
     /// SM70: the upper 64-bit half of every instruction word (address, word), which `words` lacks.
     pub(crate) high: Vec<(u32, u64)>,
     pub(crate) entry: u32,
+    /// The code's GPU address where the program depends on it (SM70's LEPC puts it in
+    /// immediates): compiled code is cached by its words, and code at another address must not
+    /// share them.
+    pub(crate) pc_base: Option<u64>,
     gprs: u32,
     /// Registers past RZ (an SM70 program's uniform ones when its vector registers fill the
     /// rest): the JIT's blocks cannot address them, so the interpreter runs it.
@@ -79,7 +83,7 @@ impl Program {
             words.push((addr, word));
         }
         let entry = index(entry).map_err(|_| "no entry".to_string())?;
-        Ok(Program { code, words, high: Vec::new(), entry, gprs, past_rz: false, jit: Default::default() })
+        Ok(Program { code, words, high: Vec::new(), entry, pc_base: None, gprs, past_rz: false, jit: Default::default() })
     }
 
     /// `decode_sm70_at` for code at GPU address `base` (`fetch` reads `base + offset`), which
@@ -89,7 +93,12 @@ impl Program {
         entry: u32,
         fetch: &mut dyn FnMut(u32) -> Option<u64>,
     ) -> Result<Program, String> {
-        crate::decode_sm70::with_code_base(base, || Self::decode_sm70_at(entry, fetch))
+        let mut p = crate::decode_sm70::with_code_base(base, || Self::decode_sm70_at(entry, fetch))?;
+        // LEPC (0x34e) is decoded into the address of its instruction
+        if p.words.iter().any(|&(_, w)| w & 0xfff == 0x34e) {
+            p.pc_base = Some(base);
+        }
+        Ok(p)
     }
 
     /// Decodes everything reachable from code address `entry` of SM70+ code (128-bit
@@ -224,7 +233,7 @@ impl Program {
             }
         }
         let entry = index(entry).map_err(|_| "no entry".to_string())?;
-        Ok(Program { code, words, high, entry, gprs, past_rz, jit: Default::default() })
+        Ok(Program { code, words, high, entry, pc_base: None, gprs, past_rz, jit: Default::default() })
     }
 
     /// Decodes a program at address 0 of `code`.
@@ -275,7 +284,7 @@ impl Program {
         };
         let words = code.iter().enumerate().map(|(k, i)| (k as u32 * 16, word(i))).collect();
         let gprs = code.iter().map(|i| highest_reg(&i.op)).max().unwrap_or(0);
-        Program { code, words, high: Vec::new(), entry: 0, gprs, past_rz: false, jit: Default::default() }
+        Program { code, words, high: Vec::new(), entry: 0, pc_base: None, gprs, past_rz: false, jit: Default::default() }
     }
 
     /// The JIT's blocks of this program (compiled the first time), if the JIT is on.

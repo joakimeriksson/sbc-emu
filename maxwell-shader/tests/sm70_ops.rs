@@ -461,3 +461,40 @@ fn lepc_gives_the_code_address() {
     run(&p, &mut l, &mut Gpu::default(), &mut fuel);
     assert_eq!((l.gpr[16][0], l.gpr[17][0]), (0x0173_cf00, 2));
 }
+
+/// The same LEPC code at two GPU addresses (another process, or the module loaded after other
+/// allocations): each gets its own address, also where the shader JIT runs it (its compiled
+/// code is cached by the instruction words).
+#[test]
+fn lepc_at_two_code_addresses() {
+    // LEPC R16; IADD3 R16, R16, 0x1, RZ; EXIT
+    let words: Vec<u64> = [0x008fe40000000000_000000000010734eu128, 0x000fe20007ffe0ff_0000000110107810, EXIT]
+        .iter()
+        .flat_map(|w| [*w as u64, (*w >> 64) as u64])
+        .collect();
+    for base in [0x1_0000_1000u64, 0x1_0000_8000, 0x1_0000_1000] {
+        let p = Program::decode_sm70_based(base, 0, &mut |a| words.get(a as usize / 8).copied()).unwrap();
+        let mut l = Lanes::<32>::new();
+        l.start(&p, !0, 0);
+        let mut fuel = 10;
+        run(&p, &mut l, &mut Gpu::default(), &mut fuel);
+        assert_eq!((l.gpr[16][0], l.gpr[17][0]), (base as u32 + 1, (base >> 32) as u32), "code at {base:#x}");
+    }
+}
+
+/// LDSM with row addresses at the top of the 32-bit range: the half there is outside shared
+/// memory (zero), the one after it wraps to address 0 (no overflow).
+#[test]
+fn ldsm_rows_at_the_top_of_the_address_range() {
+    let mut gpu = Gpu { shared: vec![0x11; 1024], ..Default::default() };
+    for trans in [false, true] {
+        // LDSM.16.M88.4 R20, [R16] (.TRANS: bit 78)
+        let word = 0x000e680000000200_000000001014783bu128 | (trans as u128) << 78;
+        let (_, l) = exec(&[word], !0, &mut gpu, |l| l.gpr[16] = [0xffff_fffe; 32]);
+        // lane 0: halves at 0xffff_fffe and 0 (rows 0xffff_fffe and 0xffff_fffe with .TRANS)
+        let want = if trans { 0 } else { 0x1111_0000 };
+        for j in 0..4 {
+            assert_eq!(l.gpr[20 + j][0], want, "trans {trans} matrix {j}");
+        }
+    }
+}

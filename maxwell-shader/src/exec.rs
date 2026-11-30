@@ -807,8 +807,9 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             let rows: [u32; N] = std::array::from_fn(|i| l.gpr[a as usize][i].wrapping_add(off as u32));
             let shared = h.shared();
             let half = |at: u32| -> u32 {
+                // (a guest address: `at + 2` may not fit a 32-bit usize)
                 let at = at as usize;
-                shared.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32)
+                at.checked_add(2).and_then(|end| shared.get(at..end)).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32)
             };
             for j in 0..count as usize {
                 let v: [u32; N] = std::array::from_fn(|i| {
@@ -817,10 +818,10 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
                         // elements (2t, g) and (2t + 1, g) of matrix j: column g of rows 2t, 2t + 1
                         let r0 = rows[(8 * j + 2 * t) % N];
                         let r1 = rows[(8 * j + 2 * t + 1) % N];
-                        half(r0 + 2 * g as u32) | half(r1 + 2 * g as u32) << 16
+                        half(r0.wrapping_add(2 * g as u32)) | half(r1.wrapping_add(2 * g as u32)) << 16
                     } else {
                         let r = rows[(8 * j + g) % N];
-                        half(r + 4 * t as u32) | half(r + 4 * t as u32 + 2) << 16
+                        half(r.wrapping_add(4 * t as u32)) | half(r.wrapping_add(4 * t as u32 + 2)) << 16
                     }
                 });
                 l.put(reg_at(d, j), m, v);
