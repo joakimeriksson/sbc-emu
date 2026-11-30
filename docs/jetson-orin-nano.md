@@ -118,7 +118,7 @@ power-on), the GPU checks (`tests/gpu/run-orin-cuda.sh`, `-ioctl`, `-egl`, `-gl`
 differing scenes, `-trt` with YOLOv8n's detections matching) and the JetPack stress script
 ([below](#a-jetpack-image-under-load)) pass in both modes. The cuda-samples check
 (`tests/gpu/run-orin-samples.sh`) runs in `single` by default; `SBC_EMU` set to a wrapper that adds `--threads multi`
-runs it in `multi` (MULTI_RESULT).
+runs it in `multi` ([below](#nvidias-cuda-samples)).
 
 ## USB
 
@@ -781,8 +781,11 @@ same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2),
 `tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
 8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
 
-The list has 64 programs, all passing (SAMPLES_TIME). The GPU stays powered while they run, except
-for `idle`, which lets Linux runtime-suspend it:
+The list has 64 programs. With `--threads multi` all 64 pass (316 s on an Apple M5 Max shared with
+other builds, load 15-25); with `--threads single` 62 pass in 285 s: `simpleCUBLAS` and
+`matrixMulCUBLAS` give wrong results there, though they pass on their own in `single` and in
+`multi` (below). The GPU stays powered while they run, except for `idle`, which lets Linux
+runtime-suspend it:
 
 - utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
   `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
@@ -923,8 +926,10 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
   hang with a channel at a semaphore acquire that nothing releases; `simplePrintf` and
   `simpleCooperativeGroups` call the driver's routines through a register (CALL.ABS.NOINC Rn,
-  not decoded). `simpleCUBLAS` failed (wrong result, no fault) the first time it ran right after
-  boot with the GPU left to runtime-suspend, and passed after that and with the GPU kept on.
+  not decoded). `simpleCUBLAS` and `matrixMulCUBLAS` give wrong results (no emulator message)
+  in the `single`-mode run of the whole list, after the other samples; they pass when run on their
+  own in `single` (five times in a row) and in the `multi` run of the list. Which of cuBLAS's
+  kernels they get may depend on timing; one of those computes wrongly here.
 - The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
   register, generic LD without a uniform register (0x380), and DSETP's MIN form (only MAX was
   seen); a kernel stops at the first such
@@ -939,11 +944,13 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   - F2F `.H1` and I2F's byte select are ignored (the low half or byte is read);
   - a bound texture's index is cut to 16 bits, so a handle in cbuf 5 reads cbuf 1;
   - `highest_reg` counts uniform registers, so a kernel's register memset is too large.
-- Engine state (3D and compute) is kept per channel and rebuilt from each runlist submit.
-  A channel is reused only when its id, instance block and USERD all match. So two CUDA
-  streams of one context each have their own engine state, and a new process that gets the
-  same id and addresses before a runlist update inherits the old state. Ampere's QMDs carry
-  most compute state, so neither has mattered so far.
+- Engine state (3D and compute) and subchannel classes are kept per channel, as the
+  channel's context in memory would hold them. A channel that a runlist update or the GPU's
+  reset (runtime suspend) takes out keeps them for when it comes back with the same id,
+  instance block and USERD, and its USERD's GP_GET where it left it; otherwise a channel starts
+  afresh. So two CUDA streams of one context each have their own engine state, and a new
+  process that gets the same id and addresses while the old channel is still in the runlist
+  inherits its state. Ampere's QMDs carry most compute state, so neither has mattered so far.
 
 Keep GA10B register, firmware, runlist and shader decoding in the corresponding
 Orin or Ampere modules. Reuse the Maxwell renderer and texture code where the
