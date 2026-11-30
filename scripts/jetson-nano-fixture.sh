@@ -89,6 +89,14 @@ else
     tar -xzf "$OUT/downloads/$KERNEL_APK" -C "$work/rootfs" $wildcards \
         'lib/modules/*/modules.*' \
         'lib/modules/*/kernel/drivers/tty/serial/8250/8250_tegra.ko.gz'
+    # The USB host's driver and those of the devices the emulator plugs in (--usb-drive,
+    # --usb-net with af_packet for DHCP, --camera, --usb-audio, --usb-serial), with the modules they need
+    set -- "$work"/rootfs/lib/modules/*
+    awk -v dir="${1#"$work/rootfs/"}" -v want='xhci-plat-hcd usb-storage sd_mod cdc_ether af_packet uvcvideo snd-usb-audio cdc-acm' '
+        BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) names[w[i] ".ko.gz"] = 1 }
+        { sub(/:$/, "", $1); f = $1; sub(/.*\//, "", f); if (f in names) for (i = 1; i <= NF; i++) print dir "/" $i }
+    ' "$1/modules.dep" | sort -u > "$work/usb-modules"
+    tar -xzf "$OUT/downloads/$KERNEL_APK" -C "$work/rootfs" -T "$work/usb-modules"
     cat > "$work/rootfs/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev
@@ -97,6 +105,10 @@ else
 exec </dev/console >/dev/console 2>&1
 if [ -d "/lib/modules/$(uname -r)" ]; then
     /bin/busybox modprobe 8250_tegra
+    # with USB (the emulator's --usb-*, --camera): the host's driver and the devices'
+    if [ -d /sys/firmware/devicetree/base/usb@3610000 ]; then
+        /bin/busybox modprobe -a xhci-plat-hcd usb-storage sd_mod cdc_ether af_packet uvcvideo snd-usb-audio cdc-acm
+    fi
 fi
 export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin PS1='jetson-orin-nano# '
 echo "TEGRA234_BOOT_OK: arm64 Linux BusyBox shell"

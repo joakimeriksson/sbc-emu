@@ -1,0 +1,11 @@
+# The USB Ethernet adapter (--usb-net local|nat) on the Alpine fixture (scripts/jetson-nano-fixture.sh
+# with orin: its init loads cdc_ether when the board has USB): a DHCP lease from sbc-net's virtual
+# network and pings of its gateway. Also runs in the WebAssembly build (tests/gpu/orin/wasm-check.sh).
+wait-serial TEGRA234_BOOT_OK
+serial for i in $(seq 1 50); do [ -e /sys/class/net/eth0 ] && break; sleep 0.2; done; [ "$(basename $(readlink /sys/class/net/eth0/device/driver))" = cdc_ether ] && echo "ADAPTER_" "OK"\r
+wait-serial ADAPTER_ OK
+serial ip link set eth0 up; udhcpc -i eth0 -n -q -t 5 2>&1 | tail -2; ip -4 addr show eth0 | grep -q 'inet 10\.0\.2\.' && echo "DHCP_" "OK"\r
+wait-serial DHCP_ OK
+serial ping -c 3 10.0.2.2 | grep -q ' 0% packet loss' && echo "PING_" "OK"\r
+wait-serial PING_ OK
+quit

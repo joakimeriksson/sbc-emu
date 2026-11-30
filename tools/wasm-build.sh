@@ -57,6 +57,12 @@ if [ -f cache/jetson-orin-nano/copy-demo.Image ]; then
   mkdir -p web/assets/jetson-orin-nano-4gb
   cp cache/jetson-orin-nano/copy-demo.Image web/assets/jetson-orin-nano-4gb/
 fi
+# and its Alpine shell (scripts/jetson-nano-fixture.sh cache/jetson-orin-nano orin) for
+# web/board.html?b=jetson-orin-nano (the kernel is an EFI zboot image: compressed already)
+if [ -f cache/jetson-orin-nano/initramfs.cpio.gz ]; then
+  mkdir -p web/assets/jetson-orin-nano-4gb
+  cp cache/jetson-orin-nano/vmlinuz cache/jetson-orin-nano/initramfs.cpio.gz web/assets/jetson-orin-nano-4gb/
+fi
 # the ESP32-S31's demo (scripts/esp32s31-fixture.sh) for web/board.html?b=esp32s31
 if [ -f cache/esp32s31/images/s31_full_flash.bin ]; then
   mkdir -p web/assets/esp32s31
