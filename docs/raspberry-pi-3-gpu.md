@@ -43,7 +43,8 @@ block is reset as on the hardware: the overflow memory is forgotten and OUTOMEM 
 for the next client.
 
 The binner keeps a job's tile lists on the host until the job ends, so one job may bin at most
-the tile allocation memory plus 16 MiB (all the overflow memory Linux's vc4 has to give). A job
+the tile allocation memory (the part of it in RAM: the size is the guest's) plus 16 MiB (all the
+overflow memory Linux's vc4 has to give). A job
 that needs more stops binning there and waits with OUTOMEM up for ever, taking any overflow memory
 it is given, as the hardware does once the kernel has none left; the kernel's hang check then
 resets the GPU. Dropping the machine waits for a job still on the GPU thread (it writes guest

@@ -8,6 +8,8 @@
 //! whole V4L2 path (`bcm2835-codec`, format negotiation, the source-change event, buffer
 //! exchange, end of stream) runs as with the real decoder.
 
+use std::collections::VecDeque;
+
 /// MMAL four-character codes (`MMAL_FOURCC`: first character in the low byte).
 pub const fn mmal_fourcc(s: &[u8; 4]) -> u32 { s[0] as u32 | (s[1] as u32) << 8 | (s[2] as u32) << 16 | (s[3] as u32) << 24 }
 
@@ -103,13 +105,19 @@ impl Image {
     /// Read a picture of `enc` laid out as an MMAL port describes it (`stride` pixels per row,
     /// `height` rows per plane), `w` x `h` of it visible.
     pub fn read(enc: u32, stride: u32, height: u32, w: u32, h: u32, src: &[u8]) -> Option<Image> {
+        Image::read_rows(enc, stride, height, w, 0, h, src)
+    }
+
+    /// Rows `row0..row0 + n` of such a picture (`w` wide), as an image `n` rows tall.
+    pub fn read_rows(enc: u32, stride: u32, height: u32, w: u32, row0: u32, n: u32, src: &[u8]) -> Option<Image> {
         frame_size(enc, stride, height)?;
         let (s, ph) = (stride as usize, height as usize);
         let at = |k: usize| src.get(k).copied().unwrap_or(0);
-        let mut im = Image::new(w, h);
-        for row in 0..h as usize {
+        let mut im = Image::new(w, n);
+        for r in 0..n as usize {
+            let row = row0 as usize + r;
             for col in 0..w as usize {
-                let k = row * w as usize + col;
+                let k = r * w as usize + col;
                 let (y, u, v) = match enc {
                     I420 | YV12 | NV12 | NV21 => {
                         let y = at(row * s + col);
@@ -189,9 +197,16 @@ impl Image {
     /// bytes used (the format's frame size), None if the format is not handled or `dst` is
     /// too small. Rows and columns beyond the picture are left as they were.
     pub fn write(&self, enc: u32, stride: u32, height: u32, dst: &mut [u8]) -> Option<u32> {
+        self.write_rows(enc, stride, height, self.h, 0, dst)
+    }
+
+    /// Write as rows `row0..row0 + self.h` (`row0` even) of a picture `total` rows tall, laid
+    /// out as [`Image::write`] does: written band by band, the same bytes as the whole picture.
+    pub fn write_rows(&self, enc: u32, stride: u32, height: u32, total: u32, row0: u32, dst: &mut [u8]) -> Option<u32> {
         let size = frame_size(enc, stride, height)?;
-        if (dst.len() as u64) < size as u64 || stride < self.w || height < self.h { return None; }
+        if (dst.len() as u64) < size as u64 || stride < self.w || height < total || row0 % 2 != 0 || row0 as u64 + self.h as u64 > total as u64 { return None; }
         let (s, ph, w, h) = (stride as usize, height as usize, self.w as usize, self.h as usize);
+        let r0 = row0 as usize;
         let px = |row: usize, col: usize| { let k = row * w + col; (self.y[k], self.u[k], self.v[k]) };
         // chroma of a 2x2 block (or 2x1 pair), averaged
         let avg = |row: usize, col: usize, rows: usize| -> (u8, u8) {
@@ -203,14 +218,14 @@ impl Image {
         };
         match enc {
             I420 | YV12 | NV12 | NV21 => {
-                for row in 0..h { for col in 0..w { dst[row * s + col] = px(row, col).0; } }
+                for row in 0..h { for col in 0..w { dst[(r0 + row) * s + col] = px(row, col).0; } }
                 let cbase = s * ph;
                 let cplane = (s / 2) * ph.div_ceil(2);
                 // with an odd stride a chroma row has room for `s / 2` samples, one fewer than
                 // a picture as wide as the stride has: that last column is dropped
-                for cr in 0..h.div_ceil(2) {
+                for cr in r0 / 2..(r0 + h).div_ceil(2) {
                     for cc in 0..w.div_ceil(2).min(s / 2) {
-                        let (u, v) = avg(cr * 2, cc * 2, 2);
+                        let (u, v) = avg(cr * 2 - r0, cc * 2, 2);
                         match enc {
                             I420 => { dst[cbase + cr * (s / 2) + cc] = u; dst[cbase + cplane + cr * (s / 2) + cc] = v; }
                             YV12 => { dst[cbase + cr * (s / 2) + cc] = v; dst[cbase + cplane + cr * (s / 2) + cc] = u; }
@@ -227,7 +242,7 @@ impl Image {
                         let y0 = px(row, col).0;
                         let y1 = if col + 1 < w { px(row, col + 1).0 } else { y0 };
                         let q = match enc { YUYV => [y0, u, y1, v], YVYU => [y0, v, y1, u], UYVY => [u, y0, v, y1], _ => [v, y0, u, y1] };
-                        let p = row * s * 2 + col * 2;
+                        let p = (r0 + row) * s * 2 + col * 2;
                         let n = if col + 1 < w { 4 } else { 4.min(dst.len() - p) };
                         dst[p..p + n].copy_from_slice(&q[..n]);
                     }
@@ -239,7 +254,7 @@ impl Image {
                     for col in 0..w {
                         let (y, u, v) = px(row, col);
                         let (r, g, b) = yuv_to_rgb(y, u, v);
-                        let p = (row * s + col) * bpp;
+                        let p = ((r0 + row) * s + col) * bpp;
                         match enc {
                             RGB16 => dst[p..p + 2].copy_from_slice(&((r as u16 >> 3) << 11 | (g as u16 >> 2) << 5 | b as u16 >> 3).to_le_bytes()),
                             RGB24 => dst[p..p + 3].copy_from_slice(&[r, g, b]),
@@ -253,6 +268,70 @@ impl Image {
         }
         Some(size)
     }
+}
+
+/// Where a picture is in a buffer, as an MMAL port describes it: its format, `stride` pixels
+/// per row, `height` rows per plane, `w` x `h` of it visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub enc: u32,
+    pub stride: u32,
+    pub height: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Convert and scale the picture `si` in `src` to `so` in `dst`: the bytes reading the whole
+/// picture, [`Image::scale`] and [`Image::write`] give, made a band of output rows at a time as
+/// the ISP works through its tiles. Besides the two buffers it holds two source rows and one
+/// band, whatever the sizes (a whole 16384x16384 picture in the working form is 805 MB).
+/// Returns the bytes used (the output's frame size), None if a format is not handled or `dst`
+/// is too small.
+pub fn convert(si: Layout, src: &[u8], so: Layout, dst: &mut [u8]) -> Option<u32> {
+    const BAND: u32 = 16;
+    frame_size(si.enc, si.stride, si.height)?;
+    let size = frame_size(so.enc, so.stride, so.height)?;
+    if (dst.len() as u64) < size as u64 || so.stride < so.w || so.height < so.h { return None; }
+    let (iw, ih, ow, oh) = (si.w, si.h, so.w, so.h);
+    // 16.16 fixed point, as `Image::scale`
+    let step = |src: u32, dst: u32| ((src as u64) << 16) / dst.max(1) as u64;
+    let (sx, sy) = (step(iw, ow), step(ih, oh));
+    let mut rows: Vec<(u32, Image)> = Vec::new();
+    let mut row0 = 0;
+    while row0 < oh {
+        let n = BAND.min(oh - row0);
+        let mut band = Image::new(ow, n);
+        if iw > 0 && ih > 0 {
+            for r in 0..n {
+                let fy = (((row0 + r) as u64 * sy + sy / 2).saturating_sub(0x8000) as u32).min((ih - 1) << 16);
+                let (y0, y1) = (fy >> 16, ((fy >> 16) + 1).min(ih - 1));
+                rows.retain(|e| e.0 == y0 || e.0 == y1);
+                for y in [y0, y1] {
+                    if !rows.iter().any(|e| e.0 == y) { rows.push((y, Image::read_rows(si.enc, si.stride, si.height, iw, y, 1, src)?)); }
+                }
+                let row = |y: u32| &rows.iter().find(|e| e.0 == y).unwrap().1;
+                let (a, b) = (row(y0), row(y1));
+                let ay = fy & 0xffff;
+                for col in 0..ow {
+                    let fx = ((col as u64 * sx + sx / 2).saturating_sub(0x8000) as u32).min((iw - 1) << 16);
+                    let (x0, ax) = ((fx >> 16) as usize, fx & 0xffff);
+                    let x1 = (x0 + 1).min(iw as usize - 1);
+                    let sample = |pa: &[u8], pb: &[u8]| -> u8 {
+                        let top = pa[x0] as u32 * (0x10000 - ax) + pa[x1] as u32 * ax;
+                        let bot = pb[x0] as u32 * (0x10000 - ax) + pb[x1] as u32 * ax;
+                        (((top >> 16) * (0x10000 - ay) + (bot >> 16) * ay + 0x8000) >> 16) as u8
+                    };
+                    let k = (r * ow + col) as usize;
+                    band.y[k] = sample(&a.y, &b.y);
+                    band.u[k] = sample(&a.u, &b.u);
+                    band.v[k] = sample(&a.v, &b.v);
+                }
+            }
+        }
+        band.write_rows(so.enc, so.stride, so.height, oh, row0, dst)?;
+        row0 += n;
+    }
+    Some(size)
 }
 
 /// One decoded picture, as a decoder hands it out: 8-bit 4:2:0, luma `width` x `height` (the
@@ -339,7 +418,20 @@ pub trait VideoDecoder: Send {
     /// a picture, before that picture is out (a decoder that holds pictures for reordering
     /// would otherwise announce it late); None if not known (the first picture announces it).
     fn format(&self) -> Option<(u32, u32, (u32, u32))> { None }
+    /// Stream is queued that the decoder has not decoded yet, because [`READY_MAX`] pictures
+    /// wait to be popped: the caller holds back further input until `pop` has taken some.
+    fn busy(&self) -> bool { false }
 }
+
+/// The most decoded pictures a decoder keeps ready to `pop`; it decodes more of the queued
+/// stream as they are taken (`push` and `flush` decode only that far). The firmware decodes
+/// into the guest's output buffers and stops, input buffers and all, while it has none, so the
+/// pictures waiting for a buffer stay few however many a guest packs into one input buffer
+/// (a few bytes of skipped pictures each). Pictures the reorder buffer releases beyond it (one
+/// NAL unit or the end of stream can release several) wait in the decoder, which decodes nothing
+/// more until `pop` takes them; with the reorder buffer (at most 16 pictures) this bounds a
+/// decoder's host memory.
+pub const READY_MAX: usize = 4;
 
 /// The decoders this build has, by input encoding: H.264 with the `h264` feature (`h264.rs`),
 /// otherwise the stand-in.
@@ -443,36 +535,132 @@ pub fn parse_sps(rbsp: &[u8]) -> Option<SpsSize> {
     Some(SpsSize { width, height, visible })
 }
 
+/// The byte stream a decoder has been given and not yet handed on, split at its start codes
+/// (Annex B). Units are handed on from the front; the bytes before them are dropped only now
+/// and then (once they are half the buffer), and the search for start codes goes on where it
+/// stopped, so a large buffer of many small units costs time in proportion to its size, not
+/// to its size times the units in it.
+#[derive(Default)]
+pub struct NalQueue {
+    buf: Vec<u8>,
+    /// the stream offset of `buf[0]`
+    base: u64,
+    /// the bytes before `head` are handed on
+    head: usize,
+    /// where the search for the next start code continues, and the start codes found (indices
+    /// into `buf`, all at or after `head`)
+    scanned: usize,
+    starts: VecDeque<usize>,
+    /// bytes searched and moved, and start codes moved (for the tests: linear in the stream)
+    pub(crate) work: u64,
+}
+
+impl NalQueue {
+    pub fn push(&mut self, data: &[u8]) { self.buf.extend_from_slice(data); }
+
+    /// The stream offset just past the last byte pushed.
+    pub fn end(&self) -> u64 { self.base + self.buf.len() as u64 }
+
+    /// Bytes not yet handed on.
+    pub fn pending(&self) -> usize { self.buf.len() - self.head }
+
+    /// Whether a start code is waiting (the first unit not handed on starts there).
+    pub fn has_start(&self) -> bool { !self.starts.is_empty() }
+
+    /// Find the start codes in the bytes pushed since the last call; drop what comes before
+    /// the first; the number of complete units (the last one is complete only with `all`, at
+    /// the end of the stream).
+    pub fn scan(&mut self, all: bool) -> usize {
+        let mut k = self.scanned;
+        self.work += (self.buf.len().saturating_sub(k)) as u64;
+        while k + 3 <= self.buf.len() {
+            if self.buf[k + 2] > 1 { k += 3; continue; }
+            if self.buf[k] == 0 && self.buf[k + 1] == 0 && self.buf[k + 2] == 1 { self.starts.push_back(k); k += 3; } else { k += 1; }
+        }
+        self.scanned = k;
+        if let Some(&s) = self.starts.front() { self.head = s; }
+        let n = self.starts.len();
+        if all { n } else { n.saturating_sub(1) }
+    }
+
+    /// The first unit not handed on, with its start code (without the zeros a 4-byte start
+    /// code or trailing_zero_8bits leave after it), and the stream offset of its header byte.
+    /// Only for a complete unit ([`NalQueue::scan`] counts them).
+    pub fn unit(&self) -> (&[u8], u64) {
+        let begin = self.starts[0];
+        let mut end = self.starts.get(1).copied().unwrap_or(self.buf.len());
+        while end > begin + 3 && self.buf[end - 1] == 0 { end -= 1; }
+        (&self.buf[begin..end], self.base + begin as u64 + 3)
+    }
+
+    /// The first unit is handed on.
+    pub fn advance(&mut self) {
+        self.starts.pop_front();
+        self.head = self.starts.front().copied().unwrap_or(self.buf.len());
+        self.scanned = self.scanned.max(self.head);
+    }
+
+    /// Drop all but the last `keep` bytes not handed on, and the start codes found.
+    pub fn skip(&mut self, keep: usize) {
+        self.head = self.buf.len() - keep.min(self.pending());
+        self.starts.clear();
+        self.scanned = self.scanned.max(self.head);
+    }
+
+    /// Drop everything; the stream offset goes on.
+    pub fn clear(&mut self) { self.skip(0); self.compact(); }
+
+    /// Free the bytes handed on once they are half the buffer (each byte moves at most once
+    /// for every byte handed on before it).
+    pub fn compact(&mut self) {
+        if self.head == 0 || self.head * 2 < self.buf.len() { return; }
+        let h = self.head;
+        self.work += (self.buf.len() - h + self.starts.len()) as u64;
+        self.buf.drain(..h);
+        self.base += h as u64;
+        self.head = 0;
+        self.scanned -= h;
+        for s in self.starts.iter_mut() { *s -= h; }
+    }
+}
+
 /// The stand-in for the H.264 decoder: finds the NAL units in the stream, takes the picture
 /// size from the sequence parameter set and turns every coded picture (a slice with
 /// `first_mb_in_slice` 0) into a test picture: colour bars, and a white square that moves one
 /// step per picture. It decodes nothing.
 #[derive(Default)]
 pub struct TestPatternDecoder {
-    buf: Vec<u8>,
+    q: NalQueue,
     pending_pts: Option<i64>,
     sps: Option<SpsSize>,
-    out: std::collections::VecDeque<Picture>,
+    out: VecDeque<Picture>,
     count: u32,
+    /// complete NAL units wait in `buf` ([`READY_MAX`] pictures were ready); the end of stream
+    /// seen, to finish once they are decoded
+    backlog: bool,
+    eos: bool,
 }
 
 impl TestPatternDecoder {
-    /// Handle complete NAL units in `buf`; with `all`, the last one too (end of stream).
+    /// Handle complete NAL units while fewer than [`READY_MAX`] pictures are ready; with
+    /// `all`, the last one too (end of stream).
     fn scan(&mut self, all: bool) {
-        let starts: Vec<usize> = (0..self.buf.len().saturating_sub(2)).filter(|&k| self.buf[k] == 0 && self.buf[k + 1] == 0 && self.buf[k + 2] == 1).collect();
-        let n = starts.len();
-        if n == 0 { return; }
-        // the last unit is complete only at the end of the stream
-        for w in 0..if all { n } else { n - 1 } {
-            let begin = starts[w] + 3;
-            let mut end = starts.get(w + 1).copied().unwrap_or(self.buf.len());
-            // a 4-byte start code (or trailing_zero_8bits) leaves zeros after the unit
-            while end > begin && self.buf[end - 1] == 0 { end -= 1; }
-            let nal = self.buf[begin..end].to_vec();
+        let complete = self.q.scan(all);
+        let mut done = 0;
+        while done < complete && self.out.len() < READY_MAX {
+            let nal = self.q.unit().0[3..].to_vec();
             self.nal(&nal);
+            self.q.advance();
+            done += 1;
         }
-        let used = if all { self.buf.len() } else { starts[n - 1] };
-        self.buf.drain(..used);
+        self.backlog = done < complete;
+        self.q.compact();
+    }
+
+    /// Decode what the ready pictures leave room for; finish the end of stream once all is.
+    fn pump(&mut self) {
+        self.scan(self.eos);
+        if self.eos && !self.backlog { self.q.clear(); self.eos = false; }
     }
 
     fn nal(&mut self, nal: &[u8]) {
@@ -518,12 +706,16 @@ impl VideoDecoder for TestPatternDecoder {
     fn encoding(&self) -> u32 { H264 }
     fn push(&mut self, data: &[u8], pts: Option<i64>) {
         if self.pending_pts.is_none() { self.pending_pts = pts; }
-        self.buf.extend_from_slice(data);
+        self.q.push(data);
         self.scan(false);
     }
-    fn flush(&mut self) { self.scan(true); self.buf.clear(); }
-    fn pop(&mut self) -> Option<Picture> { self.out.pop_front() }
+    fn flush(&mut self) { self.eos = true; self.pump(); }
+    fn pop(&mut self) -> Option<Picture> {
+        if self.out.len() < READY_MAX { self.pump(); }
+        self.out.pop_front()
+    }
     fn reset(&mut self) { *self = TestPatternDecoder::default(); }
+    fn busy(&self) -> bool { self.backlog || self.eos }
 }
 
 #[cfg(test)]
@@ -571,6 +763,28 @@ pub(crate) mod tests {
         assert_eq!((s.width, s.height, s.visible), (1920, 1088, (1920, 1080)));
     }
 
+    /// `convert`, band by band, gives the bytes of reading the whole picture, scaling it and
+    /// writing it, for every pair of formats, up- and downscaling, odd sizes and strides.
+    #[test]
+    fn convert_matches_the_whole_picture_path() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u32| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as u32 };
+        let fmts: Vec<u32> = YUV_FORMATS.iter().chain(RGB_FORMATS).copied().collect();
+        for case in 0..400 {
+            let (ie, oe) = (fmts[rnd(fmts.len() as u32) as usize], fmts[rnd(fmts.len() as u32) as usize]);
+            let (iw, ih) = (1 + rnd(70), 1 + rnd(70));
+            let (ow, oh) = (1 + rnd(70), 1 + rnd(70));
+            let si = Layout { enc: ie, stride: iw + rnd(3), height: ih + rnd(3), w: iw, h: ih };
+            let so = Layout { enc: oe, stride: ow + rnd(3), height: oh + rnd(3), w: ow, h: oh };
+            let src: Vec<u8> = (0..frame_size(ie, si.stride, si.height).unwrap()).map(|_| rnd(256) as u8).collect();
+            let size = frame_size(oe, so.stride, so.height).unwrap() as usize;
+            let (mut want, mut got) = (vec![0x5a; size], vec![0x5a; size]);
+            let whole = Image::read(ie, si.stride, si.height, iw, ih, &src).unwrap().scale(ow, oh).write(oe, so.stride, so.height, &mut want);
+            assert_eq!(convert(si, &src, so, &mut got), whole, "case {case}");
+            assert!(want == got, "case {case}: {si:?} -> {so:?}");
+        }
+    }
+
     #[test]
     fn test_decoder_one_picture_per_coded_picture() {
         let mut d = TestPatternDecoder::default();
@@ -587,6 +801,66 @@ pub(crate) mod tests {
         // colour bars: the left edge is white-ish, the right edge black
         assert_eq!(p.y[10 * 176 + 1], 180);
         assert_eq!(p.y[10 * 176 + 175], 16);
+    }
+
+    /// One input buffer of many tiny pictures (the guest sets the buffer size), taken a few
+    /// pictures at a time as output buffers come: the work stays linear in the buffer. Handing
+    /// on a unit used to move the rest of the buffer and search it again from the start,
+    /// about 10^9 byte steps here (minutes in a debug build).
+    #[test]
+    fn test_decoder_large_buffer_of_tiny_pictures_is_linear() {
+        let st = stream(16, 16, 40_000);
+        let mut d = TestPatternDecoder::default();
+        d.push(&st, Some(7));
+        let mut n = 0;
+        while let Some(p) = d.pop() { assert_eq!(p.pts, if n == 0 { Some(7) } else { None }); n += 1; }
+        assert!(d.out.is_empty() && !d.busy());
+        assert_eq!(n, 39_999, "the last slice waits for the next start code");
+        d.flush();
+        assert!(d.pop().is_some() && d.pop().is_none());
+        assert!(d.q.work <= 3 * st.len() as u64, "{} steps for {} bytes", d.q.work, st.len());
+        // and in pieces: the same pictures
+        let mut e = TestPatternDecoder::default();
+        let mut m = 0;
+        for c in st.chunks(4093) { e.push(c, None); while e.pop().is_some() { m += 1; } }
+        e.flush();
+        while e.pop().is_some() { m += 1; }
+        assert_eq!(m, 40_000);
+        assert!(e.q.work <= 3 * st.len() as u64);
+    }
+
+    /// The start-code search and what is handed on, against a plain search of the whole
+    /// stream: random bytes rich in zeros and ones, in random pieces, units taken a few at a
+    /// time with the buffer compacted in between.
+    #[test]
+    fn nal_queue_matches_a_plain_search() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for _ in 0..200 {
+            let len = rnd(3000) as usize;
+            let st: Vec<u8> = (0..len).map(|_| match rnd(6) { 0..=2 => 0, 3 => 1, _ => rnd(256) as u8 }).collect();
+            let starts: Vec<usize> = (0..len.saturating_sub(2)).filter(|&k| st[k..k + 3] == [0, 0, 1]).collect();
+            let want: Vec<(Vec<u8>, u64)> = starts.iter().enumerate().map(|(i, &b)| {
+                let mut e = starts.get(i + 1).copied().unwrap_or(len);
+                while e > b + 3 && st[e - 1] == 0 { e -= 1; }
+                (st[b..e].to_vec(), b as u64 + 3)
+            }).collect();
+            let mut q = NalQueue::default();
+            let mut got = Vec::new();
+            let mut at = 0;
+            while at < len {
+                let n = (1 + rnd(200) as usize).min(len - at);
+                q.push(&st[at..at + n]);
+                at += n;
+                let complete = q.scan(false);
+                for _ in 0..complete.min(rnd(4) as usize) { let (u, o) = q.unit(); got.push((u.to_vec(), o)); q.advance(); }
+                q.compact();
+                assert_eq!(q.end(), at as u64);
+            }
+            for _ in 0..q.scan(true) { let (u, o) = q.unit(); got.push((u.to_vec(), o)); q.advance(); }
+            assert_eq!(got, want);
+            assert_eq!(q.pending(), 0);
+        }
     }
 
     /// Odd strides (the guest sets the ISP's and the decoder's output strides) must stay

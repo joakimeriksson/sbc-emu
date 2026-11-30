@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use rust_h264::decoder::{Frame, OrderedDecoder};
 
-use crate::video::{unescape, Bits, Picture, VideoDecoder, H264};
+use crate::video::{unescape, Bits, NalQueue, Picture, VideoDecoder, H264, READY_MAX};
 
 /// What a sequence parameter set says that the decoder's client needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,12 +163,8 @@ struct Meta {
 
 /// The decoder `video::decoder_for(H264)` returns with the `h264` feature.
 pub struct H264Decoder {
-    /// stream bytes not yet handed to the decoder; `buf[0]` is at stream offset `base`
-    buf: Vec<u8>,
-    base: u64,
-    /// where in `buf` the search for the next start code continues, and the start codes found
-    scanned: usize,
-    starts: Vec<usize>,
+    /// stream bytes not yet handed to the decoder
+    q: NalQueue,
     /// (stream offset where a queued buffer began, its timestamp)
     marks: VecDeque<(u64, i64)>,
     dec: Option<OrderedDecoder<Meta>>,
@@ -183,13 +179,21 @@ pub struct H264Decoder {
     /// the SPS of the picture last started: the format of the pictures to come
     active: Option<SpsInfo>,
     out: VecDeque<Picture>,
+    /// pictures the decoder released while READY_MAX were ready (one NAL unit or the end of
+    /// stream can release several): they wait here, and nothing more is decoded, until `pop`
+    /// makes room
+    held: VecDeque<Picture>,
+    /// complete NAL units wait in `q` ([`READY_MAX`] pictures were ready); the end of stream
+    /// seen, to finish once they are decoded
+    backlog: bool,
+    eos: bool,
     /// NAL units the decoder refused (corrupt or unsupported), for tracing
     pub errors: u32,
 }
 
 impl Default for H264Decoder {
     fn default() -> Self {
-        H264Decoder { buf: Vec::new(), base: 0, scanned: 0, starts: Vec::new(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), errors: 0 }
+        H264Decoder { q: NalQueue::default(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), held: VecDeque::new(), backlog: false, eos: false, errors: 0 }
     }
 }
 
@@ -203,49 +207,31 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl H264Decoder {
-    /// Hand every complete NAL unit in `buf` to the decoder; with `all`, the last one too.
+    /// Hand the complete NAL units to the decoder while fewer than [`READY_MAX`] pictures are
+    /// ready and none are held; with `all`, the last one too.
     fn scan(&mut self, all: bool) {
-        let mut k = self.scanned;
-        while k + 3 <= self.buf.len() {
-            if self.buf[k + 2] > 1 { k += 3; continue; }
-            if self.buf[k] == 0 && self.buf[k + 1] == 0 && self.buf[k + 2] == 1 { self.starts.push(k); k += 3; } else { k += 1; }
-        }
-        self.scanned = k;
-        let n = self.starts.len();
-        if n == 0 {
+        let complete = self.q.scan(all);
+        self.backlog = false;
+        if !self.q.has_start() {
             // no start code yet: keep a little in case one is split across buffers
-            if all || self.buf.len() > MAX_NAL {
-                let keep = if all { 0 } else { 2 };
-                let used = self.buf.len() - keep;
-                self.buf.drain(..used);
-                self.base += used as u64;
-                self.scanned = 0;
-            }
+            if all || self.q.pending() > MAX_NAL { self.q.skip(if all { 0 } else { 2 }); }
+            self.q.compact();
             return;
         }
-        let complete = if all { n } else { n - 1 };
-        let buf = std::mem::take(&mut self.buf);
-        for w in 0..complete {
-            let begin = self.starts[w];
-            let mut end = self.starts.get(w + 1).copied().unwrap_or(buf.len());
-            // a 4-byte start code (or trailing_zero_8bits) leaves zeros after the unit
-            while end > begin + 3 && buf[end - 1] == 0 { end -= 1; }
-            self.nal(&buf[begin..end], self.base + begin as u64 + 3);
+        let mut q = std::mem::take(&mut self.q);
+        let mut done = 0;
+        while done < complete && self.room() {
+            let (unit, at) = q.unit();
+            self.nal(unit, at);
+            q.advance();
+            done += 1;
         }
-        self.buf = buf;
-        let used = if all { self.buf.len() } else { self.starts[n - 1] };
-        self.buf.drain(..used);
-        self.base += used as u64;
-        self.scanned -= used.min(self.scanned);
-        self.starts.clear();
-        if !all { self.starts.push(0); }
-        if self.buf.len() > MAX_NAL {
-            // a unit this long is not a picture's: drop it
-            self.base += self.buf.len() as u64;
-            self.buf.clear();
-            self.starts.clear();
-            self.scanned = 0;
-        }
+        self.q = q;
+        self.backlog = done < complete;
+        // what is left starts at the first unit not handed over (the last, incomplete one
+        // when there is no backlog): a unit this long is not a picture's, drop it
+        if !self.backlog && self.q.pending() > MAX_NAL { self.q.skip(0); }
+        self.q.compact();
     }
 
     /// One NAL unit, with its start code; `at` is the stream offset of its header byte.
@@ -366,8 +352,18 @@ impl H264Decoder {
         }
     }
 
+    /// Room for another picture to be decoded: fewer than [`READY_MAX`] ready, none held.
+    fn room(&self) -> bool { self.held.is_empty() && self.out.len() < READY_MAX }
+
+    /// A picture out of the reorder buffer: ready if there is room, else held.
     fn emit(&mut self, f: Frame, m: Meta) {
-        if let Some(p) = picture(&f, m) { self.out.push_back(p); }
+        let Some(p) = picture(&f, m) else { return };
+        if self.room() { self.out.push_back(p); } else { self.held.push_back(p); }
+    }
+
+    /// Held pictures become ready as the ready ones are taken.
+    fn refill(&mut self) {
+        while self.out.len() < READY_MAX { let Some(p) = self.held.pop_front() else { break }; self.out.push_back(p); }
     }
 }
 
@@ -422,13 +418,38 @@ impl VideoDecoder for H264Decoder {
     fn encoding(&self) -> u32 { H264 }
 
     fn push(&mut self, data: &[u8], pts: Option<i64>) {
-        if let Some(p) = pts { self.marks.push_back((self.base + self.buf.len() as u64, p)); }
-        self.buf.extend_from_slice(data);
+        if let Some(p) = pts { self.marks.push_back((self.q.end(), p)); }
+        self.q.push(data);
         self.scan(false);
     }
 
     fn flush(&mut self) {
-        self.scan(true);
+        self.eos = true;
+        self.pump();
+    }
+
+    fn pop(&mut self) -> Option<Picture> {
+        self.refill();
+        if self.room() { self.pump(); }
+        let p = self.out.pop_front();
+        self.refill();
+        p
+    }
+
+    fn reset(&mut self) { *self = H264Decoder::default(); }
+
+    fn format(&self) -> Option<(u32, u32, (u32, u32))> { self.active.map(|s| (s.width, s.height, s.visible)) }
+
+    fn busy(&self) -> bool { self.backlog || self.eos || !self.held.is_empty() }
+}
+
+impl H264Decoder {
+    /// Decode what the ready pictures leave room for; at the end of stream, once every unit is
+    /// decoded and no picture is held, release the pictures held for reordering (those beyond
+    /// [`READY_MAX`] in `held`) and start a new decoder.
+    fn pump(&mut self) {
+        self.scan(self.eos);
+        if !self.eos || self.backlog || !self.held.is_empty() { return; }
         if let Some(dec) = self.dec.as_mut() {
             if let Some(f) = guarded(|| dec.flush_with_meta()) {
                 for (frame, m) in f { self.emit(frame, m); }
@@ -436,15 +457,9 @@ impl VideoDecoder for H264Decoder {
         }
         // the stream may go on after the end of stream (a client draining the decoder and
         // carrying on): a new decoder, which gets the parameter sets seen so far
-        let (out, params, sps, pps) = (std::mem::take(&mut self.out), std::mem::take(&mut self.params), std::mem::take(&mut self.sps), std::mem::take(&mut self.pps));
-        *self = H264Decoder { out, params, sps, pps, errors: self.errors, ..H264Decoder::default() };
+        let (out, held, params, sps, pps) = (std::mem::take(&mut self.out), std::mem::take(&mut self.held), std::mem::take(&mut self.params), std::mem::take(&mut self.sps), std::mem::take(&mut self.pps));
+        *self = H264Decoder { out, held, params, sps, pps, errors: self.errors, ..H264Decoder::default() };
     }
-
-    fn pop(&mut self) -> Option<Picture> { self.out.pop_front() }
-
-    fn reset(&mut self) { *self = H264Decoder::default(); }
-
-    fn format(&self) -> Option<(u32, u32, (u32, u32))> { self.active.map(|s| (s.width, s.height, s.visible)) }
 }
 
 #[cfg(test)]
@@ -518,6 +533,32 @@ mod tests {
         }
     }
 
+    /// The stream twenty times over in one buffer, taken a few pictures at a time: the same
+    /// pictures as in small pieces, and work linear in the buffer (handing on a unit used to
+    /// move the rest of the buffer).
+    #[test]
+    fn a_large_buffer_is_handed_on_in_linear_work() {
+        let big: Vec<u8> = (0..20).flat_map(|_| STREAM.iter().copied()).collect();
+        let mut d = H264Decoder::default();
+        let mut pics = Vec::new();
+        d.push(&big, None);
+        drain(&mut d, &mut pics);
+        // all but the last unit handed on (`flush` then starts a new decoder and queue)
+        let work = d.q.work;
+        assert!(work > 0 && work <= 3 * big.len() as u64, "{work} steps for {} bytes", big.len());
+        d.flush();
+        drain(&mut d, &mut pics);
+        let mut e = H264Decoder::default();
+        let mut want = Vec::new();
+        for c in big.chunks(4096) { e.push(c, None); drain(&mut e, &mut want); }
+        e.flush();
+        drain(&mut e, &mut want);
+        assert_eq!(pics.len(), 600);
+        assert!(pics == want, "the same pictures as in pieces");
+        for k in 0..20 { assert_eq!(fnv(&pics[k * 30..k * 30 + 30]), FNV, "copy {k}"); }
+        assert_eq!(d.errors, 0);
+    }
+
     #[test]
     fn timestamps_follow_reordering() {
         let aus = access_units();
@@ -579,6 +620,46 @@ mod tests {
         pics.clear();
         drain(&mut d, &mut pics);
         assert_eq!(fnv(&pics), FNV);
+    }
+
+    /// At most [`READY_MAX`] pictures are ready however many one NAL unit (an IDR ending a
+    /// B-pyramid) or the end of stream releases from the reorder buffer at once: the rest wait
+    /// in `held` (no more than the stream's reorder depth plus one) and no more is decoded
+    /// until the caller takes some. Five were ready before. The pictures are the same, in the
+    /// same order, however the caller takes them.
+    #[test]
+    fn ready_pictures_stay_within_ready_max() {
+        let aus = access_units();
+        // (access units per push, pictures taken after each push, end of stream after unit n);
+        // like the MMAL component, no input while the decoder is busy
+        let mut held = 0;
+        for (per, take, eos) in [(1, 0, 15), (2, 1, 15), (1, 0, 30), (1, 1, 30), (2, 0, 30), (3, 1, 30), (30, 0, 30), (1, 2, 30)] {
+            let mut d = H264Decoder::default();
+            let mut pics = Vec::new();
+            let mut most = (0, 0);
+            let mut check = |d: &H264Decoder| {
+                most = (most.0.max(d.out.len()), most.1.max(d.held.len()));
+                assert!(d.out.len() <= READY_MAX, "{} ready ({per} units a push, {take} taken, end after {eos})", d.out.len());
+                assert!(d.held.len() <= 3, "{} held: more than the reorder depth (2) plus one", d.held.len());
+            };
+            for (n, c) in aus.chunks(per).enumerate() {
+                let data: Vec<u8> = c.iter().flat_map(|a| a.iter().copied()).collect();
+                while d.busy() { let Some(p) = d.pop() else { break }; pics.push(p); check(&d); }
+                d.push(&data, None);
+                check(&d);
+                if (n + 1) * per == eos { d.flush(); check(&d); }
+                for _ in 0..take { if let Some(p) = d.pop() { pics.push(p); } check(&d); }
+            }
+            d.flush();
+            check(&d);
+            while let Some(p) = d.pop() { pics.push(p); check(&d); }
+            assert_eq!(pics.len(), 30, "({per}, {take}, {eos})");
+            assert_eq!(fnv(&pics), FNV, "({per}, {take}, {eos})");
+            assert_eq!(d.errors, 0);
+            assert_eq!(most.0, READY_MAX, "the ready queue fills ({per}, {take}, {eos})");
+            held = held.max(most.1);
+        }
+        assert!(held > 0, "some pictures were released beyond READY_MAX");
     }
 
     #[test]

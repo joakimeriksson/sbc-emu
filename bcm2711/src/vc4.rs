@@ -875,6 +875,8 @@ impl Vc4 {
         if planes > 1 {
             let c = k + 2 + 3 * planes;
             p.csc = [e(c), e(c + 1), e(c + 2)];
+            let size = ((ctl0 >> 24) & 0x3f) as usize;
+            if p.fmt == 10 { p.yuv444 = yuv444_by_scaling(&|j| (c + 3 + j < size).then(|| e(c + 3 + j)), ctl0, p.unity); }
         }
         Some(p)
     }
@@ -954,10 +956,9 @@ impl Vc4 {
         let pitch: [usize; 3] = std::array::from_fn(|j| (p.pitch[j] & 0xffff) as usize);
         let csc = Csc::from_words(p.csc);
         let swap = p.order & 1 != 0; // XYCRCB: Cr first
-        // YUV444/YVU444 use the 4:2:2 three-plane format with full-width chroma planes (their
-        // pitch is the luma's) and twice the source width in the list (vc4_plane.c: "for
-        // YUV444 the hardware wants double the width")
-        let yuv444 = p.fmt == 10 && pitch[0] != 0 && pitch[1] >= pitch[0] && pitch[2] >= pitch[0];
+        // YUV444/YVU444 use the 4:2:2 three-plane format with full-width chroma planes and
+        // twice the source width in the list (`yuv444_by_scaling`)
+        let yuv444 = p.yuv444;
         let (mut sw, mut dw) = (p.sw, p.dw);
         if yuv444 { sw /= 2; if p.unity { dw /= 2; } }
         let hsub = if yuv444 { 1 } else { 2 };
@@ -1088,6 +1089,8 @@ struct Plane {
     ptr: [usize; 3],
     pitch: [u32; 3],
     csc: [u32; 3],
+    /// a format-10 (YUV 4:2:2, three planes) entry carrying YUV444/YVU444
+    yuv444: bool,
     /// the BCM2835's POS2 alpha mode (0 per pixel, 1 fixed), premultiplied, plane alpha mixed in
     alpha_mode: u32,
     premult: bool,
@@ -1095,6 +1098,35 @@ struct Plane {
     fixed_alpha: u8,
     /// the BCM2711 model's rule: the bottom plane is opaque
     opaque_bottom: bool,
+}
+
+/// Whether a three-plane YUV 4:2:2 entry (format 10) carries YUV444/YVU444. vc4_plane.c lists
+/// those with this format, chroma planes as wide as the luma and POS2's width doubled ("for
+/// YUV444 the hardware wants double the width"); the pitches cannot tell them apart (a 4:2:2
+/// buffer's chroma pitch may be padded up to the luma's), the scaling words can. After the
+/// colour-space words come the LBM word and the scaling words of the chroma channel, then the
+/// luma's, as CTL0's SCL0 and SCL1 fields say (vc4_write_scaling_parameters). Each channel's
+/// horizontal scale is its source width over the plane's screen width (16.16), and a YUV plane
+/// always has the chroma one; the luma's is 1.0 when it has none (unity, or no horizontal
+/// scaling). Chroma as wide as luma is 4:4:4, half as wide 4:2:2. `w(j)` is the j-th word after
+/// the colour-space words, None past the entry.
+fn yuv444_by_scaling(w: &dyn Fn(usize) -> Option<u32>, ctl0: u32, unity: bool) -> bool {
+    // SCALER_CTL0_SCL_*: (horizontal, vertical), 0 none, 1 PPF, 2 TPZ
+    let modes = |f: u32| match f & 7 { 0 => (1, 1), 1 => (2, 1), 2 => (1, 2), 3 => (2, 2), 4 => (1, 0), 5 => (0, 1), 6 => (0, 2), _ => (2, 0) };
+    // words per channel: H-PPF 1, V-PPF 2 (with its context), H-TPZ 2, V-TPZ 3, in that order
+    let words = |(h, v): (usize, usize)| [0, 1, 2][h] + [0, 2, 3][v];
+    let hscale = |(h, v): (usize, usize), at: usize| match h {
+        1 => w(at).map(|x| (x >> 8) & 0x1_ffff),                                // SCALER_PPF_SCALE
+        2 => w(at + if v == 1 { 2 } else { 0 }).map(|x| (x >> 8) & 0x1f_ffff), // SCALER_TPZ0_SCALE
+        _ => None,
+    };
+    let chroma = modes(ctl0 >> 5);
+    let luma = if unity { (0, 0) } else { modes(ctl0 >> 8) };
+    let lbm = (chroma.1 != 0 || luma.1 != 0) as usize;
+    let Some(cs) = hscale(chroma, lbm) else { return false };
+    let ls = if luma.0 == 0 { Some(0x10000) } else { hscale(luma, lbm + words(chroma)) };
+    // chroma over luma width: 1/2 or 1
+    ls.is_some_and(|ls| cs as u64 * 4 > ls as u64 * 3)
 }
 
 /// One RGB pixel of format `fmt` in `order` (the HVS5's meaning: 2 = ARGB, 3 = ABGR, 0 = RGBA,
@@ -1394,13 +1426,52 @@ mod tests {
         assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
     }
 
+    /// The display-list entry vc4_plane_mode_set writes in `gen`'s layout for a three-plane YUV
+    /// 4:2:2 or 4:4:4 frame buffer (format 10) of `w` x `h` at (0, 0), shown `dw` x `dh` (at
+    /// most 1.5x smaller: PPF scaling): POS2's width doubled for 4:4:4; the LBM word if either
+    /// channel scales vertically; the chroma channel's scaling words (its horizontal ones always
+    /// there for YUV), the luma's; the four filter kernel words. PPF words as vc4_write_ppf
+    /// writes them (SCALER_PPF_AGC, the scale in bits 24:8).
+    fn yuv_3plane_entry(gen: Gen, w: u32, h: u32, dw: u32, dh: u32, yuv444: bool, pitch: [u32; 3]) -> Vec<u32> {
+        let unity = (w, h) == (dw, dh);
+        let luma = (w != dw, h != dh);
+        let chroma = (true, h != dh);
+        // SCALER_CTL0_SCL_*: H_PPF_V_PPF 0, H_PPF_V_NONE 4, H_NONE_V_PPF 5 (unity: 0)
+        let scl = |m: (bool, bool)| match m { (true, false) => 4, (false, true) => 5, _ => 0 };
+        let fields = 1 << 30 | 10 | scl(chroma) << 5 | scl(luma) << 8;
+        let pos2 = h << 16 | if yuv444 { 2 * w } else { w };
+        let mut v = match gen {
+            // SCALER5_CTL0_UNITY; POS0, control word 2
+            Gen::Bcm2711 => vec![fields | if unity { 1 << 15 } else { 0 }, 0, 0],
+            // SCALER_CTL0_UNITY; POS0 with fixed alpha
+            Gen::Bcm2835 => vec![fields | if unity { 1 << 4 } else { 0 }, 0xff << 24],
+        };
+        if !unity { v.push(dh << 16 | dw); }
+        v.extend([if gen == Gen::Bcm2835 { 1 << 30 | pos2 } else { pos2 }, 0]);
+        // the planes at 0x1000, 0x1100, 0x1200 (the BCM2835 sees them through the bus alias)
+        let alias = if gen == Gen::Bcm2835 { 0xc000_0000 } else { 0 };
+        v.extend([alias | 0x1000, alias | 0x1100, alias | 0x1200, 0, 0, 0]);
+        v.extend(pitch);
+        v.extend([0x00f0_0000, 0xe733_04a8, 0x0006_6604]);
+        if chroma.1 || luma.1 { v.push(0); } // LBM
+        let ppf = |s: u32, d: u32| 1 << 30 | ((s << 16) / d) << 8;
+        let mut scaling = |(x, y): (bool, bool), sw: u32| {
+            if x { v.push(ppf(sw, dw)); }
+            if y { v.extend([ppf(h, dh), 0xc0c0_c0c0]); }
+        };
+        scaling(chroma, if yuv444 { w } else { w / 2 });
+        scaling(luma, w);
+        v.extend([0; 4]);
+        v[0] |= (v.len() as u32) << 24;
+        v.push(1 << 31);
+        v
+    }
+
     #[test]
     fn bcm2835_yuv444_plane() {
         // YUV444 (format 10, three full-size planes, as vc4_plane.c lists it): a 4x2 frame at 1:1,
         // the list's source width doubled; Y = 128 everywhere, Cr = 255 only at column 3
-        let ctl0 = 1 << 30 | 10 | 1 << 4 | 16 << 24;
-        let dl = [ctl0, 0xff << 24, 1 << 30 | 2 << 16 | 8, 0, 0xc000_1000, 0xc000_1100, 0xc000_1200, 0, 0, 0, 4, 4, 4,
-                  0x00f0_0000, 0xe733_04a8, 0x0006_6604, 1 << 31];
+        let dl = yuv_3plane_entry(Gen::Bcm2835, 4, 2, 4, 2, true, [4, 4, 4]);
         let v = bcm2835_with(&dl, 8, 2);
         let mut ram = vec![0u8; 0x2000];
         ram[0x1000..0x1008].fill(128);
@@ -1415,6 +1486,88 @@ mod tests {
         let r = px(3, 1);
         assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
         assert_eq!(px(4, 0), vec![0, 0, 0], "the plane is 4 pixels wide");
+        // scaled to 8x4: still 4:4:4 (the luma's scale says the source is 4 wide, not 8)
+        let v = bcm2835_with(&yuv_3plane_entry(Gen::Bcm2835, 4, 2, 8, 4, true, [4, 4, 4]), 8, 4);
+        let mut out = Vec::new();
+        assert_eq!(v.render(&ram, &mut out), Some((8, 4)));
+        let px = |x: usize, y: usize| out[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        assert_eq!(px(5, 0), vec![130, 130, 130]);
+        let r = px(7, 3);
+        assert!(r[0] > 230 && r[1] < 70 && r[2] == 130, "{r:?}");
+    }
+
+    /// YUV 4:2:2 in three planes whose chroma pitch is padded up to the luma's (64-byte pitch
+    /// alignment at a small width): still 4:2:2, the whole width, at 1:1 and scaled.
+    #[test]
+    fn bcm2835_yuv422_plane_with_padded_chroma_pitch() {
+        let mut ram = vec![0u8; 0x2000];
+        for r in 0..2 {
+            ram[0x1000 + 64 * r..0x1000 + 64 * r + 4].fill(128);
+            ram[0x1100 + 64 * r..0x1100 + 64 * r + 2].fill(128);
+            // Cr: grey on the left half, red on the right
+            ram[0x1200 + 64 * r..0x1200 + 64 * r + 2].copy_from_slice(&[128, 255]);
+        }
+        let red = |p: Vec<u8>| p[0] > 230 && p[1] < 70 && p[2] == 130;
+        for (dw, dh) in [(4, 2), (8, 4)] {
+            let v = bcm2835_with(&yuv_3plane_entry(Gen::Bcm2835, 4, 2, dw, dh, false, [64, 64, 64]), 8, 4);
+            let mut out = Vec::new();
+            assert_eq!(v.render(&ram, &mut out), Some((8, 4)));
+            let px = |x: u32, y: u32| out[((y * 8 + x) * 4) as usize..((y * 8 + x) * 4 + 3) as usize].to_vec();
+            assert_eq!(px(dw / 4, 0), vec![130, 130, 130], "{dw}x{dh}: grey on the left");
+            assert!(red(px(dw - 1, dh - 1)), "{dw}x{dh}: red at the right edge, not at half width: {:?}", px(dw - 1, dh - 1));
+            assert!(red(px(dw / 2, 0)), "{dw}x{dh}");
+        }
+    }
+
+    /// A BCM2711 pipeline (HVS5) showing `w`x`h` on HDMI (pixel valve 2, HVS channel 0) with
+    /// the display list `dl` at word 16 of the list memory.
+    fn hvs5_with(dl: &[u32], w: u32, h: u32) -> Vc4 {
+        let mut v = Vc4::new();
+        v.pv_write_n(2, PV_CONTROL as u64, 1);
+        v.pv_write_n(2, PV_V_CONTROL as u64, 1);
+        v.hvs_write(DISPCTRL as u64, 1 << 31);
+        v.hvs_write(DISPCTRL0 as u64, 1 << 31 | w << 16 | h);
+        for (k, &x) in dl.iter().enumerate() { v.hvs_write((0x4000 + 4 * (16 + k)) as u64, x); }
+        v.hvs_write(DISPLIST0 as u64, 16);
+        v.tick(FRAME_NS); // the frame start latches the list
+        v
+    }
+
+    /// The Pi 4's HVS5 entries (UNITY at bit 15, control word 2, SCL0/SCL1 at the BCM2835's
+    /// bits): YUV 4:2:2 in three planes with the chroma pitch padded up to the luma's stays
+    /// 4:2:2, and YUV444 (format 10, three full-width planes) is told from it by the scaling
+    /// words; at 1:1, scaled both ways and scaled horizontally only.
+    #[test]
+    fn hvs5_yuv422_with_padded_chroma_pitch_and_yuv444() {
+        let red = |p: &[u8]| p[0] > 230 && p[1] < 70 && p[2] == 130;
+        for (dw, dh) in [(4, 2), (8, 4), (8, 2)] {
+            // 4:2:2, pitches of 64: Cr grey on the left half, red on the right
+            let mut ram = vec![0u8; 0x2000];
+            for r in 0..2 {
+                ram[0x1000 + 64 * r..0x1000 + 64 * r + 4].fill(128);
+                ram[0x1100 + 64 * r..0x1100 + 64 * r + 2].fill(128);
+                ram[0x1200 + 64 * r..0x1200 + 64 * r + 2].copy_from_slice(&[128, 255]);
+            }
+            let v = hvs5_with(&yuv_3plane_entry(Gen::Bcm2711, 4, 2, dw, dh, false, [64, 64, 64]), 16, 4);
+            let mut out = Vec::new();
+            assert_eq!(v.render(&ram, &mut out), Some((16, 4)));
+            let px = |x: u32, y: u32| out[((y * 16 + x) * 4) as usize..((y * 16 + x) * 4 + 3) as usize].to_vec();
+            assert_eq!(px(dw / 4, 0), vec![130, 130, 130], "4:2:2 {dw}x{dh}: grey on the left");
+            assert!(red(&px(dw / 2, dh - 1)), "4:2:2 {dw}x{dh}: red from half width");
+            assert!(red(&px(dw - 1, dh - 1)), "4:2:2 {dw}x{dh}: red at the right edge: {:?}", px(dw - 1, dh - 1));
+            assert_eq!(px(dw, 0), vec![0, 0, 0], "4:2:2 {dw}x{dh}: the plane is {dw} pixels wide");
+            // 4:4:4, pitches of 4: Cr red only in the last column
+            let mut ram = vec![0u8; 0x2000];
+            for b in [0x1000, 0x1100, 0x1200] { ram[b..b + 8].fill(128); }
+            ram[0x1203] = 255;
+            ram[0x1207] = 255;
+            let v = hvs5_with(&yuv_3plane_entry(Gen::Bcm2711, 4, 2, dw, dh, true, [4, 4, 4]), 16, 4);
+            assert_eq!(v.render(&ram, &mut out), Some((16, 4)));
+            let px = |x: u32, y: u32| out[((y * 16 + x) * 4) as usize..((y * 16 + x) * 4 + 3) as usize].to_vec();
+            assert_eq!(px(dw / 2, 0), vec![130, 130, 130], "4:4:4 {dw}x{dh}: grey before the last column");
+            assert!(red(&px(dw - 1, dh - 1)), "4:4:4 {dw}x{dh}: red in the last column: {:?}", px(dw - 1, dh - 1));
+            assert_eq!(px(dw, 0), vec![0, 0, 0], "4:4:4 {dw}x{dh}: the plane is {dw} pixels wide");
+        }
     }
 
     #[test]

@@ -19,8 +19,8 @@
 //!
 //! Messages are the 24-byte `mmal_msg_header` (magic, type, control service, context,
 //! status) and a type-specific body; layouts as `mmal-msg.h` in the kernel defines them.
-use crate::vchiq::{phys, read_bytes, write_bytes, Outbox};
-use crate::video::{self, mmal_fourcc, Image, Picture, VideoDecoder};
+use crate::vchiq::{phys, write_bytes, Outbox};
+use crate::video::{self, mmal_fourcc, Layout, Picture, VideoDecoder};
 use std::collections::VecDeque;
 
 pub const MAGIC: u32 = mmal_fourcc(b"mmal");
@@ -245,7 +245,8 @@ struct Component {
     ports: Vec<Port>,
     inputs: usize,
     decoder: Option<Box<dyn VideoDecoder>>,
-    /// decoded pictures waiting for an output buffer
+    /// decoded pictures waiting for an output buffer (at most `video::READY_MAX`; the decoder
+    /// holds the stream behind them undecoded)
     frames: VecDeque<Picture>,
     /// the output format last announced with a format-changed event (coded and visible size)
     announced: Option<(u32, u32, u32, u32)>,
@@ -525,13 +526,18 @@ impl Mmal {
         self.buffers += 1;
     }
 
+    /// Where an input buffer's data is in RAM: (offset, bytes), within RAM.
+    fn input_range(&self, k: usize, i: usize, b: &[u8], ram_len: usize) -> Option<(usize, usize)> {
+        let (len, off) = (get32(b, buf::LENGTH) as usize, get32(b, buf::OFFSET) as usize);
+        // `buffer_mem` ends the buffer where RAM does
+        let (a, size) = self.buffer_mem(k, i, b, ram_len)?;
+        let n = len.min(size.saturating_sub(off));
+        Some((if n == 0 { 0 } else { a as usize + off }, n))
+    }
+
     /// An input buffer's data.
     fn input_data(&self, k: usize, i: usize, b: &[u8], ram: &[u8]) -> Vec<u8> {
-        let (len, off) = (get32(b, buf::LENGTH) as usize, get32(b, buf::OFFSET) as usize);
-        match self.buffer_mem(k, i, b, ram.len()) {
-            Some((a, size)) => read_bytes(ram, a + off as u64, len.min(size.saturating_sub(off))),
-            None => Vec::new(),
-        }
+        self.input_range(k, i, b, ram.len()).map_or(Vec::new(), |(a, n)| ram[a..a + n].to_vec())
     }
 
     /// Write `data` (a picture already laid out) into an output buffer and return it.
@@ -556,7 +562,12 @@ impl Mmal {
 
     fn run_decoder(&mut self, k: usize, ram: &mut [u8], out: &mut Outbox) {
         let inp = 1;
-        while self.components[k].ports[inp].enabled {
+        loop {
+            self.decoder_output(k, ram, out);
+            // the firmware decodes into the output buffers: while pictures wait for one, it
+            // takes no more input (the guest's input buffers stay queued, as on the hardware)
+            let c = &self.components[k];
+            if !c.ports[inp].enabled || c.frames.len() >= video::READY_MAX || c.decoder.as_ref().is_some_and(|d| d.busy()) { break; }
             let Some(b) = self.components[k].ports[inp].bufs.pop_front() else { break };
             let data = self.input_data(k, inp, &b, ram);
             let flags = get32(&b, buf::FLAGS);
@@ -567,17 +578,25 @@ impl Mmal {
             if let Some(d) = c.decoder.as_mut() {
                 if !data.is_empty() { d.push(&data, pts); }
                 if flags & FLAG_EOS != 0 { d.flush(); }
-                let before = c.frames.len();
-                while let Some(p) = d.pop() { c.frames.push_back(p); }
-                if trace { eprintln!("[mmal] component {}: {} bytes in (flags {flags:#x}, pts {pts:?}), {} pictures out", c.handle, data.len(), c.frames.len() - before); }
+                if trace { eprintln!("[mmal] component {}: {} bytes in (flags {flags:#x}, pts {pts:?}){}", c.handle, data.len(), if d.busy() { ", decoder busy" } else { "" }); }
             }
             if flags & FLAG_EOS != 0 { c.eos = true; }
             // the buffer comes back once what it gave is out (after the format-changed event,
             // as the firmware does)
             c.held.push_back(b);
-            self.decoder_output(k, ram, out);
         }
-        self.decoder_output(k, ram, out);
+    }
+
+    /// Take decoded pictures from the decoder, up to `video::READY_MAX` waiting; it decodes
+    /// more of the stream as they are taken. With fewer than that waiting afterwards, the
+    /// decoder has nothing more decoded or queued.
+    fn take_pictures(&mut self, k: usize) {
+        let c = &mut self.components[k];
+        let Some(d) = c.decoder.as_mut() else { return };
+        while c.frames.len() < video::READY_MAX {
+            let Some(p) = d.pop() else { break };
+            c.frames.push_back(p);
+        }
     }
 
     /// The format-changed event for pictures of `w` x `h` (`visible` of it shown), unless that
@@ -609,6 +628,7 @@ impl Mmal {
     fn decoder_output(&mut self, k: usize, ram: &mut [u8], out: &mut Outbox) {
         let outp = 2;
         loop {
+            self.take_pictures(k);
             let c = &mut self.components[k];
             let Some(p) = c.frames.front() else { break };
             let (w, h, visible) = (p.width, p.height, p.visible);
@@ -670,12 +690,16 @@ impl Mmal {
             let b = self.components[k].ports[inp].bufs.pop_front().unwrap();
             let flags = get32(&b, buf::FLAGS);
             let pts = Some(get64(&b, buf::PTS)).filter(|&t| t != TIME_UNKNOWN);
-            let data = self.input_data(k, inp, &b, ram);
+            // the picture is converted where it is, band by band (`video::convert`): no copy
+            // of it, and no whole picture in a working form, however large (16384 x 16384)
+            let src = self.input_range(k, inp, &b, ram.len()).filter(|r| r.1 > 0);
             let pi = &self.components[k].ports[inp];
             let (stride, rows, vw, vh) = pi.geometry();
-            // the working picture takes 3 bytes a pixel: no more pixels than RAM has bytes
-            let fits = vw as u64 * vh as u64 <= ram.len() as u64;
-            let img = if data.is_empty() || !fits { None } else { Image::read(pi.encoding, stride, rows, vw, vh, &data) };
+            let si = Layout { enc: pi.encoding, stride, height: rows, w: vw, h: vh };
+            // an output buffer over the input (an in-place conversion) is written once every
+            // output has read the input, and the outputs after it wait too, to come back in
+            // port order; the usual case, separate buffers, writes each output as it is done
+            let mut later: Vec<(usize, Vec<u8>, Option<Vec<u8>>, u32)> = Vec::new();
             for o in first_out..self.components[k].ports.len() {
                 let po = &self.components[k].ports[o];
                 if !po.enabled || po.bufs.is_empty() { continue; }
@@ -683,14 +707,32 @@ impl Mmal {
                 let room = self.room(k, o, &b, ram.len());
                 let po = &self.components[k].ports[o];
                 let (ostride, orows, ow, oh) = po.geometry();
-                let pic = img.as_ref().filter(|_| po.encoding != STATS).and_then(|im| {
+                let so = Layout { enc: po.encoding, stride: ostride, height: orows, w: ow, h: oh };
+                let pic = src.filter(|_| po.encoding != STATS).and_then(|(a, n)| {
                     // a buffer too small for the picture comes back empty
                     let size = video::frame_size(po.encoding, ostride, orows).filter(|&n| n as usize <= room)?;
                     let mut d = vec![0u8; size as usize];
-                    im.scale(ow, oh).write(po.encoding, ostride, orows, &mut d)?;
+                    video::convert(si, &ram[a..a + n], so, &mut d)?;
                     Some(d)
                 });
                 let f = (flags & FLAG_EOS) | if pic.is_some() { FLAG_FRAME_END } else { 0 };
+                let over = |m: Option<(u64, usize)>, d: &[u8]| match (src, m) {
+                    (Some((sa, sn)), Some((a, n))) => {
+                        let (a, n) = (a as usize, n.min(d.len()));
+                        n > 0 && a < sa + sn && sa < a + n
+                    }
+                    _ => false,
+                };
+                if !later.is_empty() || pic.as_ref().is_some_and(|d| over(self.buffer_mem(k, o, &b, ram.len()), d)) {
+                    later.push((o, b, pic, f));
+                    continue;
+                }
+                match pic {
+                    Some(d) => self.emit(k, o, b, &d, f, pts, ram, out),
+                    None => self.buffer_to_host(k, o, b, 0, f, pts, ram, out, &[]),
+                }
+            }
+            for (o, b, pic, f) in later {
                 match pic {
                     Some(d) => self.emit(k, o, b, &d, f, pts, ram, out),
                     None => self.buffer_to_host(k, o, b, 0, f, pts, ram, out, &[]),
@@ -1006,6 +1048,54 @@ mod tests {
         assert_eq!(ports, vec![pout, pin]);
     }
 
+    /// One input buffer holding hundreds of pictures of a few bytes each (as skipped pictures
+    /// are) and no output buffers: at most `READY_MAX` decoded pictures wait, the rest of the
+    /// stream waits undecoded and the next input buffer stays queued, as with the firmware,
+    /// which decodes into the guest's buffers. Every picture still comes out, in order.
+    #[test]
+    fn decoded_pictures_waiting_for_buffers_are_bounded() {
+        let mut c = Client::new();
+        let (dec, _, _) = c.create("ril.video_decode");
+        let pin = port_handle(&c.port(dec, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(dec, PORT_OUTPUT, 0));
+        for p in [pin, pout] { c.param_set(dec, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[dec]));
+        c.action(dec, pin, ACTION_ENABLE);
+        c.action(dec, pout, ACTION_ENABLE);
+        let n = 300;
+        let stream = video::tests::stream(64, 64, n);
+        let in_h = c.import(0x10_0000, 1 << 16);
+        write_bytes(&mut c.ram, 0x10_0000, &stream);
+        let outs = c.buffer(dec, pin, in_h, 1 << 16, stream.len() as u32, 0, 0);
+        assert_eq!(outs.len(), 1, "the format-changed event only");
+        // the end of stream behind it
+        let eos_h = c.import(0x18_0000, 4096);
+        assert!(c.buffer(dec, pin, eos_h, 4096, 0, FLAG_EOS, TIME_UNKNOWN).is_empty());
+        let waiting = |c: &Client| c.mmal.components[0].frames.len();
+        assert!(waiting(&c) <= video::READY_MAX, "{} pictures decoded ahead", waiting(&c));
+        assert_eq!(c.mmal.components[0].ports[1].bufs.len(), 1, "the end-of-stream buffer stays queued");
+        // output buffers one at a time: every picture, in order, then the end of stream, and
+        // both input buffers back
+        let out_h = c.import(0x20_0000, 1 << 16);
+        let (mut pictures, mut eos, mut inputs) = (0, false, 0);
+        for _ in 0..n + 1 {
+            for o in c.buffer(dec, pout, out_h, 1 << 16, 0, 0, TIME_UNKNOWN) {
+                let Out::Data(m) = o else { continue };
+                if get32(&m, 4) != BUFFER_TO_HOST { continue; }
+                if get32(&m, buf::DRV_PORT) == pin { inputs += 1; continue; }
+                if get32(&m, buf::LENGTH) == 64 * 64 * 3 / 2 {
+                    // the stand-in's marker moves 8 pixels a picture: picture k has it at 8k % 48
+                    let x = (0..64).find(|&x| c.ram[0x20_0000 + 24 * 64 + x] == 235).unwrap();
+                    assert_eq!(x, pictures * 8 % 48, "picture {pictures} in order");
+                    pictures += 1;
+                }
+                if get32(&m, buf::FLAGS) & FLAG_EOS != 0 { eos = true; }
+            }
+            assert!(waiting(&c) <= video::READY_MAX);
+        }
+        assert_eq!((pictures, eos, inputs), (n, true, 2));
+    }
+
     /// With the real decoder: the format is announced once the first picture starts, though
     /// reordering holds that picture back (as the firmware does; v4l2-ctl and the codec driver
     /// set up the capture side on that event, and would not after the end of stream).
@@ -1120,6 +1210,67 @@ mod tests {
         let outs = c.buffer(isp, pin, hi, 8 * 4 * 3, 8 * 4 * 3, 0, 5);
         let Out::Data(o) = &outs[0] else { panic!() };
         assert_eq!((get32(o, buf::DRV_PORT), get32(o, buf::LENGTH)), (pout, 0), "too small (RAM ends first): back empty");
+    }
+
+    /// The ISP converts a large input where it is, band by band: no copy of the input and no
+    /// whole picture in the 4:4:4 working form (for the 16384 x 16384 the drivers allow that
+    /// was 805 MB of host memory, plus the copy). A 2048 x 2048 RGB24 input (12 MiB) scaled to
+    /// 64 x 64 now takes a few KiB of host memory.
+    #[test]
+    fn isp_host_memory_does_not_follow_the_input_size() {
+        let mut c = Client::new();
+        let (isp, _, _) = c.create("ril.isp");
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(isp, PORT_OUTPUT, 0));
+        let (w, h) = (2048, 2048);
+        let in_size = w * h * 3;
+        assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, w, h, in_size), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::I420, 64, 64, 64 * 64 * 3 / 2), ST_SUCCESS);
+        for p in [pin, pout] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[isp]));
+        c.action(isp, pin, ACTION_ENABLE);
+        c.action(isp, pout, ACTION_ENABLE);
+        // red
+        for px in c.ram[0x10_0000..0x10_0000 + in_size as usize].chunks_mut(3) { px.copy_from_slice(&[255, 0, 0]); }
+        let (hi, ho) = (c.import(0x10_0000, in_size), c.import(0xe0_0000, 64 * 64 * 3 / 2));
+        c.buffer(isp, pout, ho, 64 * 64 * 3 / 2, 0, 0, TIME_UNKNOWN);
+        let (outs, peak) = crate::alloc_probe::peak(|| c.buffer(isp, pin, hi, in_size, in_size, 0, 5));
+        let Out::Data(o) = &outs[0] else { panic!() };
+        assert_eq!(get32(o, buf::LENGTH), 64 * 64 * 3 / 2);
+        assert_eq!((c.ram[0xe0_0000 + 64 * 63 + 63], c.ram[0xe0_0000 + 64 * 64]), (82, 90), "BT.601 red: Y 82, U 90");
+        assert!(peak < 256 << 10, "{peak} bytes of host memory for one picture");
+    }
+
+    /// An output buffer that overlaps the input (in place, RGB24 to BGR24 on the first output)
+    /// is written only once every output has read the input: the second output still sees the
+    /// red picture (it saw the first output's blue one, Y 41, when each output was written as
+    /// soon as it was converted), and the buffers come back in port order.
+    #[test]
+    fn isp_output_over_its_input_is_written_after_every_output_read_it() {
+        let mut c = Client::new();
+        let (isp, _, _) = c.create("ril.isp");
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        let (o0, o1) = (port_handle(&c.port(isp, PORT_OUTPUT, 0)), port_handle(&c.port(isp, PORT_OUTPUT, 1)));
+        let (w, h) = (16, 8);
+        let (rgb, yuv) = (w * h * 3, w * h * 3 / 2);
+        assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, w, h, rgb), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::BGR24, w, h, rgb), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 1, video::I420, w, h, yuv), ST_SUCCESS);
+        for p in [pin, o0, o1] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[isp]));
+        for p in [pin, o0, o1] { c.action(isp, p, ACTION_ENABLE); }
+        for px in c.ram[0x10_0000..0x10_0000 + rgb as usize].chunks_mut(3) { px.copy_from_slice(&[255, 0, 0]); }
+        // the first output's buffer is the input's memory
+        let (hi, h0, h1) = (c.import(0x10_0000, rgb), c.import(0x10_0000, rgb), c.import(0x20_0000, yuv));
+        c.buffer(isp, o0, h0, rgb, 0, 0, TIME_UNKNOWN);
+        c.buffer(isp, o1, h1, yuv, 0, 0, TIME_UNKNOWN);
+        let outs = c.buffer(isp, pin, hi, rgb, rgb, 0, 5);
+        let ports: Vec<u32> = outs.iter().map(|o| { let Out::Data(d) = o else { panic!() }; get32(d, buf::DRV_PORT) }).collect();
+        assert_eq!(ports, [o0, o1, pin]);
+        // (through the ISP's YUV working form, so within a step or two)
+        let px = &c.ram[0x10_0000..0x10_0003];
+        assert!(px[0] < 4 && px[1] < 4 && px[2] > 251, "in place: BGR24 red, {px:?}");
+        assert_eq!(c.ram[0x20_0000], 82, "the second output converted the red input (BT.601 Y 82)");
     }
 
     /// A non-zero-copy output port: an empty end-of-stream buffer is followed by the 8-byte
