@@ -366,19 +366,29 @@ impl Compute {
 }
 
 /// Whether a program may run in 16 lanes, the shader JIT's, instead of a 32-lane warp: it cannot
-/// see the warp's width (no shuffles, votes, lane ids or lane masks), and its threads do not talk
-/// through shared memory (warp-synchronous code, `s[t] += s[t + 16]` with no barrier, needs the
-/// whole warp to run each step before the next).
+/// see the warp's width (no shuffles, votes, lane ids or lane masks, and none of SM70's
+/// whole-warp operations: tensor-core MMA and LDSM fragments, REDUX, MATCH), and its threads do
+/// not talk through shared memory (warp-synchronous code, `s[t] += s[t + 16]` with no barrier,
+/// needs the whole warp to run each step before the next).
 fn narrow(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
-    !shares_memory(program) && !program.any(|op| matches!(op, Op::Shfl { .. } | Op::Vote { .. } | Op::S2R { sys: 0x00 | 0x38..=0x3c, .. }))
+    !shares_memory(program)
+        && !program.any(|op| {
+            matches!(op, Op::Shfl { .. } | Op::Vote { .. } | Op::S2R { sys: 0x00 | 0x38..=0x3c, .. } | Op::Mma { .. } | Op::Ldsm { .. } | Op::Redux { .. } | Op::Match { .. })
+        })
 }
 
 /// Whether a workgroup's threads meet through shared memory or wait for each other at barriers.
 fn shares_memory(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
     // (generic accesses may reach shared memory through its window)
-    program.any(|op| matches!(op, Op::Bar | Op::BarRed { .. } | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. }))
+    // (LDGSTS writes shared memory and LDSM reads it, as STS and LDS do)
+    program.any(|op| {
+        matches!(
+            op,
+            Op::Bar | Op::BarRed { .. } | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. } | Op::Ldsm { .. } | Op::Ldgsts { .. }
+        )
+    })
 }
 
 /// Run a launch's workgroups in batches of `N` lanes (a warp: 32), on the GPU worker pool unless
@@ -766,6 +776,107 @@ mod tests {
         assert!(!narrow(&program(&[sts, lds])));
         // the lane id
         assert!(!narrow(&program(&[word(0xf0c8, 7, &[(0, 8, 0), (20, 8, 0)])])));
+        // SM70's whole-warp operations: HMMA.16816.F32 R16, R16, R20, R24 (fragments loaded from
+        // global memory, no shared memory), LDSM.16.M88.4 R20, [R16], REDUX.SUM.S32 UR4, R5,
+        // MATCH.ANY R0, R5, MATCH.ALL P0, R9, R17
+        for w in [
+            0x0e0fe40000001820_000000141018723cu128,
+            0x000e680000000200_000000001014783b,
+            0x000e24000000c200_00000000050473c4,
+            0x000e6200000e8000_00000000050073a1,
+            0x000e620000000000_00000000110973a1,
+        ] {
+            assert!(!narrow(&sm70(&[w])), "{w:#x}");
+        }
+        // and an SM70 store alone may
+        assert!(narrow(&sm70(&[0x0001d8000c101908_0000000502007986])));
+    }
+
+    /// SM70 code from 128-bit words at address 0, then EXIT.
+    fn sm70(code: &[u128]) -> Program {
+        let words: Vec<u64> = code.iter().chain([&0x000fea0003800000_000000000000794du128]).flat_map(|w| [*w as u64, (*w >> 64) as u64]).collect();
+        Program::decode_sm70_at(0, &mut |a| words.get(a as usize / 8).copied()).unwrap()
+    }
+
+    /// CTA 0 stores 64 words, MEMBAR.SC.GPU, then a flag with STG.E.STRONG.GPU; the other CTAs
+    /// spin on the flag with LDG.E.STRONG.GPU and copy the words. The CTAs run on different GPU
+    /// workers, through memory shared as relaxed atomic words: the MEMBAR and the strong
+    /// accesses must order the stores and loads around them on the host too. (ptxas 12.6 for
+    /// sm_87 from `membar.gl` and `st/ld.relaxed.gpu.global`, nvdisasm beside each word.)
+    #[test]
+    fn ctas_hand_off_through_a_global_flag() {
+        use maxwell_shader::isa::Op;
+        let p = sm70(&[
+            0x000fe400078e00ff_00000a00ff017624, // IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
+            0x000e220000002500_00000000000479c3, // S2UR UR4, SR_CTAID.X
+            0x000fe20000000a00_0000460000087ab9, // ULDC.64 UR8, c[0x0][0x118]
+            0x001fda000bf05070_00000004ff007c0c, // ISETP.NE.U32.AND P0, PT, RZ, UR4, PT
+            0x000fea0003800000_0000014000000947, // @P0 BRA `(.L_x_1)
+            0x000fe200078e00ff_000000ffff007224, // IMAD.MOV.U32 R0, RZ, RZ, RZ
+            0x000fe40000000000_0000100000057882, // UMOV UR5, 0x1000
+            0x000fe40008000000_0000003f00047c82, // UMOV UR4, URZ
+            0x000fe200000001ff_00000007ff057435, // HFMA2.MMA R5, -RZ, RZ, 0, 4.17232513427734375e-07
+            0x000fe2000f8e00ff_00000005ff027e24, // .L_x_2: IMAD.U32 R2, RZ, RZ, UR5
+            0x000fe2000ff1e03f_0000000405057890, // UIADD3 UR5, UP0, UR5, 0x4, URZ
+            0x000fc6000f8e00ff_00000004ff037e24, // IMAD.U32 R3, RZ, RZ, UR4
+            0x000fc800087fe43f_000000043f047290, // UIADD3.X UR4, URZ, UR4, URZ, UP0, !UPT
+            0x040fe200078e0205_0000000100057424, // IMAD R5, R0.reuse, R5, 0x1
+            0x000fc80007ffe0ff_0000000100007810, // IADD3 R0, R0, 0x1, RZ
+            0x000fe20003f06070_000000400000780c, // ISETP.GE.U32.AND P0, PT, R0, 0x40, PT
+            0x0001d8000c101908_0000000502007986, // STG.E [R2.64], R5
+            0x001fea000383ffff_ffffff6000008947, // @!P0 BRA `(.L_x_2)
+            0x000fec0000002000_0000000000007992, // MEMBAR.SC.GPU
+            0x000fc00000000000_00000000000079ab, // ERRBAR
+            0x000fe20000000f00_0000000100057802, // MOV R5, 0x1
+            0x000fe2000001ff00_0000000000027805, // CS2R R2, SRZ
+            0x000fca0002000000_00000000ff00798f, // CCTL.IVALL
+            0x000fe2000c10f908_0014000502007986, // STG.E.STRONG.GPU [R2.64+0x1400], R5
+            0x000fea0003800000_000000000000794d, // EXIT
+            0x000fcc000001ff00_0000000000027805, // .L_x_1: CS2R R2, SRZ
+            0x000ea4000c1ef900_0014000802027981, // LDG.E.STRONG.GPU R2, [R2.64+0x1400]
+            0x004fda0003f05070_000000010200780c, // ISETP.NE.U32.AND P0, PT, R2, 0x1, PT
+            0x000fea000383ffff_ffffffc000000947, // @P0 BRA `(.L_x_1)
+            0x000fe200078e00ff_000000ffff007224, // IMAD.MOV.U32 R0, RZ, RZ, RZ
+            0x000fe4000f8e403f_0000180004067891, // ULEA UR6, UR4, 0x1800, 0x8
+            0x000fe40000000000_0000100000077882, // UMOV UR7, 0x1000
+            0x000fe40008000000_0000003f00047c82, // UMOV UR4, URZ
+            0x000fe40008000000_0000003f00057c82, // UMOV UR5, URZ
+            0x001fe20008000f00_0000000400037c02, // .L_x_3: MOV R3, UR4
+            0x000fca000f8e00ff_00000007ff027e24, // IMAD.U32 R2, RZ, RZ, UR7
+            0x000ea2000c1e1900_0000000802037981, // LDG.E R3, [R2.64]
+            0x000fe20007ffe0ff_0000000100007810, // IADD3 R0, R0, 0x1, RZ
+            0x000fe2000f8e00ff_00000006ff047e24, // IMAD.U32 R4, RZ, RZ, UR6
+            0x000fe20008000f00_0000000500057c02, // MOV R5, UR5
+            0x000fe2000ff1e03f_0000000407077890, // UIADD3 UR7, UP0, UR7, 0x4, URZ
+            0x000fe20003f06070_000000400000780c, // ISETP.GE.U32.AND P0, PT, R0, 0x40, PT
+            0x000fe4000ff3e03f_0000000406067890, // UIADD3 UR6, UP1, UR6, 0x4, URZ
+            0x000fe400087fe43f_000000043f047290, // UIADD3.X UR4, URZ, UR4, URZ, UP0, !UPT
+            0x000fe20008ffe43f_000000053f057290, // UIADD3.X UR5, URZ, UR5, URZ, UP1, !UPT
+            0x0041ee000c101908_0000000304007986, // STG.E [R4.64], R3
+            0x000fea000383ffff_ffffff3000008947, // @!P0 BRA `(.L_x_3)
+        ]);
+        // MEMBAR.GPU, a release before the strong store and an acquire after the strong load
+        let ops: Vec<Op> = p.insts().iter().map(|i| i.op).collect();
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Membar)).count(), 3);
+        let at = |f: &dyn Fn(&Op) -> bool| ops.iter().position(f).unwrap();
+        let store = at(&|op| matches!(op, Op::St { off: 0x1400, .. }));
+        let load = at(&|op| matches!(op, Op::Ld { off: 0x1400, .. }));
+        assert!(matches!(ops[store - 1], Op::Membar) && matches!(ops[load + 1], Op::Membar));
+        // run it, the CTAs on as many workers as there are
+        let groups = 8u64;
+        for _ in 0..50 {
+            let mut pipe = Pipe::default();
+            let mut mem = Ram((0..0x600).map(|_| Word::new(0)).collect());
+            run_lanes::<W>(&launch(groups as u32), &p, &mut pipe, &mut mem, 0, 0, 0, Windows::default());
+            assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
+            let mut b = [0u8; 4];
+            for g in 1..groups {
+                for i in 0..64u64 {
+                    mem.read(0x1800 + 0x100 * g + 4 * i, &mut b);
+                    assert_eq!(u32::from_le_bytes(b), 7 * i as u32 + 1, "CTA {g} word {i}");
+                }
+            }
+        }
     }
 
 }

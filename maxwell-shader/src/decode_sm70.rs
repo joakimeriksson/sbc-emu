@@ -302,7 +302,17 @@ pub fn decode(addr: u32, raw: u128) -> Vec<Inst> {
         out.push(Inst { pred: cond, op: Op::Bra { t: rel(addr, w), cond: 15, all: false } });
         return out;
     }
-    let ops = decode_ops(addr, w).unwrap_or_else(|| vec![Op::Invalid(raw as u64)]);
+    let mut ops = decode_ops(addr, w).unwrap_or_else(|| vec![Op::Invalid(raw as u64)]);
+    // A .STRONG.GPU or .STRONG.SYS global load or store (bits 77..80 = 7 or 0xa, as SM80 encodes
+    // the order and scope) is how one CTA hands data to another (a flag spun on, split-K's
+    // semaphore): CTAs may run on different host threads, so the load is an acquire (a fence
+    // after it) and the store a release (a fence before it). (.STRONG.CTA: a CTA runs on one
+    // thread.)
+    if matches!(w.opcode(), 0x381 | 0x980 | 0x981) && matches!(w.f(77, 4), 7 | 0xa) && !matches!(ops[..], [Op::Invalid(_)]) {
+        ops.push(Op::Membar);
+    } else if matches!(w.opcode(), 0x386 | 0x985 | 0x986) && matches!(w.f(77, 4), 7 | 0xa) && !matches!(ops[..], [Op::Invalid(_)]) {
+        ops.insert(0, Op::Membar);
+    }
     ops.into_iter().map(|op| Inst { pred, op }).collect()
 }
 
@@ -478,6 +488,10 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         0xb1d => return one(Op::Bar),
         // B2R.RESULT d, pd
         0x31c => return one(Op::B2r { d: w.reg(16), pd: w.pdst(81) }),
+        // MEMBAR.SC/.ALL .GPU/.SYS (scope in bits 76..78: 2, 3) orders this thread's memory
+        // accesses for the other CTAs, which may run on other host threads (split-K's
+        // semaphore: C stored, MEMBAR.GPU, then the flag); .CTA needs nothing here.
+        0x992 if w.f(76, 2) >= 2 => return one(Op::Membar),
         0x992 | 0x98f | 0x9af => return one(Op::Fence),
         0x919 => return one(Op::S2R { d: w.reg(16), sys: w.f(72, 8) as u8 }),
         0x9c3 => return one(Op::S2R { d: w.ureg(16), sys: w.f(72, 8) as u8 }),
