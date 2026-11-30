@@ -10,6 +10,8 @@
 //   SBC_ORIN_DEVICES=...     comma-separated: bpmp, tegra-uart, usb-net, camera, usb-audio,
 //                            drive=IMAGE (a USB stick; writes stay in memory)
 //   SBC_ORIN_APPEND=...      the kernel command line (default: the board's)
+//   SBC_ORIN_JIT=off         the CPU JIT turned on, then off (`sbc_jit(0)`): no block may be
+//                            compiled, also after a reboot (default on)
 //   SBC_WASM_TIMEOUT=S       host seconds for the whole script (default 120)
 //   SBC_WASM_LOG=FILE        the console output, written as it arrives
 import assert from 'node:assert/strict';
@@ -65,6 +67,8 @@ const cores = Number(process.env.SBC_ORIN_CORES || 1), ramMb = Number(process.en
 assert.equal(ex.sbc_boot_orin_with(ramMb, cores, deviceFlags, driveSectors, ...await load(await readFile(kernel)),
   ...await load(initrd ? await readFile(initrd) : Buffer.alloc(0)), ...await load(append)), 0, 'boot setup failed');
 assert.equal(ex.sbc_jit(1), 1, 'AArch64 JIT unavailable');
+const jit = process.env.SBC_ORIN_JIT !== 'off';
+if (!jit) assert.equal(ex.sbc_jit(0), 0, 'the JIT stays on');
 
 const log = process.env.SBC_WASM_LOG ? openSync(process.env.SBC_WASM_LOG, 'w') : null;
 let serial = '';
@@ -73,6 +77,9 @@ const out = new TextDecoder();
 const pending = [];
 const started = performance.now();
 const deadline = started + Number(process.env.SBC_WASM_TIMEOUT || 120) * 1000;
+// the most instructions one sbc_run call ran (a reboot starts the count again), and its time
+const budget = 2_000_000;
+let most = 0, mostMs = 0;
 for (const line of (await readFile(script, 'utf8')).trim().split('\n')) {
   if (line === 'quit') break;
   if (line.startsWith('#') || !line.trim()) continue;
@@ -86,7 +93,13 @@ for (const line of (await readFile(script, 'utf8')).trim().split('\n')) {
   while ((found = serial.indexOf(expected, consumed)) === -1) {
     if (performance.now() > deadline) throw new Error(`Timed out waiting for ${expected}\n${serial.slice(-4000)}`);
     while (pending.length && ex.sbc_uart_room()) ex.sbc_uart_in(pending.shift());
-    const state = ex.sbc_run(2_000_000, ex.sbc_now_ns() + 20e6);
+    const before = ex.sbc_insns(), t = performance.now();
+    const state = ex.sbc_run(budget, ex.sbc_now_ns() + 20e6);
+    const after = ex.sbc_insns(), ran = after >= before ? after - before : after;
+    most = Math.max(most, ran);
+    mostMs = Math.max(mostMs, performance.now() - t);
+    // (the cores take turns in rounds: a call may end a little past its budget, never far)
+    assert.ok(ran <= 4 * budget, `one sbc_run(${budget}) ran ${ran} instructions in ${(performance.now() - t).toFixed(0)} ms`);
     assert.notEqual(state, 2, `guest stopped at 0x${ex.sbc_stop_pc().toString(16)}\n${serial.slice(-4000)}`);
     const size = ex.sbc_uart_take();
     if (size) {
@@ -100,7 +113,9 @@ for (const line of (await readFile(script, 'utf8')).trim().split('\n')) {
 }
 if (log !== null) closeSync(log);
 if (drive !== null) closeSync(drive);
-assert.ok(ex.sbc_jit_blocks() > 0);
+if (jit) assert.ok(ex.sbc_jit_blocks() > 0);
+// (an empty sum of f64 is -0)
+else assert.ok(ex.sbc_jit_blocks() === 0, `the JIT compiled ${ex.sbc_jit_blocks()} blocks after sbc_jit(0)`);
 // every line the native test checks (one alternation would pass on any single one)
 const lines = (...wanted) => {
   for (const want of wanted) assert.match(serial, new RegExp(`^${want}[ \\t\\r]*$`, 'm'), `missing: ${want}\n${serial.slice(-4000)}`);
@@ -124,5 +139,5 @@ if (kind === 'cuda') {
 }
 const table = ex.__indirect_function_table.length;
 console.log(`Orin WASM: ${cores} core(s), ${((performance.now() - started) / 1000).toFixed(1)} s host, ` +
-  `${(ex.sbc_now_ns() / 1e9).toFixed(1)} s guest, ${ex.sbc_jit_blocks()} JIT blocks, ${table} table slots, ` +
-  `${(ex.memory.buffer.byteLength / 2 ** 20).toFixed(0)} MiB wasm memory`);
+  `${(ex.sbc_now_ns() / 1e9).toFixed(1)} s guest, ${ex.sbc_jit_blocks()} JIT blocks${jit ? '' : ' (JIT off)'}, ${table} table slots, ` +
+  `${(ex.memory.buffer.byteLength / 2 ** 20).toFixed(0)} MiB wasm memory; longest call ${most} instructions, ${mostMs.toFixed(0)} ms`);

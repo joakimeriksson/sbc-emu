@@ -625,7 +625,8 @@ fn orin_machine(how: &OrinBoot) -> Option<tegra234::Machine> {
 
 /// Start a Jetson Orin Nano again the way it was started (after `reboot`).
 fn orin_restart(old: &mut tegra234::Machine, how: &mut OrinBoot) -> Option<Board> {
-    let jit = old.cpus.iter().any(|c| c.jit.is_some());
+    // (`set_jit(false)` keeps the JIT and sets `jit_off`: the caller's setting is both)
+    let jit = old.cpus.iter().any(|c| c.jit.is_some() && !c.jit_off);
     // the old RAM goes first, so a reboot needs one guest RAM, not two (wasm32 memory stops at
     // 4 GiB: a 2 GiB guest could not reboot); if the new machine fails, the board stops
     old.free_ram();
@@ -1002,7 +1003,10 @@ pub extern "C" fn sbc_run(budget: f64, wall_ns: f64) -> i32 {
                         Board::Esp32S31(..) => None,
                     };
                     match restarted {
-                        Some(m) => s.m = m,
+                        // return here: `end` counts the old machine's instructions, the new
+                        // one's start at 0 (it would run on until it passed the old count); its
+                        // time starts at 0 too, so the wall clock counts from now
+                        Some(m) => { s.m = m; s.wall_offset = Some(s.m.now() as f64 - wall_ns); break 0; }
                         None => { s.stop = Some(Stop::Reset); break 2; }
                     }
                 }
@@ -1066,15 +1070,16 @@ fn opi5_restart(old: &rk3588::Machine, how: &mut Opi5Boot) -> Option<Board> {
 
 /// Start a Jetson Nano again from what it was booted with (after `reboot`).
 fn nano_restart(old: &mut tegra210::Machine, how: &mut DirectBoot, unix: f64) -> Option<Board> {
+    // (`sbc_run` restarts the wall clock with the new machine: its clock starts where the old
+    // one's is now)
+    let unix = unix + old.now() as f64 / 1e9;
     // the old RAM goes first, as the Orin's (`orin_restart`); the old machine still renders
     // (its display reads RAM through bounds checks) if the new one fails and the board stops
     let ram = std::mem::take(&mut old.soc.ram).len();
-    // (the page's wall clock goes on: the new machine's time catches up with it, so the clock
-    // counts from the same start)
     let mut m = nano_machine(ram, unix)?;
     let (kernel, dtb, initrd, cmdline) = std::mem::take(how);
     tegra210::boot::boot_linux(&mut m, &kernel, &dtb, initrd.as_deref(), &cmdline).ok()?;
-    if old.cpus.iter().any(|c| c.jit.is_some()) { m.enable_jit(); }
+    if old.cpus.iter().any(|c| c.jit.is_some() && !c.jit_off) { m.enable_jit(); }
     Some(Board::JetsonNano(Box::new(m), (kernel, dtb, initrd, cmdline), unix))
 }
 

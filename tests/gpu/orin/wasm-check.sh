@@ -5,7 +5,8 @@
 # (demos/orin-copy/build.sh, tools/wasm-build.sh): the page's rover. With the Alpine fixture
 # (scripts/jetson-nano-fixture.sh cache/jetson-orin-nano orin; staged by tools/wasm-build.sh): the
 # shell page (six cores, USB Ethernet and webcam, a reboot, then the soak if asked), the native
-# boot scripts for the shell, the USB devices and the USB network, and a reboot with 2000 MiB.
+# boot scripts for the shell, the USB devices and the USB network, a reboot with 2000 MiB, and
+# one with the JIT turned off.
 # With the NVIDIA fixture (cache/jetson-r3644, docs/jetson-orin-nano.md): the GPU ioctls, CUDA
 # and EGL/GLES in WebAssembly.
 # Build first: tools/wasm-build.sh. Not here: the GL suites (tests/gpu/run-orin-gl.sh: Mesa's
@@ -42,7 +43,7 @@ if usb_modules "$alpine/initramfs.cpio.gz"; then
     work=$(mktemp -d)
     trap 'rm -rf "${work:?}"' EXIT
     linux() { # devices script [cores ram]
-        SBC_ORIN_GPU=off SBC_ORIN_DEVICES=$1 SBC_ORIN_CORES=${3:-1} SBC_ORIN_RAM_MB=${4:-768} SBC_WASM_LOG="$work/serial.log" \
+        SBC_ORIN_GPU=off SBC_ORIN_JIT=${jit:-on} SBC_ORIN_DEVICES=$1 SBC_ORIN_CORES=${3:-1} SBC_ORIN_RAM_MB=${4:-768} SBC_WASM_LOG="$work/serial.log" SBC_WASM_TIMEOUT=${timeout:-120} \
             node tests/gpu/orin/wasm-linux.mjs "$alpine/vmlinuz" "$alpine/initramfs.cpio.gz" "$2" script || {
             tail -40 "$work/serial.log"
             exit 1
@@ -65,7 +66,12 @@ serial awk '/MemTotal/ { printf "MEM_%s%d", "MB", $2 / 1024 }' /proc/meminfo; ec
 wait-serial MEM_MB19
 quit
 SCRIPT
+    # (wasm-linux.mjs fails a sbc_run call that runs far past its budget: the call that reboots
+    # ran the new machine on up to the old one's instruction count)
     linux '' "$work/reboot.txt" 1 2000
+    # the JIT turned off stays off after a reboot (the interpreter: about a minute)
+    sed '/meminfo/,/MEM_MB/d' "$work/reboot.txt" > "$work/reboot-nojit.txt"
+    jit=off timeout=600 linux '' "$work/reboot-nojit.txt" 1 512
     pass alpine-scripts
 else
     skip alpine-scripts "no $alpine/initramfs.cpio.gz with the USB modules (scripts/jetson-nano-fixture.sh $alpine orin)"
