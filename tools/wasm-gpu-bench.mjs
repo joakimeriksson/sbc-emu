@@ -32,6 +32,8 @@ const p = ex.sbc_alloc(snap.length);
 new Uint8Array(ex.memory.buffer).set(snap, p);
 if (ex.sbc_restore(1024, size / 512, p, snap.length) !== 0) throw new Error('restore failed');
 ex.sbc_jit(1);
+// SBC_V3D_JIT=0: the Pi 4's QPU shader JIT off (the interpreter alone)
+if (process.env.SBC_V3D_JIT === '0' && ex.sbc_v3d_jit) ex.sbc_v3d_jit(0);
 const t0 = performance.now();
 const wall = () => (performance.now() - t0) * 1e6;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

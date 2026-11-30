@@ -24,6 +24,9 @@ pub mod bin;
 pub mod render;
 pub mod par;
 pub mod raster;
+pub mod capture;
+pub mod jit;
+pub mod jit_check;
 
 use std::collections::HashMap;
 pub use mem::Gmem;
@@ -101,6 +104,10 @@ pub struct Code {
     tags: Vec<u32>,
     insts: Vec<qpu::Inst>,
     pre: Vec<qpu::Pre>,
+    words: Vec<u64>,
+    /// the shader JIT's block starting at each slot's instruction: not looked for yet, none,
+    /// or the block (`jit`)
+    blocks: Vec<JitSlot>,
     /// A shader invocation hit its instruction budget (an endless loop): the rest of the job
     /// skips its shaders, as the kernel's GPU reset would end it on the hardware, instead of
     /// spending the budget again on every remaining batch.
@@ -109,9 +116,13 @@ pub struct Code {
 
 const CODE_SLOTS: usize = 16384;
 
+#[derive(Clone, Debug)]
+enum JitSlot { Unknown, No, Yes(std::sync::Arc<jit::Blk>) }
+
 impl Default for Code {
     fn default() -> Self {
-        Code { tags: vec![u32::MAX; CODE_SLOTS], insts: vec![qpu::Inst::Invalid(0); CODE_SLOTS], pre: vec![qpu::Pre::default(); CODE_SLOTS], runaway: false }
+        Code { tags: vec![u32::MAX; CODE_SLOTS], insts: vec![qpu::Inst::Invalid(0); CODE_SLOTS], pre: vec![qpu::Pre::default(); CODE_SLOTS],
+               words: vec![0; CODE_SLOTS], blocks: vec![JitSlot::Unknown; CODE_SLOTS], runaway: false }
     }
 }
 
@@ -126,6 +137,8 @@ impl Code {
             self.tags[k] = pc;
             self.pre[k] = qpu::Pre::new(&i);
             self.insts[k] = i;
+            self.words[k] = w;
+            self.blocks[k] = JitSlot::Unknown;
         }
         k
     }
@@ -133,7 +146,33 @@ impl Code {
     pub fn fetch(&mut self, pc: u32, env: &mut dyn qpu::Env) -> qpu::Inst { let k = self.slot(pc, env); self.insts[k] }
     #[inline(always)]
     pub(crate) fn get(&self, k: usize) -> (&qpu::Inst, &qpu::Pre) { (&self.insts[k], &self.pre[k]) }
-    pub fn clear(&mut self) { self.tags.iter_mut().for_each(|t| *t = u32::MAX); self.runaway = false; tmu::clear_cache(); }
+    pub fn clear(&mut self) {
+        self.tags.iter_mut().for_each(|t| *t = u32::MAX);
+        self.blocks.iter_mut().for_each(|b| *b = JitSlot::Unknown);
+        self.runaway = false;
+        tmu::clear_cache();
+    }
+
+    /// The JIT's block starting at `pc`, if there is one (made on first use).
+    #[inline]
+    pub fn block(&mut self, pc: u32, env: &mut dyn qpu::Env) -> Option<&jit::Blk> {
+        let k = self.slot(pc, env);
+        match &self.blocks[k] {
+            // (a reference: the blocks' counts are shared by all render workers)
+            JitSlot::Yes(_) => return match &self.blocks[k] { JitSlot::Yes(b) => Some(b), _ => None },
+            JitSlot::No => return None,
+            JitSlot::Unknown => {}
+        }
+        // the instructions from here (through the cache), as far as the block reaches
+        let b = jit::block_for(&mut |k| {
+            let j = self.slot(pc.wrapping_add(8 * k as u32), env);
+            (self.insts[j], self.words[j])
+        });
+        // (the slots of the later instructions may have pushed out this one's)
+        let k = self.slot(pc, env);
+        self.blocks[k] = match b { Some(b) => JitSlot::Yes(b), None => JitSlot::No };
+        match &self.blocks[k] { JitSlot::Yes(b) => Some(b), _ => None }
+    }
 }
 
 // hub registers
@@ -212,6 +251,8 @@ pub struct Exec {
     pub host_ns: [u64; 4],
     /// bin jobs run, for the marks they leave in tile list memory
     bins: u32,
+    /// `SBC_V3D_CAPTURE`: jobs being written out for replay (`capture`)
+    capture: Option<capture::Capture>,
 }
 
 /// A job as the kernel started it.
@@ -229,6 +270,7 @@ struct Done { gen: u64, hub: bool, bits: u32, reg: Option<(usize, u32)>, counter
 
 impl Exec {
     fn run(&mut self, job: &Job, ram: &mut [u8], pt: u64, mmu: bool, gen: u64) -> Done {
+        if let Some(c) = self.capture.as_mut() { c.job(job, ram, pt, mmu, self.bins); }
         let t0 = Clock::now();
         let mut m = Gmem::new(ram, pt, mmu);
         let (k, hub, bits, reg, counter) = match job {
@@ -381,7 +423,7 @@ impl V3d {
     pub fn new() -> V3d {
         LOG_ON.store(std::env::var_os("SBC_V3D_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
         if let Some(n) = std::env::var("SBC_V3D_TRACE").ok().and_then(|s| s.parse().ok()) { TRACE.store(n, std::sync::atomic::Ordering::Relaxed); }
-        let exec = Exec { code: Code::default(), binned: HashMap::new(), bin_jobs: HashMap::new(), jobs: [0; 4], insns: 0, host_ns: [0; 4], bins: 0 };
+        let exec = Exec { code: Code::default(), binned: HashMap::new(), bin_jobs: HashMap::new(), jobs: [0; 4], insns: 0, host_ns: [0; 4], bins: 0, capture: capture::Capture::from_env() };
         let mut v = V3d { hub: vec![0; 0x4000 / 4], core: vec![0; 0x4000 / 4], exec: std::sync::Arc::new(std::sync::Mutex::new(exec)),
             #[cfg(not(target_arch = "wasm32"))] worker: None, tfu_stats: Default::default(), gen: 0, gen_now: Default::default(), powered: true, now: 0, pending: Vec::new(),
             time_scale: std::env::var("SBC_GPU_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0), wall_clock: false };

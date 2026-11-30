@@ -54,8 +54,8 @@ pub fn run(cfg: &[u32], m: &mut Gmem, code: &mut Code, insns: &mut u64) {
                 let x = (g % n[0] as u64) as u32 + o[0];
                 let y = ((g / n[0] as u64) % n[1] as u64) as u32 + o[1];
                 let z = (g / (n[0] as u64 * n[1] as u64)) as u32 + o[2];
-                t.rf[0][l as usize] = (x & 0xffff) | (y << 16);
-                t.rf[2][l as usize] = (z & 0xffff) | ((i / wg_size) << 16) | (local << (32 - local_bits));
+                t.r.rf[0][l as usize] = (x & 0xffff) | (y << 16);
+                t.r.rf[2][l as usize] = (z & 0xffff) | ((i / wg_size) << 16) | (local << (32 - local_bits));
             }
             t
         }).collect();

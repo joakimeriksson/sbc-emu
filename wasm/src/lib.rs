@@ -671,6 +671,32 @@ pub extern "C" fn sbc_qpu_jit_check(seed: f64, cases: u32) -> u32 {
     r
 }
 
+/// Turn the Raspberry Pi 4's QPU JIT on (1) or off (0) (v3d/src/jit.rs); returns whether it
+/// is on.
+#[no_mangle]
+pub extern "C" fn sbc_v3d_jit(on: u32) -> u32 {
+    v3d::jit::set_enabled(on != 0);
+    v3d::jit::enabled() as u32
+}
+
+/// The shared QPU JIT (`simd-jit`) against its IR's evaluation on `cases` random blocks, then
+/// the Raspberry Pi 4's QPU JIT against its interpreter on `cases` random blocks and `cases / 4`
+/// random whole programs (tools/wasm-v3d-jit-check.mjs): 0 if every one agreed. The report is at
+/// `sbc_shader_jit_report`.
+#[no_mangle]
+pub extern "C" fn sbc_v3d_jit_check(seed: f64, cases: u32) -> u32 {
+    let (seed, cases) = (seed as u64, cases as usize);
+    let (r, text) = match simd_jit::check::check(seed, cases) {
+        Err(e) => (1, format!("simd-jit: {e}")),
+        Ok(n) => match v3d::jit_check::check(seed, cases).and_then(|b| Ok((b, v3d::jit_check::check_programs(seed, cases / 4)?))) {
+            Ok((b, p)) => (0, format!("simd-jit: {n} of {cases} blocks compiled; {b}; {p}")),
+            Err(e) => (1, format!("v3d: {e}")),
+        },
+    };
+    SHADER_JIT_REPORT.with(|s| *s.borrow_mut() = text);
+    r
+}
+
 /// Replays captured VideoCore IV jobs (`SBC_VC4_CAPTURE`'s jobs.bin, `len` bytes at `ptr`) with
 /// the QPU JIT on (1) or off (0), as `vc4-replay` does natively (tools/wasm-vc4-replay.mjs times
 /// it): a checksum of the frames the jobs rendered.

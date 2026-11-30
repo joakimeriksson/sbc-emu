@@ -138,7 +138,7 @@ pub struct BranchInst {
 #[derive(Clone, Copy, Debug)]
 pub enum Inst { Alu(AluInst), Branch(BranchInst), Invalid(u64) }
 
-const SMALL_IMM: [u32; 48] = [
+pub(crate) const SMALL_IMM: [u32; 48] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
     -16i32 as u32, -15i32 as u32, -14i32 as u32, -13i32 as u32, -12i32 as u32, -11i32 as u32, -10i32 as u32, -9i32 as u32,
     -8i32 as u32, -7i32 as u32, -6i32 as u32, -5i32 as u32, -4i32 as u32, -3i32 as u32, -2i32 as u32, -1i32 as u32,
@@ -327,7 +327,46 @@ pub fn decode(w: u64) -> Inst {
 
 // ------------------------------------------------------------------------- numerics
 
+/// IEEE half to single, exactly (NaN payloads kept).
+#[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
+    // F. Giesen's branch-light conversion: shift exponent and mantissa into place, rebias, then
+    // fix up infinities/NaNs (exponent 31) and subnormals (renormalised by a float subtraction)
+    let h = h as u32;
+    let mut o = (h & 0x7fff) << 13;
+    let exp = o & 0x0f80_0000;
+    o = o.wrapping_add((127 - 15) << 23);
+    if exp == 0x0f80_0000 {
+        o = o.wrapping_add((128 - 16) << 23);
+    } else if exp == 0 {
+        o = (f32::from_bits(o + (1 << 23)) - f32::from_bits(113 << 23)).to_bits();
+    }
+    f32::from_bits(o | (h & 0x8000) << 16)
+}
+
+/// f32 to IEEE half, round to nearest even, overflow to infinity, any NaN to the quiet NaN 0x7e00
+/// (with the sign).
+#[inline]
+pub fn f32_to_f16(f: f32) -> u16 {
+    // F. Giesen's float_to_half_fast3_rtne: subnormal halves come from a float addition (which
+    // rounds to nearest even), normal ones from integer rounding of the mantissa
+    let b = f.to_bits();
+    let sign = (b >> 16) & 0x8000;
+    let x = b & 0x7fff_ffff;
+    let o = if x >= 0x4780_0000 {
+        if x > 0x7f80_0000 { 0x7e00 } else { 0x7c00 }
+    } else if x < 0x3880_0000 {
+        (f32::from_bits(x) + 0.5).to_bits() - 0x3f00_0000
+    } else {
+        let odd = (x >> 13) & 1;
+        (x.wrapping_add(((15u32).wrapping_sub(127) << 23).wrapping_add(0xfff)) + odd) >> 13
+    };
+    (o | sign) as u16
+}
+
+/// The conversions as they were first written (the reference the fast ones are tested against).
+#[cfg(test)]
+pub fn f16_to_f32_ref(h: u16) -> f32 {
     let s = ((h >> 15) as u32) << 31;
     let e = ((h >> 10) & 0x1f) as u32;
     let m = (h & 0x3ff) as u32;
@@ -347,8 +386,8 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// f32 to IEEE half, round to nearest even, overflow to infinity.
-pub fn f32_to_f16(f: f32) -> u16 {
+#[cfg(test)]
+pub fn f32_to_f16_ref(f: f32) -> u16 {
     let b = f.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
     let e = ((b >> 23) & 0xff) as i32;
@@ -501,10 +540,33 @@ pub enum Stop {
     Fault,
 }
 
+/// The registers a shader reads and writes as vectors: rf0..63, then r0..r5 (`R_ACC`), then
+/// the carry MULTOP leaves for UMUL24 (`R_RTOP`).
+#[derive(Clone, PartialEq, Eq)]
+#[repr(C)]
+pub struct Regs {
+    pub rf: [V; 64],
+    pub acc: [V; 6],
+    pub rtop: V,
+}
+
+pub const R_ACC: u16 = 64;
+pub const R_RTOP: u16 = 70;
+pub const NREGS: usize = 71;
+
+impl Regs {
+    /// The registers as one array of `NREGS` vectors.
+    pub fn as_slice(&mut self) -> &mut [V] {
+        // SAFETY: Regs is repr(C) and made only of V arrays: NREGS vectors without padding
+        unsafe { std::slice::from_raw_parts_mut(self as *mut Regs as *mut V, NREGS) }
+    }
+}
+
 #[derive(Clone)]
 pub struct Thread {
-    pub rf: Box<[V; 64]>,
-    pub acc: [V; 6],
+    /// the register file, accumulators and the MULTOP carry, together (the shader JIT's code
+    /// reads and writes them as one array: `Regs::as_slice`)
+    pub r: Box<Regs>,
     pub fa: u16,
     pub fb: u16,
     /// multisample flags (4 bits per lane); for VS/CS: 0xf on lanes holding work
@@ -514,7 +576,6 @@ pub struct Thread {
     pub unif: u32,
     pub unifa: u32,
     pub lr: u32,
-    pub rtop: V,
     /// lanes holding real work (vertices, invocations)
     pub valid: u16,
     pub tmu_cfg: Vec<u32>,
@@ -546,6 +607,10 @@ pub struct Thread {
     delayed_next: Vec<(u8, V)>,
     pub insns: u64,
     pub done: bool,
+    /// the shader JIT's arguments, inputs and outputs (kept to reuse their memory)
+    jit_args: Vec<u32>,
+    jit_in: Vec<V>,
+    jit_out: Vec<V>,
 }
 
 /// Lane-parallel evaluation of the common add-ALU ops without flag updates or output packing.
@@ -759,20 +824,20 @@ fn lanes_of(mask: u16) -> impl Iterator<Item = usize> { (0..LANES).filter(move |
 impl Thread {
     pub fn new(pc: u32, unif: u32, final_section: bool) -> Thread {
         Thread {
-            rf: Box::new([[0; LANES]; 64]), acc: [[0; LANES]; 6], fa: 0, fb: 0, msf: [0xf; LANES], revf: false,
-            pc, unif, unifa: 0, lr: 0, rtop: [0; LANES], valid: 0xffff, tmu_cfg: Vec::new(), tmu_req: TmuReq::default(),
+            r: Box::new(Regs { rf: [[0; LANES]; 64], acc: [[0; LANES]; 6], rtop: [0; LANES] }), fa: 0, fb: 0, msf: [0xf; LANES], revf: false,
+            pc, unif, unifa: 0, lr: 0, valid: 0xffff, tmu_cfg: Vec::new(), tmu_req: TmuReq::default(),
             tmu_out: Default::default(), last_tmu: (TmuKind::General, [0; 3], 0), vpm: Vec::new(), vpm_out_base: 0, xcd: [0; LANES], ycd: [0; LANES],
             fx: [0.0; LANES], fy: [0.0; LANES], tidx: 0, barrier_id: 0, final_section, prev_thrsw: false, end_in: None,
-            branch: None, delayed: Vec::new(), delayed_next: Vec::new(), insns: 0, done: false, start: (pc, unif),
+            branch: None, delayed: Vec::new(), delayed_next: Vec::new(), insns: 0, done: false, start: (pc, unif), jit_args: Vec::new(), jit_in: Vec::new(), jit_out: Vec::new(),
         }
     }
 
     /// Start a new invocation reusing this thread's storage (the register file keeps stale
     /// values, as on the hardware).
     pub fn reset(&mut self, pc: u32, unif: u32, final_section: bool) {
-        self.acc = [[0; LANES]; 6];
+        self.r.acc = [[0; LANES]; 6];
         self.fa = 0; self.fb = 0; self.msf = [0xf; LANES]; self.revf = false;
-        self.pc = pc; self.unif = unif; self.unifa = 0; self.lr = 0; self.rtop = [0; LANES]; self.valid = 0xffff;
+        self.pc = pc; self.unif = unif; self.unifa = 0; self.lr = 0; self.r.rtop = [0; LANES]; self.valid = 0xffff;
         self.tmu_cfg.clear(); self.tmu_req = TmuReq::default(); self.tmu_out.clear();
         self.vpm.clear(); self.vpm_out_base = 0;
         self.tidx = 0; self.barrier_id = 0; self.final_section = final_section; self.prev_thrsw = false; self.end_in = None;
@@ -809,9 +874,9 @@ impl Thread {
     #[inline(always)]
     fn read_mux(&self, mux: u8, i: &AluInst) -> V {
         match mux {
-            0..=5 => self.acc[mux as usize],
-            6 => self.rf[i.raddr_a as usize],
-            _ => if i.sig.small_imm_b { [SMALL_IMM.get(i.raddr_b as usize).copied().unwrap_or(0); LANES] } else { self.rf[i.raddr_b as usize] },
+            0..=5 => self.r.acc[mux as usize],
+            6 => self.r.rf[i.raddr_a as usize],
+            _ => if i.sig.small_imm_b { [SMALL_IMM.get(i.raddr_b as usize).copied().unwrap_or(0); LANES] } else { self.r.rf[i.raddr_b as usize] },
         }
     }
 
@@ -827,15 +892,28 @@ impl Thread {
     }
 
     fn run_inner(&mut self, code: &mut crate::Code, env: &mut dyn Env, budget: u64) -> Stop {
+        self.run_with(code, env, budget, crate::jit::enabled())
+    }
+
+    /// `run` without the progress count, with the JIT or without it.
+    pub(crate) fn run_with(&mut self, code: &mut crate::Code, env: &mut dyn Env, budget: u64, jit: bool) -> Stop {
         let stop_at = self.insns + budget;
         let tracing = crate::TRACE.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let jit = jit && !tracing;
         while !self.done {
             if self.insns >= stop_at { return Stop::Budget; }
+            // a compiled block from here, where nothing is pending (branch or thread-end delay
+            // slots, delayed writes)
+            if jit && self.branch.is_none() && self.end_in.is_none() && self.delayed.is_empty() && self.delayed_next.is_empty() {
+                if let Some(b) = code.block(self.pc, env) {
+                    if self.insns + b.len as u64 <= stop_at && self.run_block(b, env) { continue; }
+                }
+            }
             let k = code.slot(self.pc, env);
             let (inst, pre) = code.get(k);
             self.insns += 1;
             if self.insns & 0xf_ffff == 0 { crate::progress(); }
-            let snap = if tracing { Some((self.rf.clone(), self.acc)) } else { None };
+            let snap = if tracing { Some((self.r.rf.clone(), self.r.acc)) } else { None };
             let this_pc = self.pc;
             self.pc = self.pc.wrapping_add(8);
             let mut barrier = false;
@@ -854,7 +932,7 @@ impl Thread {
             } }
             // delayed accumulator writes land at the end of the instruction they are due in
             if !self.delayed.is_empty() {
-                for &(a, v) in &self.delayed { self.acc[a as usize] = v; }
+                for &(a, v) in &self.delayed { self.r.acc[a as usize] = v; }
                 self.delayed.clear();
             }
             if !self.delayed_next.is_empty() { std::mem::swap(&mut self.delayed, &mut self.delayed_next); }
@@ -877,14 +955,165 @@ impl Thread {
             if let Some((rf, acc)) = snap {
                 crate::TRACE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 let mut ch = String::new();
-                for k in 0..64 { if rf[k][0] != self.rf[k][0] { ch += &format!(" rf{k}={:#x}({})", self.rf[k][0], f32::from_bits(self.rf[k][0])); } }
-                for k in 0..6 { if acc[k][0] != self.acc[k][0] { ch += &format!(" r{k}={:#x}({})", self.acc[k][0], f32::from_bits(self.acc[k][0])); } }
+                for k in 0..64 { if rf[k][0] != self.r.rf[k][0] { ch += &format!(" rf{k}={:#x}({})", self.r.rf[k][0], f32::from_bits(self.r.rf[k][0])); } }
+                for k in 0..6 { if acc[k][0] != self.r.acc[k][0] { ch += &format!(" r{k}={:#x}({})", self.r.acc[k][0], f32::from_bits(self.r.acc[k][0])); } }
                 let d = match *inst { Inst::Alu(i) => format!("{:?}/{:?} a{}b{} ra{} rb{} {:?}{:?} sig{}", i.add.op, i.mul.op, i.add.a, i.add.b, i.raddr_a, i.raddr_b, i.mul.a, i.mul.b, i.sig.ldunif as u8), x => format!("{x:?}") };
                 eprintln!("\rqpu {this_pc:#x} {d} fa={:#x} |{ch}\r", self.fa);
             }
             if barrier { return Stop::Barrier; }
         }
         Stop::Done
+    }
+
+    // (for `jit_check`)
+    pub(crate) fn prev_thrsw_dbg(&self) -> bool { self.prev_thrsw }
+    pub(crate) fn set_prev_thrsw_dbg(&mut self, v: bool) { self.prev_thrsw = v; }
+    pub(crate) fn end_in_dbg(&self) -> Option<u8> { self.end_in }
+    pub(crate) fn delayed_dbg(&self) -> (Vec<(u8, V)>, Vec<(u8, V)>) { (self.delayed.clone(), self.delayed_next.clone()) }
+
+    /// Run compiled block `b` from the current instruction (see `jit`): false if it cannot run
+    /// now (fewer TMU results queued than it reads), then nothing changed.
+    pub(crate) fn run_block(&mut self, b: &crate::jit::Blk, env: &mut dyn Env) -> bool {
+        self.run_block_with(b, env, false)
+    }
+
+    /// As `run_block`; `eval` runs the block's IR instead of its code (tests).
+    pub(crate) fn run_block_with(&mut self, b: &crate::jit::Blk, env: &mut dyn Env, eval: bool) -> bool {
+        use crate::jit::{Act, InKind};
+        if self.tmu_out.len() < b.ntmu { crate::jit::count(b.len, true); return false; }
+        crate::jit::count(b.len, false);
+        if crate::jit::stats_on() { crate::jit::count_stop(b); }
+        let blk = &b.code.block;
+        let mut args = std::mem::take(&mut self.jit_args);
+        let mut ins = std::mem::take(&mut self.jit_in);
+        let mut outs = std::mem::take(&mut self.jit_out);
+        // (the vectors only grow: every slot a block reads is filled, every output written)
+        let unif0 = self.unif;
+        let na = crate::jit::ARG_UNIF as usize + b.nunif as usize;
+        if args.len() < na { args.resize(na, 0); }
+        args[..3].copy_from_slice(&[self.tidx, self.lr, self.barrier_id]);
+        for k in 0..b.nunif as usize { args[3 + k] = env.read32(unif0.wrapping_add(4 * k as u32)); }
+        let ni = (blk.ninputs as usize).max(b.nin as usize);
+        if ins.len() < ni { ins.resize(ni, [0; LANES]); }
+        if b.coords {
+            ins[0] = self.fx.map(f32::to_bits);
+            ins[1] = self.fy.map(f32::to_bits);
+            ins[2] = self.xcd.map(|v| v as u32);
+            ins[3] = self.ycd.map(|v| v as u32);
+        }
+        let mut at = crate::jit::IN_DYN as usize;
+        for k in &b.ins {
+            match k {
+                InKind::Vary => { let (v, c) = env.ldvary(self); ins[at] = v; ins[at + 1] = c; at += 2; }
+                InKind::Tmu => { ins[at] = self.tmu_out.pop_front().unwrap_or([0; LANES]); at += 1; }
+            }
+        }
+        if outs.len() < blk.nouts as usize { outs.resize(blk.nouts as usize, [0; LANES]); }
+        let mut flags = [self.fa as u32, self.fb as u32, 0];
+        if eval {
+            simd_jit::eval(blk, self.r.as_slice(), &mut flags, &args, &ins, &mut outs);
+        } else {
+            b.code.run(self.r.as_slice(), &mut flags, &args, &ins, &mut outs);
+        }
+        self.fa = flags[0] as u16;
+        self.fb = flags[1] as u16;
+        // the writes left to the interpreter's code, in order
+        let mut barrier = false;
+        for a in &b.acts {
+            match *a {
+                Act::Magic { waddr, pack, v, mask, unif } => {
+                    self.unif = unif0.wrapping_add(4 * unif as u32);
+                    let m = mask.map_or(0xffff, |k| crate::jit::mask_bits(&outs[k as usize]));
+                    let val = outs[v as usize];
+                    self.write_reg(waddr, true, &val, m, pack, env, &mut barrier);
+                }
+                Act::CfgPush { unif } => {
+                    self.unif = unif0.wrapping_add(4 * unif as u32);
+                    let u = self.next_uniform(env);
+                    self.tmu_cfg.push(u);
+                }
+                Act::Vpm { addr, val, mask } => {
+                    let m = mask.map_or(0xffff, |k| crate::jit::mask_bits(&outs[k as usize]));
+                    let (x, y) = (outs[addr as usize], outs[val as usize]);
+                    for l in 0..LANES {
+                        if m & (1 << l) != 0 {
+                            let row = self.vpm_out_base + x[l] as usize;
+                            if row < VPM_MAX_ROWS {
+                                if self.vpm.len() <= row { self.vpm.resize(row + 1, [0; LANES]); }
+                                self.vpm[row][l] = y[l];
+                            }
+                        }
+                    }
+                }
+                Act::Delayed { acc, v } => self.delayed.push((acc, outs[v as usize])),
+            }
+        }
+        self.unif = unif0.wrapping_add(4 * b.nunif as u32);
+        self.pc = self.pc.wrapping_add(8 * b.len);
+        let before = self.insns;
+        self.insns += b.len as u64;
+        if before >> 20 != self.insns >> 20 { crate::progress(); }
+        // the branch the block ended with, decided on flag A as it was at the branch
+        if let Some(crate::jit::Branch { at, br, target, unif }) = b.branch {
+            let bpc = self.pc.wrapping_sub(8 * (b.len - at));
+            if self.branch_taken(&br, flags[2] as u16) {
+                let reg = target.map_or(0, |k| outs[k as usize][0]);
+                // the stream reload, as `branch_inst` works it out (with the link register as it
+                // was), lands with the jump
+                if br.ub {
+                    let k = unif.unwrap_or(0) as u32;
+                    self.unif = match br.bdu {
+                        0 => args[(crate::jit::ARG_UNIF as u32 + k) as usize],
+                        1 => unif0.wrapping_add(4 * (k + 1)).wrapping_add(args[(crate::jit::ARG_UNIF as u32 + k) as usize]),
+                        2 => self.lr,
+                        _ => reg,
+                    };
+                }
+                self.pc = match br.bdi {
+                    0 => br.offset,
+                    1 => bpc.wrapping_add(32).wrapping_add(br.offset),
+                    2 => self.lr,
+                    _ => reg,
+                };
+                self.lr = bpc.wrapping_add(32);
+            }
+        }
+        // thread switch bookkeeping, as the run loop does it at the end of each instruction (the
+        // block starts with none pending, and ends by the switch's second delay slot)
+        match b.thrsw {
+            None => self.prev_thrsw = false,
+            Some(p) => {
+                let prev = p == 0 && self.prev_thrsw;
+                if prev { self.final_section = true; } else if self.final_section { self.end_in = Some(2); }
+                for _ in p + 1..b.len {
+                    if let Some(n) = self.end_in { if n <= 1 { self.done = true; } else { self.end_in = Some(n - 1); } }
+                }
+                self.prev_thrsw = p + 1 == b.len;
+            }
+        }
+        self.jit_args = args;
+        self.jit_in = ins;
+        self.jit_out = outs;
+        true
+    }
+
+    /// Whether branch `b` is taken with flag A `fa`.
+    fn branch_taken(&self, b: &BranchInst, fa: u16) -> bool {
+        let consider: u16 = match b.msfign {
+            1 => self.msf_mask(),
+            2 => { let msf = self.msf_mask(); let mut q = 0u16; for k in 0..4 { if msf & (0xf << (4 * k)) != 0 { q |= 0xf << (4 * k); } } q }
+            _ => 0xffff,
+        };
+        let (a, na) = (fa & consider, !fa & consider);
+        match b.cond {
+            BrCond::Always => true,
+            BrCond::A0 => fa & 1 != 0,
+            BrCond::Na0 => fa & 1 == 0,
+            BrCond::AllA => na == 0,
+            BrCond::AnyNa => na != 0,
+            BrCond::AnyA => a != 0,
+            BrCond::AllNa => a == 0,
+        }
     }
 
     fn branch_inst(&mut self, b: &BranchInst, pc: u32, env: &mut dyn Env) {
@@ -910,7 +1139,7 @@ impl Thread {
                 0 => Some(self.next_uniform(env)),
                 1 => { let off = self.next_uniform(env); Some(self.unif.wrapping_add(off)) }
                 2 => Some(self.lr),
-                _ => Some(self.rf[b.raddr_a as usize][0]),
+                _ => Some(self.r.rf[b.raddr_a as usize][0]),
             }
         } else { None };
         if !taken { return; }
@@ -918,7 +1147,7 @@ impl Thread {
             0 => b.offset,
             1 => pc.wrapping_add(32).wrapping_add(b.offset),
             2 => self.lr,
-            _ => self.rf[b.raddr_a as usize][0],
+            _ => self.r.rf[b.raddr_a as usize][0],
         };
         self.lr = pc.wrapping_add(32);
         // three delay slots: the jump happens at the end of the third instruction after this one
@@ -939,7 +1168,7 @@ impl Thread {
         let mut m_a = if nm >= 1 { self.read_mux(mul.a, i) } else { [0; LANES] };
         let mut m_b = if nm >= 2 { self.read_mux(mul.b, i) } else { [0; LANES] };
         if i.sig.rotate {
-            let n = (if i.sig.small_imm_b { SMALL_IMM.get(i.raddr_b as usize).copied().unwrap_or(0) } else { self.acc[5][0] }) as usize & 15;
+            let n = (if i.sig.small_imm_b { SMALL_IMM.get(i.raddr_b as usize).copied().unwrap_or(0) } else { self.r.acc[5][0] }) as usize & 15;
             let rot = |v: &V| { let mut o = [0; LANES]; for l in 0..LANES { o[l] = v[(l + LANES - n) % LANES]; } o };
             m_a = rot(&m_a);
             m_b = rot(&m_b);
@@ -1090,9 +1319,9 @@ impl Thread {
             let res = match mul.op {
                 MulOp::Add => { let (r, o) = x.overflowing_add(y); c = o; r }
                 MulOp::Sub => { let (r, o) = x.overflowing_sub(y); c = o; r }
-                MulOp::Umul24 => { let r = (x & 0xff_ffff).wrapping_mul(y & 0xff_ffff).wrapping_add(self.rtop[l]); self.rtop[l] = 0; r }
+                MulOp::Umul24 => { let r = (x & 0xff_ffff).wrapping_mul(y & 0xff_ffff).wrapping_add(self.r.rtop[l]); self.r.rtop[l] = 0; r }
                 MulOp::Smul24 => ((((x << 8) as i32) >> 8) as i64 * ((((y << 8) as i32) >> 8) as i64)) as u32,
-                MulOp::Multop => { self.rtop[l] = ((x >> 24).wrapping_mul(y & 0xff_ffff).wrapping_add((x & 0xff_ffff).wrapping_mul(y >> 24))) << 24; 0 }
+                MulOp::Multop => { self.r.rtop[l] = ((x >> 24).wrapping_mul(y & 0xff_ffff).wrapping_add((x & 0xff_ffff).wrapping_mul(y >> 24))) << 24; 0 }
                 MulOp::Vfmul => {
                     let p = unpack_f16x2(x, mul.ua);
                     let h = |v: u32, s: u32| f16_to_f32((v >> s) as u16);
@@ -1129,12 +1358,12 @@ impl Thread {
     #[inline(always)]
     fn signals_before_writes(&mut self, i: &AluInst, env: &mut dyn Env, barrier: &mut bool) {
         let sig = i.sig;
-        if sig.ldunif { let u = self.next_uniform(env); self.acc[5] = [u; LANES]; }
+        if sig.ldunif { let u = self.next_uniform(env); self.r.acc[5] = [u; LANES]; }
         if sig.ldunifrf { let u = self.next_uniform(env); self.write_reg(i.sig_addr, i.sig_magic, &[u; LANES], 0xffff, Pack::None, env, barrier); }
         if sig.ldunifa || sig.ldunifarf {
             let u = env.read32(self.unifa);
             self.unifa = self.unifa.wrapping_add(4);
-            if sig.ldunifa { self.acc[5] = [u; LANES]; } else { self.write_reg(i.sig_addr, i.sig_magic, &[u; LANES], 0xffff, Pack::None, env, barrier); }
+            if sig.ldunifa { self.r.acc[5] = [u; LANES]; } else { self.write_reg(i.sig_addr, i.sig_magic, &[u; LANES], 0xffff, Pack::None, env, barrier); }
         }
         if sig.wrtmuc { let u = self.next_uniform(env); self.tmu_cfg.push(u); }
     }
@@ -1171,7 +1400,7 @@ impl Thread {
     /// An operand in place: a register, an accumulator or the small immediate (`imm`).
     #[inline(always)]
     fn src<'a>(&'a self, s: u8, imm: &'a V) -> &'a V {
-        if s < SRC_ACC { &self.rf[s as usize] } else if s < SRC_IMM { &self.acc[(s - SRC_ACC) as usize] } else { imm }
+        if s < SRC_ACC { &self.r.rf[s as usize] } else if s < SRC_IMM { &self.r.acc[(s - SRC_ACC) as usize] } else { imm }
     }
 
     /// Execute an instruction `Pre::new` marked fast: the same results as `alu`, in the same
@@ -1233,7 +1462,7 @@ impl Thread {
     /// A plain register or accumulator write (`Pre::dst`) of the lanes in `mask`.
     #[inline(always)]
     fn put(&mut self, d: u8, v: &V, mask: u16) {
-        let r = if d < SRC_ACC { &mut self.rf[d as usize] } else { &mut self.acc[(d - SRC_ACC) as usize] };
+        let r = if d < SRC_ACC { &mut self.r.rf[d as usize] } else { &mut self.r.acc[(d - SRC_ACC) as usize] };
         if mask == 0xffff { *r = *v; } else { for l in 0..LANES { if mask & (1 << l) != 0 { r[l] = v[l]; } } }
     }
 
@@ -1251,22 +1480,22 @@ impl Thread {
             }
         };
         if !magic && pack == Pack::None {
-            let r = &mut self.rf[waddr as usize];
+            let r = &mut self.r.rf[waddr as usize];
             if mask == 0xffff { *r = *v; } else { for l in 0..LANES { if mask & (1 << l) != 0 { r[l] = v[l]; } } }
             return;
         }
         if !magic {
-            let r = &mut self.rf[waddr as usize];
+            let r = &mut self.r.rf[waddr as usize];
             for l in lanes_of(mask) { r[l] = packed(r[l], v[l]); }
             return;
         }
         if waddr <= 5 && pack == Pack::None {
-            let r = &mut self.acc[waddr as usize];
+            let r = &mut self.r.acc[waddr as usize];
             if mask == 0xffff { *r = *v; } else { for l in 0..LANES { if mask & (1 << l) != 0 { r[l] = v[l]; } } }
             return;
         }
         match waddr {
-            0..=5 => { let r = &mut self.acc[waddr as usize]; for l in lanes_of(mask) { r[l] = packed(r[l], v[l]); } }
+            0..=5 => { let r = &mut self.r.acc[waddr as usize]; for l in lanes_of(mask) { r[l] = packed(r[l], v[l]); } }
             6 => {}
             7 | 8 => {
                 let cfg = if waddr == 8 { Some(self.next_uniform(env)) } else { None };
@@ -1311,7 +1540,7 @@ impl Thread {
             37 => self.tmu_req.b = Some(*v),
             38 => self.tmu_req.dref = Some(*v),
             39 => self.tmu_req.off = Some(*v),
-            55 => { let x = v[(mask.trailing_zeros() as usize).min(15)]; self.acc[5] = [x; LANES]; }
+            55 => { let x = v[(mask.trailing_zeros() as usize).min(15)]; self.r.acc[5] = [x; LANES]; }
             _ => crate::log_once(&format!("v3d: write to unmodelled magic register {waddr}")),
         }
     }
@@ -1330,6 +1559,20 @@ mod tests {
         }
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(f32_to_f16(70000.0), 0x7c00);
+    }
+
+    /// The fast half conversions give the same bits as the reference ones: every half, and
+    /// every single (a sample of them in debug builds).
+    #[test]
+    fn half_conversions_exact() {
+        for h in 0..=u16::MAX { assert_eq!(f16_to_f32(h).to_bits(), f16_to_f32_ref(h).to_bits(), "{h:#x}"); }
+        let step = if cfg!(debug_assertions) { 997 } else { 1 };
+        let mut b = 0u64;
+        while b <= u32::MAX as u64 {
+            let f = f32::from_bits(b as u32);
+            assert_eq!(f32_to_f16(f), f32_to_f16_ref(f), "{b:#x}");
+            b += step;
+        }
     }
 
     #[test]
@@ -1376,11 +1619,11 @@ mod tests {
             if pre.flags { flagged += 1; }
             let mut t = Thread::new(0x1000, 0x2000, false);
             let val = |r: u64| -> u32 { match r % 4 { 0 => SPECIAL[(r >> 8) as usize % SPECIAL.len()], 1 => (r >> 16) as u32 & 0x3f, _ => (r >> 20) as u32 } };
-            for k in 0..64 { for l in 0..LANES { t.rf[k][l] = val(rnd()); } }
-            for k in 0..6 { for l in 0..LANES { t.acc[k][l] = val(rnd()); } }
+            for k in 0..64 { for l in 0..LANES { t.r.rf[k][l] = val(rnd()); } }
+            for k in 0..6 { for l in 0..LANES { t.r.acc[k][l] = val(rnd()); } }
             if matches!(i.add.op, AddOp::Stvpmv | AddOp::Stvpmd | AddOp::Stvpmp) {
                 // VPM row addresses within reach (the VPM grows to the rows written)
-                for r in t.rf.iter_mut().chain(t.acc.iter_mut()) { for x in r.iter_mut() { *x &= 15; } }
+                for r in t.r.rf.iter_mut().chain(t.r.acc.iter_mut()) { for x in r.iter_mut() { *x &= 15; } }
             }
             t.fa = rnd() as u16; t.fb = rnd() as u16;
             t.vpm = (0..8).map(|_| { let mut r = [0; LANES]; for l in 0..LANES { r[l] = rnd() as u32; } r }).collect();
@@ -1395,10 +1638,10 @@ mod tests {
             assert_eq!(b1, b2, "barrier {what}");
             assert_eq!((t.fa, t.fb), (u.fa, u.fb), "flags {what}");
             // bit for bit, NaNs included (float results' NaNs are canonical: `qnan`)
-            let regs_same = t.rf == u.rf && t.acc == u.acc;
+            let regs_same = t.r.rf == u.r.rf && t.r.acc == u.r.acc;
             if !regs_same {
-                for k in 0..64 { if t.rf[k] != u.rf[k] { eprintln!("rf{k}: fast {:x?}\n      general {:x?}", t.rf[k], u.rf[k]); } }
-                for k in 0..6 { if t.acc[k] != u.acc[k] { eprintln!("r{k}: fast {:x?}\n      general {:x?}", t.acc[k], u.acc[k]); } }
+                for k in 0..64 { if t.r.rf[k] != u.r.rf[k] { eprintln!("rf{k}: fast {:x?}\n      general {:x?}", t.r.rf[k], u.r.rf[k]); } }
+                for k in 0..6 { if t.r.acc[k] != u.r.acc[k] { eprintln!("r{k}: fast {:x?}\n      general {:x?}", t.r.acc[k], u.r.acc[k]); } }
                 panic!("registers {what}");
             }
             assert_eq!((t.unif, t.unifa, &t.tmu_cfg, t.vpm == u.vpm, &t.tmu_out), (u.unif, u.unifa, &u.tmu_cfg, true, &u.tmu_out), "state {what}");
@@ -1430,8 +1673,8 @@ mod tests {
         let mut code = crate::Code::default();
         let mut t = Thread::new(0, 0, true);
         t.run(&mut code, &mut env, 100);
-        assert_eq!([t.acc[0][0], t.acc[1][0], t.acc[2][0]], [1, 2, 3], "all three delay slots run");
-        assert_eq!(t.acc[3][0], 0, "the instructions between the slots and the target are skipped");
-        assert_eq!(t.acc[4][0], 5, "execution continues at the target");
+        assert_eq!([t.r.acc[0][0], t.r.acc[1][0], t.r.acc[2][0]], [1, 2, 3], "all three delay slots run");
+        assert_eq!(t.r.acc[3][0], 0, "the instructions between the slots and the target are skipped");
+        assert_eq!(t.r.acc[4][0], 5, "execution continues at the target");
     }
 }
