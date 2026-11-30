@@ -16,8 +16,9 @@
 //! comparisons and selections of `ir::binary` where NEON differs. What NEON has no instruction
 //! for (`exp2`, `log2`, registered functions) calls `helper` four lanes at a time.
 //!
-//! Code goes into an arena of memory mapped for it (on macOS with MAP_JIT, written with this
-//! thread's write protection off), never freed: blocks are cached by their front ends.
+//! Code goes into an arena of 4 MiB chunks of memory mapped for it (on macOS with MAP_JIT,
+//! written with this thread's write protection off). A chunk is unmapped when the last block in
+//! it is dropped (front ends cache blocks, and start their caches again now and then).
 #![allow(unsafe_code)]
 
 use crate::ir::*;
@@ -26,6 +27,8 @@ use crate::ir::*;
 pub struct Func {
     entry: *const u8,
     pub bytes: usize,
+    /// the memory the code is in (unmapped after its last block)
+    _chunk: std::sync::Arc<Chunk>,
 }
 
 // SAFETY: the code is written once, before the value is made, and then only executed
@@ -37,8 +40,8 @@ type F = unsafe extern "C" fn(*mut u32, *mut u32, *const u32, *const u32, *mut u
 impl Func {
     pub fn new(b: &Block) -> Option<Func> {
         let words = compile(b)?;
-        let entry = arena_put(&words)?;
-        Some(Func { entry, bytes: words.len() * 4 })
+        let (entry, chunk) = arena_put(&words)?;
+        Some(Func { entry, bytes: words.len() * 4, _chunk: chunk })
     }
 
     /// # Safety
@@ -77,6 +80,7 @@ mod sys {
     use std::ffi::{c_int, c_void};
     extern "C" {
         pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         #[cfg(target_os = "macos")]
         pub fn pthread_jit_write_protect_np(enabled: c_int);
         #[cfg(target_os = "macos")]
@@ -92,22 +96,48 @@ mod sys {
     pub const PROT: c_int = 7;
 }
 
+/// A mapping for code, unmapped when the last block in it (and the arena, while it fills it)
+/// lets go of it.
+struct Chunk(*mut u8);
+
+// SAFETY: the mapping is only written under the arena's lock, before the blocks in it exist
+unsafe impl Send for Chunk {}
+unsafe impl Sync for Chunk {}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: a mapping of CHUNK bytes from `arena_put`, and no block's code in it is left
+        // (each holds the chunk)
+        unsafe { sys::munmap(self.0 as *mut _, CHUNK) };
+        MAPPED.fetch_sub(CHUNK, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Bytes mapped for code now.
+static MAPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes of memory mapped for code now (chunks with live blocks, and the one being filled).
+pub fn mapped() -> usize {
+    MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Arena {
+    chunk: Option<std::sync::Arc<Chunk>>,
     at: usize,
     left: usize,
 }
 
 const CHUNK: usize = 4 << 20;
 
-/// Copies code into executable memory; its address.
-fn arena_put(words: &[u32]) -> Option<*const u8> {
-    static ARENA: std::sync::Mutex<Arena> = std::sync::Mutex::new(Arena { at: 0, left: 0 });
+/// Copies code into executable memory; its address, and the chunk it is in.
+fn arena_put(words: &[u32]) -> Option<(*const u8, std::sync::Arc<Chunk>)> {
+    static ARENA: std::sync::Mutex<Arena> = std::sync::Mutex::new(Arena { chunk: None, at: 0, left: 0 });
     let bytes = (words.len() * 4).next_multiple_of(64);
     if bytes > CHUNK {
         return None;
     }
     let mut a = ARENA.lock().unwrap_or_else(|e| e.into_inner());
-    if a.left < bytes {
+    if a.left < bytes || a.chunk.is_none() {
         // SAFETY: an anonymous mapping the system places; failure is checked
         let p = unsafe { sys::mmap(std::ptr::null_mut(), CHUNK, sys::PROT, sys::FLAGS, -1, 0) };
         if p as isize == -1 || p.is_null() {
@@ -115,9 +145,13 @@ fn arena_put(words: &[u32]) -> Option<*const u8> {
             ONCE.call_once(|| eprintln!("[simd-jit] the system gives no memory for code; shaders are interpreted"));
             return None;
         }
+        MAPPED.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+        // (the old chunk stays mapped while blocks in it live)
+        a.chunk = Some(std::sync::Arc::new(Chunk(p as *mut u8)));
         a.at = p as usize;
         a.left = CHUNK;
     }
+    let chunk = a.chunk.clone()?;
     let p = a.at as *mut u8;
     a.at += bytes;
     a.left -= bytes;
@@ -136,7 +170,7 @@ fn arena_put(words: &[u32]) -> Option<*const u8> {
         #[cfg(target_os = "linux")]
         sys::__clear_cache(p as *mut _, p.add(bytes) as *mut _);
     }
-    Some(p)
+    Some((p, chunk))
 }
 
 // ---------------------------------------------------------------------------- encoding

@@ -47,6 +47,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcm2837"
+version = "0.1.0"
+dependencies = [
+ "arm-a64",
+ "bcm2711",
+ "emu-core",
+ "miniz_oxide",
+ "peripherals",
+ "rust_h264",
+ "sbc-net",
+ "vc4-3d",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -204,6 +218,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
+
+[[package]]
 name = "ruzstd"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -217,6 +237,7 @@ dependencies = [
  "arm-a32",
  "arm-a64",
  "bcm2711",
+ "bcm2837",
  "emu-core",
  "esp-soc",
  "esp32s31",
@@ -239,6 +260,7 @@ dependencies = [
  "arm-a32",
  "arm-a64",
  "bcm2711",
+ "bcm2837",
  "emu-core",
  "esp-soc",
  "esp32s31",
@@ -255,6 +277,7 @@ dependencies = [
  "tegra210",
  "tegra234",
  "v3d",
+ "vc4-3d",
 ]
 
 [[package]]
@@ -263,6 +286,7 @@ version = "0.1.0"
 dependencies = [
  "allwinner-h3",
  "bcm2711",
+ "bcm2837",
  "emu-core",
  "esp-soc",
  "esp32s31",
@@ -316,10 +340,19 @@ dependencies = [
  "maxwell",
  "maxwell-tex",
  "peripherals",
+ "sbc-net",
 ]
 
 [[package]]
 name = "v3d"
+version = "0.1.0"
+dependencies = [
+ "emu-core",
+ "simd-jit",
+]
+
+[[package]]
+name = "vc4-3d"
 version = "0.1.0"
 dependencies = [
  "emu-core",

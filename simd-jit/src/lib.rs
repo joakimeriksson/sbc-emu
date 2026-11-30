@@ -1,5 +1,5 @@
-//! A JIT for 16-lane SIMD shader processors: the VideoCore IV's QPUs (`vc4-3d`) and V3D 4.2's
-//! (`v3d`). A front end lowers a run of a shader's instructions, exactly as its interpreter
+//! A JIT for 16-lane SIMD shader processors: the VideoCore IV's QPUs (`vc4-3d`), and meant for
+//! V3D 4.2's (`v3d`, whose front end is not on this branch). A front end lowers a run of a shader's instructions, exactly as its interpreter
 //! runs them, to a block of IR (`Builder`): 16-lane vectors of 32-bit words and lane masks. The
 //! block becomes code here: AArch64 with NEON natively on 64-bit ARM (macOS, Linux), WebAssembly
 //! with 128-bit SIMD in the browser (compiled by the page, as the CPU JIT's blocks are). `eval`
@@ -103,6 +103,15 @@ fn helper_apply(code: u32, x: u32, y: u32) -> u32 {
 
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of host memory mapped for native code now: the chunks that hold live blocks' code
+/// (0 without a native backend).
+pub fn code_mapped() -> usize {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    return a64::mapped();
+    #[allow(unreachable_code)]
+    0
+}
 
 /// Blocks compiled so far (all front ends), and blocks the backend could not compile (they run
 /// `eval`).
