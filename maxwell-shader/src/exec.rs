@@ -835,11 +835,18 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             });
             l.putp(pd, m, r);
         }
-        Op::Match { d, a, wide } => {
+        Op::Match { d, a, wide, all, pd } => {
             let lo = l.gpr[a as usize];
             let hi = if wide { l.gpr[reg2(a) as usize] } else { [0; N] };
-            let r = std::array::from_fn(|i| m & mask::<N>(|j| lo[j] == lo[i] && hi[j] == hi[i]));
-            l.put(d, m, r);
+            let r: [u32; N] = std::array::from_fn(|i| m & mask::<N>(|j| lo[j] == lo[i] && hi[j] == hi[i]));
+            if all {
+                // the same value in every running lane: then each lane's group is all of them
+                let same = lanes(m).all(|i| r[i] == m);
+                l.put(d, m, [if same { m } else { 0 }; N]);
+                l.putp(pd, m, if same { !0 } else { 0 });
+            } else {
+                l.put(d, m, r);
+            }
         }
         Op::Redux { d, a, op, signed } => {
             let v = l.gpr[a as usize];
@@ -2663,22 +2670,30 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
                 }
             }
         }
-        Op::CasS { d, a, off, b, c, wide } => {
+        Op::CasS { d, a, off, b, c, wide, old } => {
             let ty = if wide { AtomTy::U64 } else { AtomTy::U32 };
             let n = ty.bytes();
             for i in lanes(m) {
                 let at = near(l, a, off, i) as usize;
                 let (expect, new) = (operand(l, b, ty, i), operand(l, c, ty, i));
                 let mut stored = false;
+                let mut buf = [0; 8];
                 if let Some(s) = at.checked_add(n).and_then(|e| h.shared().get_mut(at..e)) {
-                    let mut buf = [0; 8];
                     buf[..n].copy_from_slice(s);
                     if u64::from_le_bytes(buf) == expect && quiet >> i & 1 == 0 {
                         s.copy_from_slice(&new.to_le_bytes()[..n]);
                         stored = true;
                     }
                 }
-                l.put1(d, i, stored as u32);
+                if old {
+                    let was = u64::from_le_bytes(buf);
+                    l.put1(d, i, was as u32);
+                    if wide {
+                        l.put1(reg2(d), i, (was >> 32) as u32);
+                    }
+                } else {
+                    l.put1(d, i, stored as u32);
+                }
             }
         }
         Op::AtomS { d, a, b, off, op, ty } => {

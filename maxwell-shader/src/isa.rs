@@ -503,7 +503,9 @@ pub enum Op {
     /// SM70 PLOP3 with a table that is no chain of two operations: pd = lut[a, b, c].
     PLop3 { pd: u8, a: Pred, b: Pred, c: Pred, lut: u8 },
     /// SM70 MATCH.ANY: the running lanes whose a (`wide`: a register pair) equals this lane's.
-    Match { d: Reg, a: Reg, wide: bool },
+    /// MATCH.ALL (`all`): the running lanes where all of them hold the same a, else 0; `pd`
+    /// is set where they do.
+    Match { d: Reg, a: Reg, wide: bool, all: bool, pd: u8 },
 
     S2R { d: Reg, sys: u8 },
     Vote { d: Reg, pd: u8, p: Pred, op: VoteOp },
@@ -527,8 +529,9 @@ pub enum Op {
     StGen { r: Reg, a: Reg, off: i32, ty: MemTy, wide: bool },
     AtomGen { d: Reg, a: Reg, b: Reg, off: i32, op: AtomOp, ty: AtomTy, wide: bool },
     /// SM70 ATOMS.CAST.SPIN: where shared `[a + off]` holds b, c is stored; d is 1 where it
-    /// was, else 0. `wide`: b, c and the memory are register pairs and 64 bits.
-    CasS { d: Reg, a: Reg, off: i32, b: Reg, c: Reg, wide: bool },
+    /// was, else 0. ATOMS.CAS (`old`): the same store, d gets the value that was there (a pair
+    /// where `wide`). `wide`: b, c and the memory are register pairs and 64 bits.
+    CasS { d: Reg, a: Reg, off: i32, b: Reg, c: Reg, wide: bool, old: bool },
     /// SM80 HMMA/IMMA/DMMA: D = A x B + C for the warp's fragments (PTX's mma.sync layouts):
     /// M x N = 16 x 8 (8 x 8 for F64) and K = `k`; `f32`: F32 accumulators (else F16, for
     /// HMMA); `sat`: IMMA's saturation. The 32 lanes must all run.

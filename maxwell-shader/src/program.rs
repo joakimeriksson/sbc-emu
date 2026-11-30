@@ -385,7 +385,7 @@ fn highest_reg(op: &Op) -> u32 {
         | Op::Bfe { d, .. }
         | Op::Bfi { d, .. }
         | Op::Sgxt { d, .. }
-        | Op::CasS { d, .. }
+        | Op::CasS { d, old: false, .. }
         | Op::Match { d, .. }
         | Op::B2r { d, .. }
         | Op::Redux { d, .. }
@@ -406,6 +406,7 @@ fn highest_reg(op: &Op) -> u32 {
         Op::DAdd { d, .. } | Op::DMul { d, .. } | Op::Dfma { d, .. } | Op::DMnMx { d, .. } => {
             (d, 2)
         }
+        Op::CasS { d, wide, old: true, .. } => (d, if wide { 2 } else { 1 }),
         Op::Mma { d, input, f32, .. } => (d, if f32 || input == MmaIn::F64 || matches!(input, MmaIn::I8 { .. }) { 4 } else { 2 }),
         Op::Ldsm { d, count, .. } => (d, count as u32),
         Op::F2F { d, to, .. } | Op::I2F { d, to, .. } => (d, if to == 8 { 2 } else { 1 }),

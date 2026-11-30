@@ -462,6 +462,62 @@ fn lepc_gives_the_code_address() {
     assert_eq!((l.gpr[16][0], l.gpr[17][0]), (0x0173_cf00, 2));
 }
 
+/// ATOMS.CAS returns the old value (ATOMS.CAST.SPIN, the same opcode with bits 87..88 = 3,
+/// whether it stored), and shared atomics scale their address register (.X4). Words from
+/// ptxas for sm_87 (`atom.shared.cas.b32/.b64`, `atom.shared.add.u32` on `sh + 4 * tid`).
+#[test]
+fn shared_compare_and_swap_returns_the_old_value() {
+    let mut gpu = Gpu { shared: vec![0; 256], ..Default::default() };
+    for i in 0..4 {
+        gpu.shared[4 * i..4 * i + 4].copy_from_slice(&(10 + i as u32).to_le_bytes());
+    }
+    // ATOMS.CAS R3, [R15.X4], R16, R17: lanes 0..3, word i; stores 99 where it holds 11
+    let (_, l) = exec(&[0x001e280000004011_000000100f03738d], 0xf, &mut gpu, |l| {
+        l.gpr[15] = std::array::from_fn(|i| i as u32);
+        l.gpr[16] = [11; 32];
+        l.gpr[17] = [99; 32];
+    });
+    assert_eq!(&l.gpr[3][..4], &[10, 11, 12, 13]);
+    assert_eq!((gpu.shared_word(0), gpu.shared_word(4), gpu.shared_word(8)), (10, 99, 12));
+    // ATOMS.CAS.64 R6, [R15.X4], R4, R6: lane 0 at byte 0x20 (R15 = 8)
+    gpu.shared[0x20..0x28].copy_from_slice(&0x1_0000_0005u64.to_le_bytes());
+    let (_, l) = exec(&[0x000f260000004406_000000040f06738d], 1, &mut gpu, |l| {
+        l.gpr[15] = [8; 32];
+        (l.gpr[4], l.gpr[5]) = ([5; 32], [1; 32]);
+        (l.gpr[6], l.gpr[7]) = ([7; 32], [2; 32]);
+    });
+    assert_eq!((l.gpr[6][0], l.gpr[7][0]), (5, 1));
+    assert_eq!(u64::from_le_bytes(gpu.shared[0x20..0x28].try_into().unwrap()), 0x2_0000_0007);
+    // ATOMS.ADD R7, [R15.X4], R0: lane i adds 1 to word i
+    let (_, l) = exec(&[0x001e280000004000_000000000f07738c], 0xf, &mut gpu, |l| {
+        l.gpr[15] = std::array::from_fn(|i| i as u32);
+        l.gpr[0] = [1; 32];
+    });
+    assert_eq!(&l.gpr[7][..4], &[10, 99, 12, 13]);
+    assert_eq!((gpu.shared_word(0), gpu.shared_word(12)), (11, 14));
+}
+
+/// MATCH.ALL (bit 79 clear): the mask of the running lanes where all hold the same value, and
+/// a predicate; MATCH.ANY (bit 79) the lanes equal to each. Words from ptxas for sm_87.
+#[test]
+fn match_all_and_any() {
+    // MATCH.ALL P0, R9, R17; MATCH.ANY R8, R16; MATCH.ALL.U64 PT, R11, R4
+    let code = [0x000e620000000000_00000000110973a1u128, 0x000eb000000e8000_00000000100873a1, 0x000ee200000e0200_00000000040b73a1];
+    let mask = 0x0000_ff0f;
+    for (same, pair_same) in [(true, false), (false, true)] {
+        let (_, l) = exec(&code, mask, &mut Gpu::default(), |l| {
+            l.gpr[17] = std::array::from_fn(|i| if same || i != 8 { 5 } else { 6 });
+            l.gpr[16] = std::array::from_fn(|i| i as u32 % 2);
+            l.gpr[4] = [3; 32];
+            l.gpr[5] = std::array::from_fn(|i| if pair_same || i != 3 { 0 } else { 1 });
+        });
+        assert_eq!(l.gpr[9][0], if same { mask } else { 0 });
+        assert_eq!(l.pred[0] & mask, if same { mask } else { 0 });
+        assert_eq!(l.gpr[11][0], if pair_same { mask } else { 0 });
+        assert_eq!((l.gpr[8][0], l.gpr[8][1]), (mask & 0x5555_5555, mask & 0xaaaa_aaaa));
+    }
+}
+
 /// The same LEPC code at two GPU addresses (another process, or the module loaded after other
 /// allocations): each gets its own address, also where the shader JIT runs it (its compiled
 /// code is cached by the instruction words).

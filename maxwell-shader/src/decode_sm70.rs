@@ -102,6 +102,19 @@ fn scratch() -> Reg {
     MAP.with(|m| m.get().scratch)
 }
 
+/// The address register (bits 24..32) of a shared-memory access, scaled by .X4, .X8 or .X16
+/// (bits 78..80) into the scratch register if it is: the register, and the operations to put
+/// it there.
+fn shared_address(w: W) -> (Reg, Vec<Op>) {
+    let a = w.reg(24);
+    let stride = w.f(78, 2);
+    if stride == 0 || a == RZ {
+        return (a, Vec::new());
+    }
+    let shift = [0, 2, 3, 4][stride as usize];
+    (scratch(), vec![Op::IScAdd { d: scratch(), a, b: Src::Reg(RZ), shift, neg_a: false, neg_b: false, cc: false }])
+}
+
 #[derive(Clone, Copy)]
 struct W(u128);
 
@@ -372,24 +385,39 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
                 Op::Atom { d, a, b: scratch(), off, op: AtomOp::Cas, ty, wide },
             ]);
         }
-        // ATOMS d, [a + off], b: shared memory (0xf8c: ATOMS.POPC.INC, each lane adding one)
+        // ATOMS d, [a + off], b: shared memory (0xf8c: ATOMS.POPC.INC, each lane adding one);
+        // the address register scaled as in LDS (ATOMS.ADD R7, [R15.X4], R0)
         0x38c | 0xf8c => {
-            let (d, a, off) = (w.reg(16), w.reg(24), w.sf(40, 24));
+            let (d, off) = (w.reg(16), w.sf(40, 24));
+            let (a, mut ops) = shared_address(w);
             if opcode == 0xf8c {
-                return Some(vec![Op::Mov { d: scratch(), b: Src::Imm(1), lanes: 15 }, Op::AtomS { d, a, b: scratch(), off, op: AtomOp::Add, ty: AtomTy::U32 }]);
+                // (the scaled address is in the first scratch register: the one past it takes the 1)
+                ops.extend([Op::Mov { d: scratch() + 1, b: Src::Imm(1), lanes: 15 }, Op::AtomS { d, a, b: scratch() + 1, off, op: AtomOp::Add, ty: AtomTy::U32 }]);
+                return Some(ops);
             }
             let op = [AtomOp::Add, AtomOp::Min, AtomOp::Max, AtomOp::Inc, AtomOp::Dec, AtomOp::And, AtomOp::Or, AtomOp::Xor, AtomOp::Exch]
                 [*[0, 1, 2, 3, 4, 5, 6, 7, 8].get(w.f(87, 4) as usize)?];
-            return one(Op::AtomS { d, a, b: w.reg(32), off, op, ty: atom_ty(w.f(73, 3))? });
+            ops.push(Op::AtomS { d, a, b: w.reg(32), off, op, ty: atom_ty(w.f(73, 3))? });
+            return Some(ops);
         }
-        // ATOMS.CAST.SPIN d, [a + off], b, c: compare and store; d says whether it stored
+        // ATOMS.CAS d, [a + off], b, c (bits 87..88 = 0): compare and store, d gets the old
+        // value; ATOMS.CAST.SPIN (3): d says whether it stored. The address register is scaled
+        // (.X4, .X8, .X16 in bits 78..80), as in LDS/STS.
         0x38d => {
             let wide = match w.f(73, 3) {
                 0 | 1 => false,
                 2 | 5 => true,
                 _ => return None,
             };
-            return one(Op::CasS { d: w.reg(16), a: w.reg(24), off: w.sf(40, 24), b: w.reg(32), c: w.reg(64), wide });
+            let old = match w.f(87, 2) {
+                0 => true,
+                3 => false,
+                _ => return None,
+            };
+            let (d, off, b, c) = (w.reg(16), w.sf(40, 24), w.reg(32), w.reg(64));
+            let (a, mut ops) = shared_address(w);
+            ops.push(Op::CasS { d, a, off, b, c, wide, old });
+            return Some(ops);
         }
         // REDUX d (uniform), a: the operation in bits 78..80, signed with bit 73
         0x3c4 => {
@@ -613,8 +641,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             let count = [1, 2, 4][*[0, 1, 2].get(w.f(72, 2) as usize)?];
             return one(Op::Ldsm { d: w.reg(16), a: w.reg(24), off: w.sf(40, 24), count, trans: w.b(78) });
         }
-        // MATCH.ANY d, a (.U64: a pair): the lanes holding the same value
-        0x3a1 => return one(Op::Match { d: w.reg(16), a: w.reg(24), wide: w.b(73) }),
+        // MATCH.ANY d, a (bit 79) and MATCH.ALL pd (bits 81..83), d, a (.U64: a pair)
+        0x3a1 => return one(Op::Match { d: w.reg(16), a: w.reg(24), wide: w.b(73), all: !w.b(79), pd: w.pdst(81) }),
         0x321 => {
             return one(Op::Ald {
                 d: w.reg(16),
