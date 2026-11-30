@@ -774,6 +774,8 @@ fn lower_op(l: &mut Lower, inst: &Inst) -> Option<()> {
                 Mufu::Lg2 => l.un(Un::Lg2, x),
                 Mufu::Rcp64h => l.un(Un::Rcp64h, x),
                 Mufu::Rsq64h => l.un(Un::Rsq64h, x),
+                // (left to the interpreter)
+                Mufu::Tanh => return None,
             };
             let v = if matches!(op, Mufu::Rcp64h | Mufu::Rsq64h) { v } else { l.un(Un::Canon, v) };
             let v = if sat { l.un(Un::Sat, v) } else { v };

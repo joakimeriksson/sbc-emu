@@ -313,7 +313,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
             // diverged; warps here run converged at such points (around warp-wide shuffles).
             // (and on a uniform register's lanes, BRA.DIV URn: taken as converged too)
             match w.f(32, 2) {
-                0 => {}
+                // BRA.U (bit 32 alone): a branch the warp takes as one (cuBLAS's kernels)
+                0 | 1 => {}
                 3 => return one(Op::Bra { t: rel(addr, w), cond: 15, all: false }),
                 2 => return one(Op::Nop),
                 _ => return None,
@@ -398,6 +399,12 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         // CALL.REL.NOINC and RET.REL.NODEC Rn: the return address the caller put in Rn is the
         // instruction after the call, which the call stack has.
         0x944 => return one(Op::Cal { t: rel(addr, w) }),
+        // LEPC d: the GPU address of this instruction, into d:d+1
+        0x34e => {
+            let pc = CODE_BASE.with(|b| b.get())? + u64::from(addr);
+            let d = w.reg(16);
+            return Some(vec![Op::Mov { d, b: Src::Imm(pc as u32), lanes: 15 }, Op::Mov { d: d + 1, b: Src::Imm((pc >> 32) as u32), lanes: 15 }]);
+        }
         // CALL.ABS.NOINC to a GPU address (bits 32..72): the driver's built-in routines after the
         // kernel (R36.3's JIT calls its compare-and-swap helper so)
         0x94a => {
@@ -761,8 +768,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
                 Src::Reg(r) => (r, Vec::new()),
                 b => (scratch(), vec![Op::Mov { d: scratch(), b, lanes: 15 }]),
             };
-            let op = [Mufu::Cos, Mufu::Sin, Mufu::Ex2, Mufu::Lg2, Mufu::Rcp, Mufu::Rsq, Mufu::Rcp64h, Mufu::Rsq64h, Mufu::Sqrt]
-                [*[0, 1, 2, 3, 4, 5, 6, 7, 8].get(w.f(74, 6) as usize)?];
+            let op = [Mufu::Cos, Mufu::Sin, Mufu::Ex2, Mufu::Lg2, Mufu::Rcp, Mufu::Rsq, Mufu::Rcp64h, Mufu::Rsq64h, Mufu::Sqrt, Mufu::Tanh]
+                [*[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].get(w.f(74, 6) as usize)?];
             if w.b(73) {
                 return None; // F16
             }
@@ -900,20 +907,27 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
         (0x016, _) => Op::Prmt { d, a: s.a, b: s.b, c: s.c, mode: w.f(72, 3) as u8 },
         // LEA.HI: b + the high word of (c:a) << shift
         // LEA.HI: b + the high word of (c:a) << shift; .X adds the carry of the LEA before it.
+        // LEA.HI ~a (bit 72): the high word of ~(c:a) << shift, as the LEA -a before it began a
+        // 64-bit b - (c:a << shift) (cuBLAS: LEA.HI.X R25, ~R42, R25, R43, 0x2, P2)
         (0x011, _) if w.b(80) => {
-            if w.b(72) {
-                return None; // a negated intermediate
-            }
             let shift = w.f(75, 5);
             let mut ops = Vec::new();
-            // .SX32 (bit 73): the high word is a's sign
-            let hi = if w.b(73) {
+            let not = |d: Reg, a: Reg| Op::Lop { d, a, b: Src::Reg(RZ), not_a: true, not_b: false, op: 1, x: false, cc: false, test: 0, pd: 7 };
+            let (lo, hi) = if w.b(72) {
+                if w.b(73) {
+                    return None;
+                }
+                ops.push(not(scratch(), s.a));
+                ops.push(not(scratch() + 1, reg_of(s.c)?));
+                (scratch(), scratch() + 1)
+            } else if w.b(73) {
+                // .SX32 (bit 73): the high word is a's sign
                 ops.push(Op::Shf { d: scratch(), lo: RZ, hi: s.a, b: Src::Imm(31), right: true, high: true, wrap: false, wide: true, signed: true, cc: false });
-                scratch()
+                (s.a, scratch())
             } else {
-                reg_of(s.c)?
+                (s.a, reg_of(s.c)?)
             };
-            ops.push(Op::Shf { d: scratch(), lo: s.a, hi, b: Src::Imm(shift), right: false, high: true, wrap: false, wide: true, signed: false, cc: false });
+            ops.push(Op::Shf { d: scratch(), lo, hi, b: Src::Imm(shift), right: false, high: true, wrap: false, wide: true, signed: false, cc: false });
             let x = w.b(74);
             if !x && pdst(w, 81) & 7 == 7 {
                 ops.push(Op::IAdd3 { d, a: scratch(), b: s.b, c: RZ, neg: [false; 3], half: [0; 3], shift: 0, x: false, cc: false });
@@ -1469,6 +1483,10 @@ mod tests {
         assert_eq!(ops(0x044fe40000000200_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: true }]);
         assert_eq!(ops(0x044fe40000000000_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: false }]);
         assert_eq!(ops(0x000fe20000000000_000000030205721b), vec![Op::Bmsk { d: 5, a: 2, b: Src::Reg(3), wrap: false }]);
+        // @!P2 BRA.U 0xb0 at 0 (cuBLAS, nvdisasm)
+        assert_eq!(decode(0, 0x000fea0003800000_000000a10000a947)[0], Inst { pred: Pred { idx: 2, not: true }, op: Op::Bra { t: 0xb0, cond: 15, all: false } });
+        // MUFU.TANH R0, R0 (cuBLAS, nvdisasm)
+        assert_eq!(ops(0x000e240000002400_0000000000007308), vec![Op::Mufu { d: 0, a: 0, m: Mod::default(), op: Mufu::Tanh, sat: false }]);
         // UBREV UR4, UR5 (SobolQRNG, JIT-compiled by the driver)
         assert_eq!(ops(0x000fe20008000000_00000005000472be), vec![Op::Bfe { d: ur(4), a: ur(5), b: Src::Imm(32 << 8), signed: false, rev: true, cc: false }]);
         // surfaces (ptxas for sust.b/suld.b/sust.p, nvdisasm): SUST.D.BA.2D.STRONG.SM.TRAP [R8], R18,

@@ -103,7 +103,22 @@ impl Program {
         use crate::decode_sm70::{decode, SIZE};
         let mut found: BTreeMap<u32, (u128, Vec<Inst>)> = BTreeMap::new();
         let mut work = vec![entry];
-        while let Some(mut addr) = work.pop() {
+        let switch = std::cell::Cell::new(false);
+        loop {
+            // A BRX's targets come from a jump table (c[0x2][...]) that the code does not show:
+            // the switch's cases lie between the code found so far and after it, so the gaps
+            // are decoded too, and the code after the last found, up to the kernel's end (the
+            // BRA to itself and the padding after it).
+            if work.is_empty() && switch.get() {
+                let (&first, &last) = (found.keys().next().unwrap_or(&entry), found.keys().last().unwrap_or(&entry));
+                let end = found.get(&last).is_some_and(|(_, insts)| {
+                    insts.iter().any(|i| matches!(i.op, Op::Invalid(_)) || matches!(i.op, Op::Bra { t, .. } if t == last))
+                });
+                let next = last.wrapping_add(SIZE);
+                let after = if end || fetch(next).is_none() || fetch(next + 8).is_none() { last } else { next };
+                work.extend((first..=after).step_by(SIZE as usize).filter(|a| !found.contains_key(a)));
+            }
+            let Some(mut addr) = work.pop() else { break };
             loop {
                 if found.contains_key(&addr) {
                     break;
@@ -119,6 +134,9 @@ impl Program {
                     insts.push(Inst { pred: PT, op: Op::Nop });
                 }
                 let last = *insts.last().unwrap();
+                if insts.iter().any(|i| matches!(i.op, Op::Brx { .. })) {
+                    switch.set(true);
+                }
                 for inst in &insts {
                     if let Some(t) = target(&inst.op) {
                         work.push(t);
@@ -288,7 +306,9 @@ impl Program {
     }
 
     pub(crate) fn index_of(&self, addr: u32) -> Option<u32> {
-        self.words.binary_search_by_key(&past_sched(addr), |w| w.0).ok().map(|i| i as u32)
+        // (SM70 code has no scheduling words to step over)
+        let addr = if self.high.is_empty() { past_sched(addr) } else { addr };
+        self.words.binary_search_by_key(&addr, |w| w.0).ok().map(|i| i as u32)
     }
 }
 

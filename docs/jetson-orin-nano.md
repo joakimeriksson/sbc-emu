@@ -273,8 +273,9 @@ installed over `--net nat`) for 3 minutes, `--cpu 6 --cpu-method all --vm 2 --vm
 --verify` then `--matrix 6 --switch 2 --pipe 2 --verify`, both successful; `nvpmodel -q` (10W),
 `jetson_clocks --show`, `tegrastats`; and NVIDIA's cuda-samples (built with `PTX_ISA=7.8`, below)
 on the image's own R36.3 driver stack (CUDA 12.2 with CUDA 12.6's runtime): `deviceQuery`,
-`vectorAdd`, `matrixMul`, `reduction`, `bandwidthTest`, `cudaTensorCoreGemm` (checked against the
-CPU) and the idle test pass. With `--net nat` the guest's clock jumps when timesyncd gets the
+`vectorAdd`, `matrixMul`, `simpleAtomicIntrinsics`, `reduction`, `bandwidthTest`,
+`cudaTensorCoreGemm` (checked against the CPU) and the idle test pass, 99 s from power-on to the
+last result. With `--net nat` the guest's clock jumps when timesyncd gets the
 time from sbc-net's SNTP server, as on a module without its RTC set: a stress-ng run that spans
 the jump reports a run time of months.
 

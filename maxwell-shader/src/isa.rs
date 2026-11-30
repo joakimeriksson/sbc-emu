@@ -98,6 +98,8 @@ pub enum Mufu {
     Rcp64h,
     Rsq64h,
     Sqrt,
+    /// SM75's MUFU.TANH
+    Tanh,
 }
 
 /// Size (and sign) of a memory access.

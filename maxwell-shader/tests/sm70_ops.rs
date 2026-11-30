@@ -418,3 +418,46 @@ fn stack_at_the_top_of_the_local_window() {
     run(&p, &mut l, &mut Gpu::default(), &mut fuel);
     assert_eq!((l.gpr[4][0], l.gpr[4][1], l.gpr[5][1]), (7, 8, 9));
 }
+
+/// BRX R2 -0x10 at 0 (shfl_scan's switch, `BRX R2 -0xf30` at 0xf20, with its offset for address 0):
+/// to the code address in R2, a case after an EXIT that only the jump table reaches.
+#[test]
+fn indirect_branch_to_a_case() {
+    // 0x00: BRX R2; 0x10: EXIT; 0x20: IADD3 R2, R2, 0x1, RZ; 0x30: EXIT
+    let p = program(&[0x000fea000383ffff_fffffff002007949, EXIT, 0x000fe20007ffe0ff_0000000102027810]);
+    let mut l = Lanes::<32>::new();
+    l.start(&p, 1, 0);
+    l.gpr[2] = [0x20; 32];
+    let mut fuel = 100;
+    assert_eq!(run(&p, &mut l, &mut Gpu::default(), &mut fuel), maxwell_shader::Exit::Done);
+    assert_eq!(l.gpr[2][0], 0x21);
+}
+
+/// LEA.HI.X R25, ~R42, R25, R43, 0x2, P2 (cuBLAS, nvdisasm): the high word of a 64-bit
+/// p - (i << 2) after `LEA R24, P2, -R42, R24, 0x2`: R25 + high(~(R43:R42) << 2) + P2.
+#[test]
+fn lea_hi_of_a_negated_pair() {
+    let (p, i) = (0x2_0000_1000u64, 0x123u64);
+    let low = (p as u32).wrapping_sub((i as u32) << 2);
+    // the carry of the low LEA: p_lo + ~(i << 2) + 1 carries when i << 2 <= p_lo
+    let carry = ((i as u32) << 2) <= p as u32;
+    let (_, l) = exec(&[0x000fe400010f152b_000000192a197211], 1, &mut Gpu::default(), |l| {
+        l.gpr[25] = [(p >> 32) as u32; 32];
+        l.gpr[42] = [i as u32; 32];
+        l.gpr[43] = [(i >> 32) as u32; 32];
+        l.pred[2] = if carry { !0 } else { 0 };
+    });
+    assert_eq!(low as u64 | (l.gpr[25][0] as u64) << 32, p - (i << 2));
+}
+
+/// LEPC R16 (cuBLAS, before its CALL.REL): the GPU address of the instruction.
+#[test]
+fn lepc_gives_the_code_address() {
+    let words: Vec<u64> = [0x008fe40000000000_000000000010734eu128, EXIT].iter().flat_map(|w| [*w as u64, (*w >> 64) as u64]).collect();
+    let p = Program::decode_sm70_based(0x2_0173_cf00, 0, &mut |a| words.get(a as usize / 8).copied()).unwrap();
+    let mut l = Lanes::<32>::new();
+    l.start(&p, 1, 0);
+    let mut fuel = 10;
+    run(&p, &mut l, &mut Gpu::default(), &mut fuel);
+    assert_eq!((l.gpr[16][0], l.gpr[17][0]), (0x0173_cf00, 2));
+}
