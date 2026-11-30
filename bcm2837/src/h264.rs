@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use rust_h264::decoder::{Frame, OrderedDecoder};
 
-use crate::video::{unescape, Bits, Picture, VideoDecoder, H264, READY_MAX};
+use crate::video::{unescape, Bits, NalQueue, Picture, VideoDecoder, H264, READY_MAX};
 
 /// What a sequence parameter set says that the decoder's client needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,12 +163,8 @@ struct Meta {
 
 /// The decoder `video::decoder_for(H264)` returns with the `h264` feature.
 pub struct H264Decoder {
-    /// stream bytes not yet handed to the decoder; `buf[0]` is at stream offset `base`
-    buf: Vec<u8>,
-    base: u64,
-    /// where in `buf` the search for the next start code continues, and the start codes found
-    scanned: usize,
-    starts: Vec<usize>,
+    /// stream bytes not yet handed to the decoder
+    q: NalQueue,
     /// (stream offset where a queued buffer began, its timestamp)
     marks: VecDeque<(u64, i64)>,
     dec: Option<OrderedDecoder<Meta>>,
@@ -183,7 +179,7 @@ pub struct H264Decoder {
     /// the SPS of the picture last started: the format of the pictures to come
     active: Option<SpsInfo>,
     out: VecDeque<Picture>,
-    /// complete NAL units wait in `buf` ([`READY_MAX`] pictures were ready); the end of stream
+    /// complete NAL units wait in `q` ([`READY_MAX`] pictures were ready); the end of stream
     /// seen, to finish once they are decoded
     backlog: bool,
     eos: bool,
@@ -193,7 +189,7 @@ pub struct H264Decoder {
 
 impl Default for H264Decoder {
     fn default() -> Self {
-        H264Decoder { buf: Vec::new(), base: 0, scanned: 0, starts: Vec::new(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), backlog: false, eos: false, errors: 0 }
+        H264Decoder { q: NalQueue::default(), marks: VecDeque::new(), dec: None, sps: Vec::new(), pps: Vec::new(), params: Vec::new(), recovery: false, active: None, out: VecDeque::new(), backlog: false, eos: false, errors: 0 }
     }
 }
 
@@ -207,56 +203,31 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
 }
 
 impl H264Decoder {
-    /// Hand the complete NAL units in `buf` to the decoder while fewer than [`READY_MAX`]
-    /// pictures are ready; with `all`, the last one too.
+    /// Hand the complete NAL units to the decoder while fewer than [`READY_MAX`] pictures are
+    /// ready; with `all`, the last one too.
     fn scan(&mut self, all: bool) {
-        let mut k = self.scanned;
-        while k + 3 <= self.buf.len() {
-            if self.buf[k + 2] > 1 { k += 3; continue; }
-            if self.buf[k] == 0 && self.buf[k + 1] == 0 && self.buf[k + 2] == 1 { self.starts.push(k); k += 3; } else { k += 1; }
-        }
-        self.scanned = k;
-        let n = self.starts.len();
+        let complete = self.q.scan(all);
         self.backlog = false;
-        if n == 0 {
+        if !self.q.has_start() {
             // no start code yet: keep a little in case one is split across buffers
-            if all || self.buf.len() > MAX_NAL {
-                let keep = if all { 0 } else { 2 };
-                let used = self.buf.len() - keep;
-                self.buf.drain(..used);
-                self.base += used as u64;
-                self.scanned = 0;
-            }
+            if all || self.q.pending() > MAX_NAL { self.q.skip(if all { 0 } else { 2 }); }
+            self.q.compact();
             return;
         }
-        let complete = if all { n } else { n - 1 };
-        let buf = std::mem::take(&mut self.buf);
+        let mut q = std::mem::take(&mut self.q);
         let mut done = 0;
         while done < complete && self.out.len() < READY_MAX {
-            let begin = self.starts[done];
-            let mut end = self.starts.get(done + 1).copied().unwrap_or(buf.len());
-            // a 4-byte start code (or trailing_zero_8bits) leaves zeros after the unit
-            while end > begin + 3 && buf[end - 1] == 0 { end -= 1; }
-            self.nal(&buf[begin..end], self.base + begin as u64 + 3);
+            let (unit, at) = q.unit();
+            self.nal(unit, at);
+            q.advance();
             done += 1;
         }
-        self.buf = buf;
+        self.q = q;
         self.backlog = done < complete;
         // what is left starts at the first unit not handed over (the last, incomplete one
-        // when there is no backlog)
-        let used = if done == n { self.buf.len() } else { self.starts[done] };
-        self.buf.drain(..used);
-        self.base += used as u64;
-        self.scanned -= used.min(self.scanned);
-        self.starts.drain(..done);
-        for s in self.starts.iter_mut() { *s -= used; }
-        if !self.backlog && self.buf.len() > MAX_NAL {
-            // a unit this long is not a picture's: drop it
-            self.base += self.buf.len() as u64;
-            self.buf.clear();
-            self.starts.clear();
-            self.scanned = 0;
-        }
+        // when there is no backlog): a unit this long is not a picture's, drop it
+        if !self.backlog && self.q.pending() > MAX_NAL { self.q.skip(0); }
+        self.q.compact();
     }
 
     /// One NAL unit, with its start code; `at` is the stream offset of its header byte.
@@ -433,8 +404,8 @@ impl VideoDecoder for H264Decoder {
     fn encoding(&self) -> u32 { H264 }
 
     fn push(&mut self, data: &[u8], pts: Option<i64>) {
-        if let Some(p) = pts { self.marks.push_back((self.base + self.buf.len() as u64, p)); }
-        self.buf.extend_from_slice(data);
+        if let Some(p) = pts { self.marks.push_back((self.q.end(), p)); }
+        self.q.push(data);
         self.scan(false);
     }
 
@@ -542,6 +513,32 @@ mod tests {
             assert_eq!(fnv(&pics), FNV, "pieces of {size}");
             assert_eq!(d.errors, 0);
         }
+    }
+
+    /// The stream twenty times over in one buffer, taken a few pictures at a time: the same
+    /// pictures as in small pieces, and work linear in the buffer (handing on a unit used to
+    /// move the rest of the buffer).
+    #[test]
+    fn a_large_buffer_is_handed_on_in_linear_work() {
+        let big: Vec<u8> = (0..20).flat_map(|_| STREAM.iter().copied()).collect();
+        let mut d = H264Decoder::default();
+        let mut pics = Vec::new();
+        d.push(&big, None);
+        drain(&mut d, &mut pics);
+        // all but the last unit handed on (`flush` then starts a new decoder and queue)
+        let work = d.q.work;
+        assert!(work > 0 && work <= 3 * big.len() as u64, "{work} steps for {} bytes", big.len());
+        d.flush();
+        drain(&mut d, &mut pics);
+        let mut e = H264Decoder::default();
+        let mut want = Vec::new();
+        for c in big.chunks(4096) { e.push(c, None); drain(&mut e, &mut want); }
+        e.flush();
+        drain(&mut e, &mut want);
+        assert_eq!(pics.len(), 600);
+        assert!(pics == want, "the same pictures as in pieces");
+        for k in 0..20 { assert_eq!(fnv(&pics[k * 30..k * 30 + 30]), FNV, "copy {k}"); }
+        assert_eq!(d.errors, 0);
     }
 
     #[test]
