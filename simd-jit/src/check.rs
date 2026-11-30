@@ -43,6 +43,29 @@ const BINS: [Bin; 34] = [
     Bin::FUnord, Bin::V8AddSat, Bin::V8SubSat, Bin::V8Min, Bin::V8Max, Bin::V8MulD,
 ];
 
+/// Whether a NaN's payload must come out the same in `eval` and in the code. WebAssembly leaves
+/// the payload of a NaN that float arithmetic makes to the host (V8 on x86-64 commutes float
+/// adds, so the sum of two NaNs can be either one), and in the browser `eval` is WebAssembly too.
+/// There any NaN equals any NaN, and the random blocks quiet every float result to one NaN
+/// (`Builder::canon`), so a payload cannot reach an integer operation and come out as a number.
+/// Front ends whose guests see NaN payloads quiet them the same way (`v3d` does). Natively the
+/// payloads must match bit for bit.
+pub const EXACT_NANS: bool = !cfg!(target_arch = "wasm32");
+
+/// Whether two results agree: bit for bit, or (in the browser) both NaNs.
+pub fn same(a: &[V], b: &[V]) -> bool {
+    let nan = |w: u32| w & 0x7fff_ffff > 0x7f80_0000;
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.iter().zip(y).all(|(&p, &q)| p == q || !EXACT_NANS && nan(p) && nan(q)))
+}
+
+/// Float operations whose NaN results have a payload the host picks in WebAssembly.
+fn float_un(op: Un) -> bool {
+    matches!(op, Un::Ftz | Un::FSqrt | Un::FRound | Un::FTrunc | Un::FFloor | Un::FCeil | Un::Exp2 | Un::Log2 | Un::HalfToF)
+}
+fn float_bin(op: Bin) -> bool {
+    matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax | Bin::FMinNum | Bin::FMaxNum)
+}
+
 fn sin_pi(x: u32) -> u32 {
     (f32::from_bits(x) * std::f32::consts::PI).sin().to_bits()
 }
@@ -76,11 +99,14 @@ pub fn random_block(r: &mut Rng, n: usize) -> Block {
                     Un::ShrS(_) => Un::ShrS(r.below(32) as u8),
                     o => o,
                 };
-                vecs.push(b.un(op, x));
+                let v = b.un(op, x);
+                vecs.push(if !EXACT_NANS && float_un(op) { b.canon(v, 0x7fc0_0000) } else { v });
             }
             10..=16 => {
                 let (x, y) = (pick(r, &vecs), pick(r, &vecs));
-                vecs.push(b.bin(BINS[r.below(BINS.len())], x, y));
+                let op = BINS[r.below(BINS.len())];
+                let v = b.bin(op, x, y);
+                vecs.push(if !EXACT_NANS && float_bin(op) { b.canon(v, 0x7fc0_0000) } else { v });
             }
             17 => {
                 let (m, x, y) = (pick(r, &vecs), pick(r, &vecs), pick(r, &vecs));
@@ -154,13 +180,13 @@ pub fn check(seed: u64, cases: usize) -> Result<usize, String> {
             return Err(format!("case {case}: no code for\n{:?}", code.block.ir));
         }
         code.run(&mut rb, &mut fb, &args, &inputs, &mut ob);
-        if ra != rb || fa != fb || oa != ob {
-            let k = (0..12).find(|&k| ra[k] != rb[k]);
+        if !same(&ra, &rb) || fa != fb || !same(&oa, &ob) {
+            let k = (0..12).find(|&k| !same(&ra[k..=k], &rb[k..=k]));
             return Err(format!(
                 "case {case}: reg {k:?} eval {:08x?}\n code {:08x?}\n flags {fa:04x?} {fb:04x?}\n outputs same: {}\n{:#?}",
                 k.map(|k| ra[k]),
                 k.map(|k| rb[k]),
-                oa == ob,
+                same(&oa, &ob),
                 code.block.ir.iter().enumerate().collect::<Vec<_>>()
             ));
         }
