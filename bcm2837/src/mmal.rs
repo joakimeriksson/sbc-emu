@@ -696,6 +696,10 @@ impl Mmal {
             let pi = &self.components[k].ports[inp];
             let (stride, rows, vw, vh) = pi.geometry();
             let si = Layout { enc: pi.encoding, stride, height: rows, w: vw, h: vh };
+            // an output buffer over the input (an in-place conversion) is written once every
+            // output has read the input, and the outputs after it wait too, to come back in
+            // port order; the usual case, separate buffers, writes each output as it is done
+            let mut later: Vec<(usize, Vec<u8>, Option<Vec<u8>>, u32)> = Vec::new();
             for o in first_out..self.components[k].ports.len() {
                 let po = &self.components[k].ports[o];
                 if !po.enabled || po.bufs.is_empty() { continue; }
@@ -712,6 +716,23 @@ impl Mmal {
                     Some(d)
                 });
                 let f = (flags & FLAG_EOS) | if pic.is_some() { FLAG_FRAME_END } else { 0 };
+                let over = |m: Option<(u64, usize)>, d: &[u8]| match (src, m) {
+                    (Some((sa, sn)), Some((a, n))) => {
+                        let (a, n) = (a as usize, n.min(d.len()));
+                        n > 0 && a < sa + sn && sa < a + n
+                    }
+                    _ => false,
+                };
+                if !later.is_empty() || pic.as_ref().is_some_and(|d| over(self.buffer_mem(k, o, &b, ram.len()), d)) {
+                    later.push((o, b, pic, f));
+                    continue;
+                }
+                match pic {
+                    Some(d) => self.emit(k, o, b, &d, f, pts, ram, out),
+                    None => self.buffer_to_host(k, o, b, 0, f, pts, ram, out, &[]),
+                }
+            }
+            for (o, b, pic, f) in later {
                 match pic {
                     Some(d) => self.emit(k, o, b, &d, f, pts, ram, out),
                     None => self.buffer_to_host(k, o, b, 0, f, pts, ram, out, &[]),
@@ -1218,6 +1239,38 @@ mod tests {
         assert_eq!(get32(o, buf::LENGTH), 64 * 64 * 3 / 2);
         assert_eq!((c.ram[0xe0_0000 + 64 * 63 + 63], c.ram[0xe0_0000 + 64 * 64]), (82, 90), "BT.601 red: Y 82, U 90");
         assert!(peak < 256 << 10, "{peak} bytes of host memory for one picture");
+    }
+
+    /// An output buffer that overlaps the input (in place, RGB24 to BGR24 on the first output)
+    /// is written only once every output has read the input: the second output still sees the
+    /// red picture (it saw the first output's blue one, Y 41, when each output was written as
+    /// soon as it was converted), and the buffers come back in port order.
+    #[test]
+    fn isp_output_over_its_input_is_written_after_every_output_read_it() {
+        let mut c = Client::new();
+        let (isp, _, _) = c.create("ril.isp");
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        let (o0, o1) = (port_handle(&c.port(isp, PORT_OUTPUT, 0)), port_handle(&c.port(isp, PORT_OUTPUT, 1)));
+        let (w, h) = (16, 8);
+        let (rgb, yuv) = (w * h * 3, w * h * 3 / 2);
+        assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, w, h, rgb), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::BGR24, w, h, rgb), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 1, video::I420, w, h, yuv), ST_SUCCESS);
+        for p in [pin, o0, o1] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[isp]));
+        for p in [pin, o0, o1] { c.action(isp, p, ACTION_ENABLE); }
+        for px in c.ram[0x10_0000..0x10_0000 + rgb as usize].chunks_mut(3) { px.copy_from_slice(&[255, 0, 0]); }
+        // the first output's buffer is the input's memory
+        let (hi, h0, h1) = (c.import(0x10_0000, rgb), c.import(0x10_0000, rgb), c.import(0x20_0000, yuv));
+        c.buffer(isp, o0, h0, rgb, 0, 0, TIME_UNKNOWN);
+        c.buffer(isp, o1, h1, yuv, 0, 0, TIME_UNKNOWN);
+        let outs = c.buffer(isp, pin, hi, rgb, rgb, 0, 5);
+        let ports: Vec<u32> = outs.iter().map(|o| { let Out::Data(d) = o else { panic!() }; get32(d, buf::DRV_PORT) }).collect();
+        assert_eq!(ports, [o0, o1, pin]);
+        // (through the ISP's YUV working form, so within a step or two)
+        let px = &c.ram[0x10_0000..0x10_0003];
+        assert!(px[0] < 4 && px[1] < 4 && px[2] > 251, "in place: BGR24 red, {px:?}");
+        assert_eq!(c.ram[0x20_0000], 82, "the second output converted the red input (BT.601 Y 82)");
     }
 
     /// A non-zero-copy output port: an empty end-of-stream buffer is followed by the 8-byte
