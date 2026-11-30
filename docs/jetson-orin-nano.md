@@ -114,7 +114,10 @@ waiting for a shootdown keep their host thread busy: six shell loops used 25 s o
 500 µs, about 2,000 host wake-ups a second even while every core sleeps in WFI.
 
 The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GPU probe and
-power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
+power-on), the GPU checks (`tests/gpu/run-orin-cuda.sh`, `-ioctl`, `-egl`, `-gl` with its known
+differing scenes, `-trt` with YOLOv8n's detections matching) and the JetPack stress script
+([below](#a-jetpack-image-under-load)) pass in both modes. The cuda-samples check
+(`tests/gpu/run-orin-samples.sh`) runs in `single` by default; REGRESS_PLACEHOLDER
 
 ## USB
 
@@ -871,7 +874,7 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 |---|---|
 | Power-on | NVIDIA R36.4.4 powers on GA10B and opens its control device. The stock Host1x driver handles syncpoint threshold interrupts. |
 | Memory and submission | A Linux guest submits a copy across GPU page boundaries and verifies the result, completion semaphore and Host1x-backed Linux sync-file fence. GPU fault interrupts and recovery remain pending. |
-| Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). FP16 and tensor-core kernels are untested. |
+| Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). NVIDIA's cuda-samples run (`sh tests/gpu/run-orin-samples.sh`), the tensor-core GEMMs among them (HMMA F16, BF16 and TF32, IMMA), checked against the CPU. TensorRT's FP16 engines are untested. |
 | Graphics | The stock driver submits clipped, masked and layered C797 color clears and masked block-linear depth/stencil clears. NVIDIA's stock EGL and OpenGL ES stack creates a context, clears a pbuffer and reads it back, with its MME macros executed. Draw calls run Ampere vertex and fragment shaders: the GLES 2 suite passes 23 of 25 scenes and the GLES 3 suite 31 of 49 (`tests/gpu/run-orin-gl.sh gles2test gltest`); the GLES 3.2 suite hangs after `compute_ssbo`. |
 | Browser | The site worker runs the standalone rover copy demo and an Alpine shell (six cores, USB Ethernet and webcam). The stock-driver copy, compute, clear and Host1x fence tests, the full CUDA fixture (probe and vector add) and the EGL/GLES probe and triangle also pass in the WebAssembly build (`tests/gpu/orin/wasm-check.sh`). The GL suites do not fit in a wasm32 guest's RAM. |
 
@@ -884,9 +887,17 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 - The SM70 decoder models convergence barriers (BSSY/BSYNC) with the Maxwell SSY/SYNC
   stack: BREAK out of nested regions, divergent `BRA.DIV`/`BRA.CONV`, and warp-level
   reconvergence before SHFL or VOTE are approximations.
-- Linux runtime-suspends the GPU after about 5 s idle, and its resume is not modeled: the
-  next submission hangs. Keep it powered with
-  `echo on > /sys/bus/platform/devices/*gpu*/power/control`.
+- A kernel runs to its end when its launch is submitted, on the thread that rang the doorbell, and
+  holds the machine meanwhile: a kernel that spins (cuda-samples' `eigenvalues`) or does billions
+  of iterations (`simpleAttributes`) stops the guest for many minutes until the emulator's
+  instruction limit ends it (`compute shader stopped: Timeout`).
+- cuda-samples that fail: `simpleCubemapTexture` and `simpleLayeredTexture` read wrong texels
+  from cube-map and layered textures (the GL suite's `tex_array` differs too); `dct8x8`'s
+  kernels write past their buffer (GPU page faults); `eigenvalues` spins (above). The library
+  samples need cuBLAS 12.6 (FAILED_LIBS_PLACEHOLDER).
+- The SM70 decoder does not know SURED/SUATOM, bindless surface instructions, LEPC with
+  CALL.ABS on a register, and DSETP's MIN form (only MAX was seen); a kernel stops at the first
+  such instruction (`[maxwell] sm70 unknown`).
 - A kernel whose uniform registers do not fit below RZ keeps them past R255 and runs
   interpreted (no JIT).
 - The GLES 3.2 suite hangs after `compute_ssbo`; GLES 2 and 3 have known differing scenes.
