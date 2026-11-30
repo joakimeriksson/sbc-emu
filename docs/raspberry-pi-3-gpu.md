@@ -55,7 +55,7 @@ The VideoCore IV's twelve QPUs shade several tiles at once, and the binning job 
 written every tile's list, so the tiles of a rendering job are independent. The model renders them
 on several host threads, as the [Pi 4's V3D model](gpu.md#parallel-rendering) does
 (`vc4-3d/src/par.rs`; `SBC_VC4_THREADS`, default the host's cores minus two, at most 16; the
-browser build stays on one thread). The QPUs stay interpreted.
+browser build stays on one thread). The QPUs run through the [JIT](#qpu-jit).
 
 - **Tiles:** the rendering list the kernel builds is walked first: each tile's packets (its
   loads, tile coordinates, the branch into its list, its stores) up to the store that clears the
@@ -103,10 +103,63 @@ addresses and layouts) are cached per host thread by their configuration words (
 keeps no texture state in memory, so an entry never goes stale), the shaded-vertex cache hashes
 with a multiplicative hash instead of SipHash, and the T and LT addressing uses shifts.
 
+### QPU JIT
+
+Runs of QPU instructions become native code (AArch64 with NEON, on 64-bit ARM macOS and Linux)
+or WebAssembly with 128-bit SIMD in the browser, through `simd-jit/`, a JIT crate meant to be
+shared with the Pi 4's V3D 4.2 (whose front end is on another branch; `v3d/` does not use it
+yet), adapted from the Jetson Nano's shader JIT, `maxwell-shader/src/jit`.
+`vc4-3d/src/jit.rs` lowers each instruction to the crate's IR exactly as `Qpu::alu` runs it:
+both pipes' operations with the QPU's denormal flushing and NaN rules, unpack and pack (16-bit
+float and integer halves, bytes, saturation, colour packs), small immediates and the multiply
+pipe's rotation by a constant, conditions, flags from either pipe (carries included), the SFU
+into r4, per-element load immediates. A block's registers are read once and written once at its
+end, flags likewise, and equal values are made once; a flush of a value that cannot be denormal
+is dropped (before that, flushes were half of a fragment shader's IR).
+
+A block takes ALU instructions and load immediates, including what the hardware hands over in
+order. That is fetched just before the block runs, in the order the interpreter would fetch it:
+uniforms, varyings (their C coefficients into r5), pixel coordinates and multisample flags, VPM
+reads, TMU results and colour, coverage and alpha-mask loads into r4. Writes outside the QPU
+(TMU, TLB, VPM and its setups, the uniforms address, the host interrupt, the mutex) are outputs
+of the block, which the interpreter's `write` performs after it, in order. After such a write a
+block takes no fetch that the write may change: after a TMU write no uniform or TMU result, after
+a VPM write no VPM read, after a TLB write no tile-buffer or coverage load. A program end is in a
+block only together with its two delay slots, and the program stops with that block. A block ends
+before a branch, a semaphore, a mutex read, a write to r5 (its replication moves data between
+lanes) or a rotation by r5. Those, and branch delay slots, run in the interpreter. In glmark2's
+scenes 99–100% of the QPU instructions run in blocks (phong: 82 a block; effect2d's
+texture-heavy shader: 9; terrain: 15). Blocks are compiled once per run of instruction words (a
+global cache) and found by address in each worker's cache. A worker keeps its blocks from job to
+job and compares their words with memory again once per job. When a worker's slot holds another
+block (its table is direct-mapped by address), the global cache is asked by address first: it
+keeps the words the lowering read there, and if memory still holds them the block is the same,
+so only new code is lowered; compiling holds no lock. The global cache starts again after 16384
+blocks; native code is freed with the last block in its 4 MiB chunk (none is held by the cache
+or a worker any more). In the browser a dropped block's function-table slot is reused only after
+the CPU JIT's next reset, which frees every slot. `SBC_VC4_JIT=0` turns it off.
+
+**Checks:** `cargo test -p simd-jit` (random IR blocks, compiled natively, against the IR's
+evaluation; every half both ways; the host's FPCR ignored), `cargo test -p vc4-3d jit` (random
+QPU programs of every operation, pack, unpack, signal, condition, fetch and write outside the QPU
+that the JIT takes, with instructions it leaves to the interpreter between them, run with the
+JIT and with the interpreter from the same random state; every register, accumulator and flag,
+the uniform pointer, the TMU's queues, the VPM and its setups, memory and the environment's
+sequences must match. The environment's answers follow a sequence that every TLB write changes,
+so a write or a fetch out of order shows. Then random programs with branches (conditional,
+forward and backward, any instructions in their delay slots), r5 writes and rotations by r5, run
+with a random instruction budget: blocks start after branches and at their targets, with a
+branch pending, and runs stop inside loops. Code changed between jobs is not run again, and a
+block that loses its slot to another is found again without lowering its run.)
+`node tools/wasm-qpu-jit-check.mjs` runs both in the browser build. In the replays below, every
+frame is the same with the JIT and without, on 1, 3 and 16 threads and in the browser build, and
+so are every job's statistics at a given thread count (the QPU instruction counts differ between
+thread counts: one thread shades a few vertices ahead to fill its batches).
+
 ## Tests
 
-`cargo test -p vc4-3d` and `cargo test -p bcm2837` (`v3d_on_the_bus`,
-`v3d_power_domain_off_resets_it`):
+`cargo test -p vc4-3d` (the QPU JIT's tests in [its section](#qpu-jit)) and `cargo test -p bcm2837`
+(`v3d_on_the_bus`, `v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
   (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
@@ -147,6 +200,8 @@ with a multiplicative hash instead of SipHash, and the T and LT addressing uses 
 - `SBC_VC4_DUMP=dir`: each finished frame as a PPM.
 - `SBC_VC4_THREADS=N`: host threads for a job's tiles and vertices (default: cores − 2, at most 16).
 - `SBC_VC4_QPU_FAST=0`: every QPU instruction on the general interpreter path.
+- `SBC_VC4_JIT=0`: the QPUs interpreted (no JIT); `SBC_VC4_JIT_DUMP=1`: each block the JIT
+  compiles, its instructions and the size of its IR and code.
 - `SBC_VC4_CAPTURE=dir`: every job with the RAM pages it touches (as they were before it ran) in
   `dir/jobs.bin`; `vc4-replay dir/jobs.bin [first] [count]` (`cargo run --release -p vc4-3d
   --bin vc4-replay`) runs them again on the host in milliseconds, with the options above. This is
@@ -198,24 +253,44 @@ for starting the workers. A 1080p rendering job alone scales 8–10x (terrain's 
 from 706 to 478 ms on one thread.) The fast path takes 63% (effect2d) to 96% (phong) of the ALU
 instructions; the rest are colour packs and texture-result unpacks on the general path.
 
-### Would a QPU JIT be next?
+### What the QPU JIT gained
 
-The QPUs are still interpreted, on every worker. A shader JIT like the Jetson Nano's
-(`maxwell-shader/`: AArch64 and WebAssembly backends) would compile each QPU program once per job
-(Mesa's are tens to a few hundred instructions), keep
-each 16-lane register in four NEON registers, and resolve operands, conditions, flags and
-packs at compile time. Of the QPU time above, a third to a half is the lane arithmetic itself;
-the rest is dispatch, operand copies and the general path's packing. Estimate: QPU time 2.5–4x
-lower, so frames on one thread about **1.6–1.9x faster in ALU-bound scenes** (phong), **1.4–1.55x** in
-texture-heavy ones (effect2d, jellyfish), **1.2–1.4x** in terrain and build, where the TMU and the tile stores remain. With 16 threads the rendering
-jobs gain about as much, the frame rate a little less (binning stays serial): roughly a
-glmark2 score of 90–110 instead of 70. In the browser, which renders on one thread, the
-WebAssembly backend matters more than the native one.
+The same replays with the JIT (`SBC_VC4_JIT=0` against the default; best of two, alternating,
+host load 10–13; `vc4-replay` of this build). Every frame is the same in all four runs of each
+scene, and so are every job's statistics with the JIT and without at the same thread count:
 
-So the JIT is the largest single step left, but the TMU (texel addressing, format decoding,
-filtering per lane: up to half of a frame in texture-heavy scenes) is a cheaper one of a similar
-size there: fetch paths per format and layout and integer bilinear filtering would take a good
-part of it without a code generator.
+| Scene | 1 thread, interpreted | 1 thread, JIT | | 16 threads, interpreted | 16 threads, JIT | |
+|---|---|---|---|---|---|---|
+| build | 647 ms | 571 ms | 1.13x | 262 ms | 250 ms | 1.05x |
+| texture (linear) | 676 ms | 537 ms | 1.26x | 156 ms | 144 ms | 1.09x |
+| shading (phong) | 687 ms | 422 ms | 1.63x | 167 ms | 129 ms | 1.29x |
+| bump (high-poly) | 746 ms | 554 ms | 1.35x | 251 ms | 260 ms | 0.96x |
+| effect2d (3×3 kernel) | 1284 ms | 753 ms | 1.71x | 134 ms | 104 ms | 1.30x |
+| desktop (shadow) | 1152 ms | 864 ms | 1.33x | 192 ms | 159 ms | 1.21x |
+| jellyfish | 967 ms | 631 ms | 1.53x | 162 ms | 115 ms | 1.40x |
+| shadow | 649 ms | 507 ms | 1.28x | 216 ms | 195 ms | 1.11x |
+| refract | 793 ms | 573 ms | 1.38x | 199 ms | 176 ms | 1.13x |
+| terrain | 4028 ms | 2978 ms | 1.35x | 523 ms | 398 ms | 1.31x |
+
+On one thread this is what the estimate expected for the ALU-bound and texture-heavy scenes
+(1.6–1.7x for phong and effect2d), and in the scenes with little shading the binning, the tile
+stores and the rasterizer were and remain most of a frame. With 16 threads the serial parts
+(binning, the tile stores between jobs, starting the workers) weigh more. The browser build, in
+Node (V8, as Chrome), one thread, `tools/wasm-vc4-replay.mjs` on the same captures (frames
+identical):
+
+| Scene | interpreted | JIT | |
+|---|---|---|---|
+| build | 868 ms | 758 ms | 1.15x |
+| texture (linear) | 969 ms | 811 ms | 1.20x |
+| shading (phong) | 841 ms | 449 ms | 1.87x |
+| bump (high-poly) | 938 ms | 620 ms | 1.51x |
+| effect2d (3×3 kernel) | 1727 ms | 1223 ms | 1.41x |
+| desktop (shadow) | 3122 ms | 2303 ms | 1.36x (run again on its own: the first round overlapped a build) |
+| jellyfish | 1527 ms | 1046 ms | 1.46x |
+| shadow | 1007 ms | 802 ms | 1.25x |
+| refract | 1155 ms | 798 ms | 1.45x |
+| terrain | 6494 ms | 5068 ms | 1.28x |
 
 ## Results in the guest
 
@@ -280,5 +355,8 @@ caps a job's time: the table in [raspberry-pi-3.md](raspberry-pi-3.md#3d-gpu-spe
 ## Remaining
 
 - The desktop (Pi OS with desktop, labwc) on the GPU.
-- A QPU JIT (AArch64 and WebAssembly): 1.2–1.9x per frame by the [estimate](#would-a-qpu-jit-be-next); faster TMU paths.
+- Faster TMU paths (texel addressing, format decoding and filtering per lane: now the largest
+  part of a frame in the textured scenes).
+- The QPU JIT: blocks across branches (loops stay in the interpreter), and an x86-64 backend
+  (on x86-64 hosts the QPUs are interpreted).
 - Binning after the coordinate shader is serial.
