@@ -85,7 +85,7 @@ impl Model {
     /// UART (the PL011 is wired to Bluetooth on every member), serial1 the PL011, which Linux
     /// numbers `ttyAMA1` by that alias; 32-bit kernels by default.
     pub fn firmware(self) -> bcm2711::boot::Firmware<'static> {
-        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true }
+        bcm2711::boot::Firmware { sections: self.config_sections(), arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true }
     }
 }
 
