@@ -103,13 +103,19 @@ impl Image {
     /// Read a picture of `enc` laid out as an MMAL port describes it (`stride` pixels per row,
     /// `height` rows per plane), `w` x `h` of it visible.
     pub fn read(enc: u32, stride: u32, height: u32, w: u32, h: u32, src: &[u8]) -> Option<Image> {
+        Image::read_rows(enc, stride, height, w, 0, h, src)
+    }
+
+    /// Rows `row0..row0 + n` of such a picture (`w` wide), as an image `n` rows tall.
+    pub fn read_rows(enc: u32, stride: u32, height: u32, w: u32, row0: u32, n: u32, src: &[u8]) -> Option<Image> {
         frame_size(enc, stride, height)?;
         let (s, ph) = (stride as usize, height as usize);
         let at = |k: usize| src.get(k).copied().unwrap_or(0);
-        let mut im = Image::new(w, h);
-        for row in 0..h as usize {
+        let mut im = Image::new(w, n);
+        for r in 0..n as usize {
+            let row = row0 as usize + r;
             for col in 0..w as usize {
-                let k = row * w as usize + col;
+                let k = r * w as usize + col;
                 let (y, u, v) = match enc {
                     I420 | YV12 | NV12 | NV21 => {
                         let y = at(row * s + col);
@@ -189,9 +195,16 @@ impl Image {
     /// bytes used (the format's frame size), None if the format is not handled or `dst` is
     /// too small. Rows and columns beyond the picture are left as they were.
     pub fn write(&self, enc: u32, stride: u32, height: u32, dst: &mut [u8]) -> Option<u32> {
+        self.write_rows(enc, stride, height, self.h, 0, dst)
+    }
+
+    /// Write as rows `row0..row0 + self.h` (`row0` even) of a picture `total` rows tall, laid
+    /// out as [`Image::write`] does: written band by band, the same bytes as the whole picture.
+    pub fn write_rows(&self, enc: u32, stride: u32, height: u32, total: u32, row0: u32, dst: &mut [u8]) -> Option<u32> {
         let size = frame_size(enc, stride, height)?;
-        if (dst.len() as u64) < size as u64 || stride < self.w || height < self.h { return None; }
+        if (dst.len() as u64) < size as u64 || stride < self.w || height < total || row0 % 2 != 0 || row0 as u64 + self.h as u64 > total as u64 { return None; }
         let (s, ph, w, h) = (stride as usize, height as usize, self.w as usize, self.h as usize);
+        let r0 = row0 as usize;
         let px = |row: usize, col: usize| { let k = row * w + col; (self.y[k], self.u[k], self.v[k]) };
         // chroma of a 2x2 block (or 2x1 pair), averaged
         let avg = |row: usize, col: usize, rows: usize| -> (u8, u8) {
@@ -203,14 +216,14 @@ impl Image {
         };
         match enc {
             I420 | YV12 | NV12 | NV21 => {
-                for row in 0..h { for col in 0..w { dst[row * s + col] = px(row, col).0; } }
+                for row in 0..h { for col in 0..w { dst[(r0 + row) * s + col] = px(row, col).0; } }
                 let cbase = s * ph;
                 let cplane = (s / 2) * ph.div_ceil(2);
                 // with an odd stride a chroma row has room for `s / 2` samples, one fewer than
                 // a picture as wide as the stride has: that last column is dropped
-                for cr in 0..h.div_ceil(2) {
+                for cr in r0 / 2..(r0 + h).div_ceil(2) {
                     for cc in 0..w.div_ceil(2).min(s / 2) {
-                        let (u, v) = avg(cr * 2, cc * 2, 2);
+                        let (u, v) = avg(cr * 2 - r0, cc * 2, 2);
                         match enc {
                             I420 => { dst[cbase + cr * (s / 2) + cc] = u; dst[cbase + cplane + cr * (s / 2) + cc] = v; }
                             YV12 => { dst[cbase + cr * (s / 2) + cc] = v; dst[cbase + cplane + cr * (s / 2) + cc] = u; }
@@ -227,7 +240,7 @@ impl Image {
                         let y0 = px(row, col).0;
                         let y1 = if col + 1 < w { px(row, col + 1).0 } else { y0 };
                         let q = match enc { YUYV => [y0, u, y1, v], YVYU => [y0, v, y1, u], UYVY => [u, y0, v, y1], _ => [v, y0, u, y1] };
-                        let p = row * s * 2 + col * 2;
+                        let p = (r0 + row) * s * 2 + col * 2;
                         let n = if col + 1 < w { 4 } else { 4.min(dst.len() - p) };
                         dst[p..p + n].copy_from_slice(&q[..n]);
                     }
@@ -239,7 +252,7 @@ impl Image {
                     for col in 0..w {
                         let (y, u, v) = px(row, col);
                         let (r, g, b) = yuv_to_rgb(y, u, v);
-                        let p = (row * s + col) * bpp;
+                        let p = ((r0 + row) * s + col) * bpp;
                         match enc {
                             RGB16 => dst[p..p + 2].copy_from_slice(&((r as u16 >> 3) << 11 | (g as u16 >> 2) << 5 | b as u16 >> 3).to_le_bytes()),
                             RGB24 => dst[p..p + 3].copy_from_slice(&[r, g, b]),
@@ -253,6 +266,70 @@ impl Image {
         }
         Some(size)
     }
+}
+
+/// Where a picture is in a buffer, as an MMAL port describes it: its format, `stride` pixels
+/// per row, `height` rows per plane, `w` x `h` of it visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub enc: u32,
+    pub stride: u32,
+    pub height: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Convert and scale the picture `si` in `src` to `so` in `dst`: the bytes reading the whole
+/// picture, [`Image::scale`] and [`Image::write`] give, made a band of output rows at a time as
+/// the ISP works through its tiles. Besides the two buffers it holds two source rows and one
+/// band, whatever the sizes (a whole 16384x16384 picture in the working form is 805 MB).
+/// Returns the bytes used (the output's frame size), None if a format is not handled or `dst`
+/// is too small.
+pub fn convert(si: Layout, src: &[u8], so: Layout, dst: &mut [u8]) -> Option<u32> {
+    const BAND: u32 = 16;
+    frame_size(si.enc, si.stride, si.height)?;
+    let size = frame_size(so.enc, so.stride, so.height)?;
+    if (dst.len() as u64) < size as u64 || so.stride < so.w || so.height < so.h { return None; }
+    let (iw, ih, ow, oh) = (si.w, si.h, so.w, so.h);
+    // 16.16 fixed point, as `Image::scale`
+    let step = |src: u32, dst: u32| ((src as u64) << 16) / dst.max(1) as u64;
+    let (sx, sy) = (step(iw, ow), step(ih, oh));
+    let mut rows: Vec<(u32, Image)> = Vec::new();
+    let mut row0 = 0;
+    while row0 < oh {
+        let n = BAND.min(oh - row0);
+        let mut band = Image::new(ow, n);
+        if iw > 0 && ih > 0 {
+            for r in 0..n {
+                let fy = (((row0 + r) as u64 * sy + sy / 2).saturating_sub(0x8000) as u32).min((ih - 1) << 16);
+                let (y0, y1) = (fy >> 16, ((fy >> 16) + 1).min(ih - 1));
+                rows.retain(|e| e.0 == y0 || e.0 == y1);
+                for y in [y0, y1] {
+                    if !rows.iter().any(|e| e.0 == y) { rows.push((y, Image::read_rows(si.enc, si.stride, si.height, iw, y, 1, src)?)); }
+                }
+                let row = |y: u32| &rows.iter().find(|e| e.0 == y).unwrap().1;
+                let (a, b) = (row(y0), row(y1));
+                let ay = fy & 0xffff;
+                for col in 0..ow {
+                    let fx = ((col as u64 * sx + sx / 2).saturating_sub(0x8000) as u32).min((iw - 1) << 16);
+                    let (x0, ax) = ((fx >> 16) as usize, fx & 0xffff);
+                    let x1 = (x0 + 1).min(iw as usize - 1);
+                    let sample = |pa: &[u8], pb: &[u8]| -> u8 {
+                        let top = pa[x0] as u32 * (0x10000 - ax) + pa[x1] as u32 * ax;
+                        let bot = pb[x0] as u32 * (0x10000 - ax) + pb[x1] as u32 * ax;
+                        (((top >> 16) * (0x10000 - ay) + (bot >> 16) * ay + 0x8000) >> 16) as u8
+                    };
+                    let k = (r * ow + col) as usize;
+                    band.y[k] = sample(&a.y, &b.y);
+                    band.u[k] = sample(&a.u, &b.u);
+                    band.v[k] = sample(&a.v, &b.v);
+                }
+            }
+        }
+        band.write_rows(so.enc, so.stride, so.height, oh, row0, dst)?;
+        row0 += n;
+    }
+    Some(size)
 }
 
 /// One decoded picture, as a decoder hands it out: 8-bit 4:2:0, luma `width` x `height` (the
@@ -600,6 +677,28 @@ pub(crate) mod tests {
         let st = stream(1920, 1080, 0);
         let s = parse_sps(&unescape(&st[5..])).unwrap();
         assert_eq!((s.width, s.height, s.visible), (1920, 1088, (1920, 1080)));
+    }
+
+    /// `convert`, band by band, gives the bytes of reading the whole picture, scaling it and
+    /// writing it, for every pair of formats, up- and downscaling, odd sizes and strides.
+    #[test]
+    fn convert_matches_the_whole_picture_path() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u32| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as u32 };
+        let fmts: Vec<u32> = YUV_FORMATS.iter().chain(RGB_FORMATS).copied().collect();
+        for case in 0..400 {
+            let (ie, oe) = (fmts[rnd(fmts.len() as u32) as usize], fmts[rnd(fmts.len() as u32) as usize]);
+            let (iw, ih) = (1 + rnd(70), 1 + rnd(70));
+            let (ow, oh) = (1 + rnd(70), 1 + rnd(70));
+            let si = Layout { enc: ie, stride: iw + rnd(3), height: ih + rnd(3), w: iw, h: ih };
+            let so = Layout { enc: oe, stride: ow + rnd(3), height: oh + rnd(3), w: ow, h: oh };
+            let src: Vec<u8> = (0..frame_size(ie, si.stride, si.height).unwrap()).map(|_| rnd(256) as u8).collect();
+            let size = frame_size(oe, so.stride, so.height).unwrap() as usize;
+            let (mut want, mut got) = (vec![0x5a; size], vec![0x5a; size]);
+            let whole = Image::read(ie, si.stride, si.height, iw, ih, &src).unwrap().scale(ow, oh).write(oe, so.stride, so.height, &mut want);
+            assert_eq!(convert(si, &src, so, &mut got), whole, "case {case}");
+            assert!(want == got, "case {case}: {si:?} -> {so:?}");
+        }
     }
 
     #[test]

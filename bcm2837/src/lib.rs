@@ -26,6 +26,48 @@ mod snapshot_tests;
 #[cfg(test)]
 mod v3d_tests;
 
+/// Test builds: host memory allocated per thread, for the tests that bound what a guest can
+/// make the host allocate (each test runs on a thread of its own).
+#[cfg(test)]
+pub(crate) mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn add(n: isize) {
+        let _ = NOW.try_with(|c| {
+            let v = c.get() + n;
+            c.set(v);
+            let _ = PEAK.try_with(|p| if v > p.get() { p.set(v) });
+        });
+    }
+
+    struct Probe;
+
+    unsafe impl GlobalAlloc for Probe {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 { add(l.size() as isize); unsafe { System.alloc(l) } }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 { add(l.size() as isize); unsafe { System.alloc_zeroed(l) } }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) { add(-(l.size() as isize)); unsafe { System.dealloc(p, l) } }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 { add(n as isize - l.size() as isize); unsafe { System.realloc(p, l, n) } }
+    }
+
+    #[global_allocator]
+    static PROBE: Probe = Probe;
+
+    /// What `f` returns, and the most bytes this thread had allocated at once while it ran,
+    /// above what it had before.
+    pub fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let base = NOW.with(|c| c.get());
+        PEAK.with(|p| p.set(base));
+        let r = f();
+        (r, (PEAK.with(|p| p.get()) - base).max(0) as usize)
+    }
+}
+
 pub use machine::{CoreState, Machine, Stop};
 
 /// The members of the family (`--model`): what the firmware reports and the device tree says,

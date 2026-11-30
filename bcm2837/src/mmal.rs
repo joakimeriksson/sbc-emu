@@ -19,8 +19,8 @@
 //!
 //! Messages are the 24-byte `mmal_msg_header` (magic, type, control service, context,
 //! status) and a type-specific body; layouts as `mmal-msg.h` in the kernel defines them.
-use crate::vchiq::{phys, read_bytes, write_bytes, Outbox};
-use crate::video::{self, mmal_fourcc, Image, Picture, VideoDecoder};
+use crate::vchiq::{phys, write_bytes, Outbox};
+use crate::video::{self, mmal_fourcc, Layout, Picture, VideoDecoder};
 use std::collections::VecDeque;
 
 pub const MAGIC: u32 = mmal_fourcc(b"mmal");
@@ -526,13 +526,18 @@ impl Mmal {
         self.buffers += 1;
     }
 
+    /// Where an input buffer's data is in RAM: (offset, bytes), within RAM.
+    fn input_range(&self, k: usize, i: usize, b: &[u8], ram_len: usize) -> Option<(usize, usize)> {
+        let (len, off) = (get32(b, buf::LENGTH) as usize, get32(b, buf::OFFSET) as usize);
+        // `buffer_mem` ends the buffer where RAM does
+        let (a, size) = self.buffer_mem(k, i, b, ram_len)?;
+        let n = len.min(size.saturating_sub(off));
+        Some((if n == 0 { 0 } else { a as usize + off }, n))
+    }
+
     /// An input buffer's data.
     fn input_data(&self, k: usize, i: usize, b: &[u8], ram: &[u8]) -> Vec<u8> {
-        let (len, off) = (get32(b, buf::LENGTH) as usize, get32(b, buf::OFFSET) as usize);
-        match self.buffer_mem(k, i, b, ram.len()) {
-            Some((a, size)) => read_bytes(ram, a + off as u64, len.min(size.saturating_sub(off))),
-            None => Vec::new(),
-        }
+        self.input_range(k, i, b, ram.len()).map_or(Vec::new(), |(a, n)| ram[a..a + n].to_vec())
     }
 
     /// Write `data` (a picture already laid out) into an output buffer and return it.
@@ -685,12 +690,12 @@ impl Mmal {
             let b = self.components[k].ports[inp].bufs.pop_front().unwrap();
             let flags = get32(&b, buf::FLAGS);
             let pts = Some(get64(&b, buf::PTS)).filter(|&t| t != TIME_UNKNOWN);
-            let data = self.input_data(k, inp, &b, ram);
+            // the picture is converted where it is, band by band (`video::convert`): no copy
+            // of it, and no whole picture in a working form, however large (16384 x 16384)
+            let src = self.input_range(k, inp, &b, ram.len()).filter(|r| r.1 > 0);
             let pi = &self.components[k].ports[inp];
             let (stride, rows, vw, vh) = pi.geometry();
-            // the working picture takes 3 bytes a pixel: no more pixels than RAM has bytes
-            let fits = vw as u64 * vh as u64 <= ram.len() as u64;
-            let img = if data.is_empty() || !fits { None } else { Image::read(pi.encoding, stride, rows, vw, vh, &data) };
+            let si = Layout { enc: pi.encoding, stride, height: rows, w: vw, h: vh };
             for o in first_out..self.components[k].ports.len() {
                 let po = &self.components[k].ports[o];
                 if !po.enabled || po.bufs.is_empty() { continue; }
@@ -698,11 +703,12 @@ impl Mmal {
                 let room = self.room(k, o, &b, ram.len());
                 let po = &self.components[k].ports[o];
                 let (ostride, orows, ow, oh) = po.geometry();
-                let pic = img.as_ref().filter(|_| po.encoding != STATS).and_then(|im| {
+                let so = Layout { enc: po.encoding, stride: ostride, height: orows, w: ow, h: oh };
+                let pic = src.filter(|_| po.encoding != STATS).and_then(|(a, n)| {
                     // a buffer too small for the picture comes back empty
                     let size = video::frame_size(po.encoding, ostride, orows).filter(|&n| n as usize <= room)?;
                     let mut d = vec![0u8; size as usize];
-                    im.scale(ow, oh).write(po.encoding, ostride, orows, &mut d)?;
+                    video::convert(si, &ram[a..a + n], so, &mut d)?;
                     Some(d)
                 });
                 let f = (flags & FLAG_EOS) | if pic.is_some() { FLAG_FRAME_END } else { 0 };
@@ -1183,6 +1189,35 @@ mod tests {
         let outs = c.buffer(isp, pin, hi, 8 * 4 * 3, 8 * 4 * 3, 0, 5);
         let Out::Data(o) = &outs[0] else { panic!() };
         assert_eq!((get32(o, buf::DRV_PORT), get32(o, buf::LENGTH)), (pout, 0), "too small (RAM ends first): back empty");
+    }
+
+    /// The ISP converts a large input where it is, band by band: no copy of the input and no
+    /// whole picture in the 4:4:4 working form (for the 16384 x 16384 the drivers allow that
+    /// was 805 MB of host memory, plus the copy). A 2048 x 2048 RGB24 input (12 MiB) scaled to
+    /// 64 x 64 now takes a few KiB of host memory.
+    #[test]
+    fn isp_host_memory_does_not_follow_the_input_size() {
+        let mut c = Client::new();
+        let (isp, _, _) = c.create("ril.isp");
+        let pin = port_handle(&c.port(isp, PORT_INPUT, 0));
+        let pout = port_handle(&c.port(isp, PORT_OUTPUT, 0));
+        let (w, h) = (2048, 2048);
+        let in_size = w * h * 3;
+        assert_eq!(c.set_format(isp, PORT_INPUT, 0, video::RGB24, w, h, in_size), ST_SUCCESS);
+        assert_eq!(c.set_format(isp, PORT_OUTPUT, 0, video::I420, 64, 64, 64 * 64 * 3 / 2), ST_SUCCESS);
+        for p in [pin, pout] { c.param_set(isp, p, PARAM_ZERO_COPY, &words(&[1])); }
+        c.sync(COMPONENT_ENABLE, &words(&[isp]));
+        c.action(isp, pin, ACTION_ENABLE);
+        c.action(isp, pout, ACTION_ENABLE);
+        // red
+        for px in c.ram[0x10_0000..0x10_0000 + in_size as usize].chunks_mut(3) { px.copy_from_slice(&[255, 0, 0]); }
+        let (hi, ho) = (c.import(0x10_0000, in_size), c.import(0xe0_0000, 64 * 64 * 3 / 2));
+        c.buffer(isp, pout, ho, 64 * 64 * 3 / 2, 0, 0, TIME_UNKNOWN);
+        let (outs, peak) = crate::alloc_probe::peak(|| c.buffer(isp, pin, hi, in_size, in_size, 0, 5));
+        let Out::Data(o) = &outs[0] else { panic!() };
+        assert_eq!(get32(o, buf::LENGTH), 64 * 64 * 3 / 2);
+        assert_eq!((c.ram[0xe0_0000 + 64 * 63 + 63], c.ram[0xe0_0000 + 64 * 64]), (82, 90), "BT.601 red: Y 82, U 90");
+        assert!(peak < 256 << 10, "{peak} bytes of host memory for one picture");
     }
 
     /// A non-zero-copy output port: an empty end-of-stream buffer is followed by the 8-byte
