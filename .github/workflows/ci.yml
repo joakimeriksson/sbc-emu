@@ -76,3 +76,6 @@ jobs:
         run: |
           sh tools/wasm-build.sh
           node tools/wasm-shader-jit-check.mjs 20000
+      # a GPU compute launch as CUDA makes them on the Jetsons, and again after the CPU's JIT freed the table
+      - name: GPU compute in the browser build
+        run: node tests/gpu/orin/wasm-compute.mjs

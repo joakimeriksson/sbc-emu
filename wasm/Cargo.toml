@@ -20,6 +20,7 @@ starfive-jh7110 = { path = "../starfive-jh7110" }
 rk3588 = { path = "../rk3588" }
 tegra210 = { path = "../tegra210" }
 tegra234 = { path = "../tegra234" }
+maxwell = { path = "../maxwell" }
 maxwell-shader = { path = "../maxwell-shader" }
 vc4-3d = { path = "../vc4-3d" }
 simd-jit = { path = "../simd-jit" }

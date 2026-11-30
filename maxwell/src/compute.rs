@@ -261,10 +261,11 @@ impl Compute {
         // SBC_TRACE_LAUNCHES: each launch's program and grid (to find a kernel to trace)
         static LAUNCHES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *LAUNCHES.get_or_init(|| std::env::var_os("SBC_TRACE_LAUNCHES").is_some());
-        let started = std::time::Instant::now();
+        // (the host clock only when tracing: Instant::now panics in the browser, wasm32 has none)
+        let started = trace.then(std::time::Instant::now);
         if let Some(program) = pipe.program(base, launch.entry, mem) {
             self.run(&launch, &program, pipe, mem);
-            if trace {
+            if let Some(started) = started {
                 let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
                 eprintln!(
                     "[launch] {} program {:#x} groups {:?} threads {:?}: {} workers{why}, {:.1} ms",
@@ -441,9 +442,90 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
     pipe.cbufs_changed = true;
 }
 
+/// A known-answer launch through the whole path: the descriptor and program read from memory,
+/// four workgroups that each store a word, and the release semaphore; then `between`, and the
+/// same launch again with the same compiled program. The browser build runs it
+/// (`sbc_gpu_compute_check`, tests/gpu/orin/wasm-check.sh): a launch must not need anything
+/// wasm32 lacks (a host clock, threads), and a shader the JIT compiled must survive the CPU's
+/// JIT freeing the page's function table (what `between` does there). Err says what differed.
+pub fn check_launch(between: &mut dyn FnMut()) -> Result<(), String> {
+    struct Ram(Vec<u8>);
+    impl Memory for Ram {
+        fn read(&self, a: u64, out: &mut [u8]) {
+            for (k, b) in out.iter_mut().enumerate() {
+                *b = self.0.get(a as usize + k).copied().unwrap_or(0);
+            }
+        }
+        fn write(&mut self, a: u64, data: &[u8]) {
+            for (k, &b) in data.iter().enumerate() {
+                if let Some(r) = self.0.get_mut(a as usize + k) {
+                    *r = b;
+                }
+            }
+        }
+    }
+    // Maxwell encodings (an instruction's top 16 bits, guard always, fields: position, length, value)
+    let word = |top: u64, fields: &[(u32, u32, u64)]| fields.iter().fold(top << 48 | 7 << 16, |w, &(pos, len, v)| w | (v & ((1 << len) - 1)) << pos);
+    let code = [
+        word(0xf0c8, &[(0, 8, 0), (20, 8, 0x25)]),                                  // r0 = the workgroup's x
+        word(0x3848, &[(0, 8, 3), (8, 8, 0), (20, 19, 2)]),                         // r3 = r0 << 2
+        word(0x0100, &[(0, 8, 1), (12, 4, 15), (20, 32, 0x5eed_0000)]),             // r1 = 0x5eed0000
+        word(0x3810, &[(0, 8, 1), (8, 8, 1), (20, 19, 0)]),                         // r1 += 0 (an ALU op on it)
+        word(0xeed8, &[(0, 8, 1), (8, 8, 3), (20, 24, 0x1100), (48, 3, 4)]),        // [r3 + 0x1100] = r1
+        0xe300_0000_0007_000f,                                                      // exit
+    ];
+    const PROGRAM: u64 = 0x400;
+    const QMD: u64 = 0x200;
+    const SEMAPHORE: u64 = 0x1000;
+    let mut mem = Ram(vec![0; 0x2000]);
+    // a scheduling word before every three instructions
+    let words = code.chunks(3).flat_map(|group| std::iter::once(&0x001f_8000_fc00_07e0u64).chain(group));
+    mem.write(PROGRAM, &words.flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let mut qmd = [0u32; 64];
+    qmd[12] = 4; // workgroups: 4 x 1 x 1
+    qmd[13] = 1 | 1 << 16;
+    qmd[18] = 1 << 16; // threads: 1 x 1 x 1
+    qmd[19] = 1 | 1 << 16;
+    qmd[6] = 1 << 10; // release 0: one word
+    (qmd[23], qmd[24], qmd[25]) = (SEMAPHORE as u32, 1 << 31, 0xc0ffee);
+    mem.write(QMD, &qmd.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let (mut compute, mut pipe) = (Compute::default(), Pipe::default());
+    compute.method(0x1608, (PROGRAM >> 32) as u32, &mut pipe, &mut mem, 0);
+    compute.method(0x160c, PROGRAM as u32, &mut pipe, &mut mem, 0);
+    for launch in 1..=2 {
+        if launch == 2 {
+            between();
+            mem.write(0x1100, &[0; 20]);
+            mem.write(SEMAPHORE, &[0; 4]);
+        }
+        compute.launch_at(QMD, &mut pipe, &mut mem, 1234);
+        let read = |a: u64| {
+            let mut b = [0; 4];
+            mem.read(a, &mut b);
+            u32::from_le_bytes(b)
+        };
+        if !pipe.errors.is_empty() {
+            return Err(format!("launch {launch}: {:?}", pipe.errors));
+        }
+        let stored: Vec<u32> = (0..5).map(|g| read(0x1100 + 4 * g)).collect();
+        if stored != [0x5eed_0000, 0x5eed_0000, 0x5eed_0000, 0x5eed_0000, 0] {
+            return Err(format!("launch {launch}: stored {stored:x?}"));
+        }
+        if read(SEMAPHORE) != 0xc0ffee || compute.launches != launch {
+            return Err(format!("launch {launch}: semaphore {:#x}, {} launches", read(SEMAPHORE), compute.launches));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_through_memory() {
+        check_launch(&mut || {}).unwrap();
+    }
 
     #[test]
     fn descriptors() {
