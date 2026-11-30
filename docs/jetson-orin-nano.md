@@ -781,11 +781,12 @@ same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2),
 `tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
 8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
 
-The list has 64 programs. With `--threads multi` all 64 pass (316 s on an Apple M5 Max shared with
-other builds, load 15-25); with `--threads single` 62 pass in 285 s: `simpleCUBLAS` and
-`matrixMulCUBLAS` give wrong results there, though they pass on their own in `single` and in
-`multi` (below). The GPU stays powered while they run, except for `idle`, which lets Linux
-runtime-suspend it:
+The list has 64 programs. All 64 pass in most `--threads single` runs (266-285 s on an Apple M5 Max
+shared with other builds, load 5-35; one `multi` run took 303 s at load 30);
+`simpleCUBLAS`, and less often `matrixMulCUBLAS`, sometimes give wrong results (below): in
+seven `single` runs of the list (two and two at once), three had such a failure, and so did one
+`multi` run at load 30. The GPU stays powered while they run, except for `idle`, which lets
+Linux runtime-suspend it:
 
 - utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
   `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
@@ -926,10 +927,13 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
   hang with a channel at a semaphore acquire that nothing releases; `simplePrintf` and
   `simpleCooperativeGroups` call the driver's routines through a register (CALL.ABS.NOINC Rn,
-  not decoded). `simpleCUBLAS` and `matrixMulCUBLAS` give wrong results (no emulator message)
-  in the `single`-mode run of the whole list, after the other samples; they pass when run on their
-  own in `single` (five times in a row) and in the `multi` run of the list. Which of cuBLAS's
-  kernels they get may depend on timing; one of those computes wrongly here.
+  not decoded). `simpleCUBLAS` and `matrixMulCUBLAS` sometimes give wrong results (no emulator
+  message) in runs of the whole list, in either mode, more often on a busy host; they pass when
+  run on their own. Both run cuBLAS's SM87 SGEMM as serial split-K (grid z = 2, the slices
+  handing off through a semaphore in global memory) and get that same kernel in passing and
+  failing runs. MEMBAR.GPU and `.STRONG.GPU` accesses now order the host's memory accesses
+  across GPU workers, and the semaphores read 0 before and 2 after every launch in a failing
+  run, so the handoff completes; the cause is not found yet.
 - The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
   register, generic LD without a uniform register (0x380), and DSETP's MIN form (only MAX was
   seen); a kernel stops at the first such
@@ -946,9 +950,12 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   - `highest_reg` counts uniform registers, so a kernel's register memset is too large.
 - Engine state (3D and compute) and subchannel classes are kept per channel, as the
   channel's context in memory would hold them. A channel that a runlist update or the GPU's
-  reset (runtime suspend) takes out keeps them for when it comes back with the same id,
-  instance block and USERD, and its USERD's GP_GET where it left it; otherwise a channel starts
-  afresh. So two CUDA streams of one context each have their own engine state, and a new
+  reset (runtime suspend) takes out keeps them (not its engines' workers and caches) for when
+  it comes back with the same id, instance block and USERD, and its USERD's GP_GET where it
+  left it. A channel nvgpu unbound (CLEAR_CHANNEL in its CHRAM word, when it frees it) before
+  the runlist update starts afresh unless a GPU reset came in between (runtime suspend unbinds
+  every channel, then resets); so does one that never finished an entry, except through a
+  reset. So two CUDA streams of one context each have their own engine state, and a new
   process that gets the same id and addresses while the old channel is still in the runlist
   inherits its state. Ampere's QMDs carry most compute state, so neither has mattered so far.
 
