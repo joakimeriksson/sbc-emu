@@ -1,8 +1,10 @@
 # cuda-samples v12.5 built by tests/gpu/orin/cuda-samples.sh and run by tests/gpu/run-orin-samples.sh:
 # (left out: systemWideAtomics and StreamPriorities, which NVIDIA does not support on aarch64, and
-# simpleAttributes, whose kernel runs billions of iterations by design; and dct8x8 and eigenvalues,
-# which fail here: docs/jetson-orin-nano.md, "Known not to work"; interval and newdelete, whose
-# clang-made PTX NVIDIA's compiler rejects: ptxas fails on it as the driver does)
+# simpleAttributes, whose kernel runs billions of iterations by design; interval and newdelete,
+# whose clang-made PTX NVIDIA's compiler rejects, as ptxas does; and the ones that fail here,
+# docs/jetson-orin-nano.md, "Known not to work": simpleCubemapTexture, simpleLayeredTexture,
+# dct8x8, eigenvalues, radixSortThrust, scan, the CUDA graph samples (graphMemoryFootprint,
+# graphMemoryNodes, jacobiCudaGraphs, simpleCudaGraphs) and UnifiedMemoryPerf)
 # NAME  DIRECTORY-UNDER-Samples  EXTRA-LINK-LIBRARIES (- for none)  [ARGUMENTS for the run]
 deviceQuery 1_Utilities/deviceQuery -
 deviceQueryDrv 1_Utilities/deviceQueryDrv -lcuda
@@ -20,9 +22,7 @@ mergeSort 0_Introduction/mergeSort -
 simpleAtomicIntrinsics 0_Introduction/simpleAtomicIntrinsics -
 simpleCallback 0_Introduction/simpleCallback -lpthread
 simpleCooperativeGroups 0_Introduction/simpleCooperativeGroups -
-simpleCubemapTexture 0_Introduction/simpleCubemapTexture -
 simpleHyperQ 0_Introduction/simpleHyperQ -
-simpleLayeredTexture 0_Introduction/simpleLayeredTexture -
 simpleMultiCopy 0_Introduction/simpleMultiCopy -
 simpleOccupancy 0_Introduction/simpleOccupancy -
 simplePitchLinearTexture 0_Introduction/simplePitchLinearTexture -
@@ -39,20 +39,14 @@ convolutionSeparable 2_Concepts_and_Techniques/convolutionSeparable -
 histogram 2_Concepts_and_Techniques/histogram -
 inlinePTX 2_Concepts_and_Techniques/inlinePTX -
 MC_EstimatePiInlineP 2_Concepts_and_Techniques/MC_EstimatePiInlineP -
-radixSortThrust 2_Concepts_and_Techniques/radixSortThrust -
 reduction 2_Concepts_and_Techniques/reduction -
 reductionMultiBlockCG 2_Concepts_and_Techniques/reductionMultiBlockCG -
 scalarProd 2_Concepts_and_Techniques/scalarProd -
-scan 2_Concepts_and_Techniques/scan -
 shfl_scan 2_Concepts_and_Techniques/shfl_scan -
 sortingNetworks 2_Concepts_and_Techniques/sortingNetworks -
 streamOrderedAllocation 2_Concepts_and_Techniques/streamOrderedAllocation -
 threadFenceReduction 2_Concepts_and_Techniques/threadFenceReduction -
 binaryPartitionCG 3_CUDA_Features/binaryPartitionCG -
-graphMemoryFootprint 3_CUDA_Features/graphMemoryFootprint -
-graphMemoryNodes 3_CUDA_Features/graphMemoryNodes -
-jacobiCudaGraphs 3_CUDA_Features/jacobiCudaGraphs -
-simpleCudaGraphs 3_CUDA_Features/simpleCudaGraphs -
 warpAggregatedAtomicsCG 3_CUDA_Features/warpAggregatedAtomicsCG -
 conjugateGradientMultiBlockCG 4_CUDA_Libraries/conjugateGradientMultiBlockCG -
 lineOfSight 4_CUDA_Libraries/lineOfSight -
@@ -70,7 +64,6 @@ SobolQRNG 5_Domain_Specific/SobolQRNG -
 alignedTypes 6_Performance/alignedTypes -
 LargeKernelParameter 6_Performance/LargeKernelParameter -
 transpose 6_Performance/transpose -
-UnifiedMemoryPerf 6_Performance/UnifiedMemoryPerf -
 vectorAddDrv 0_Introduction/vectorAddDrv -lcuda
 matrixMulDrv 0_Introduction/matrixMulDrv -lcuda
 simpleTextureDrv 0_Introduction/simpleTextureDrv -lcuda

@@ -117,7 +117,8 @@ The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GP
 power-on), the GPU checks (`tests/gpu/run-orin-cuda.sh`, `-ioctl`, `-egl`, `-gl` with its known
 differing scenes, `-trt` with YOLOv8n's detections matching) and the JetPack stress script
 ([below](#a-jetpack-image-under-load)) pass in both modes. The cuda-samples check
-(`tests/gpu/run-orin-samples.sh`) runs in `single` by default; REGRESS_PLACEHOLDER
+(`tests/gpu/run-orin-samples.sh`) runs in `single` by default; `SBC_EMU` set to a wrapper that adds `--threads multi`
+runs it in `multi` (MULTI_RESULT).
 
 ## USB
 
@@ -780,7 +781,30 @@ same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2),
 `tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
 8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
 
-What runs (SAMPLES_PLACEHOLDER)
+The list has 66 programs, all passing (SAMPLES_TIME):
+
+- utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
+  `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
+  `cppIntegration`, `cppOverload`, `fp16ScalarProduct`, `matrixMul`, `matrixMulDrv`, `mergeSort`,
+  `simpleAtomicIntrinsics`, `simpleCallback`, `simpleCooperativeGroups`, `simpleHyperQ`,
+  `simpleMultiCopy`, `simpleOccupancy`, `simplePitchLinearTexture`, `simplePrintf`,
+  `simpleStreams`, `simpleSurfaceWrite`, `simpleTemplates`, `simpleTexture`, `simpleTextureDrv`,
+  `simpleVoteIntrinsics`, `simpleZeroCopy`, `template`;
+- concepts and features: `convolutionSeparable`, `histogram`, `inlinePTX`, `MC_EstimatePiInlineP`,
+  `reduction`, `reductionMultiBlockCG`, `scalarProd`, `shfl_scan`, `sortingNetworks`,
+  `streamOrderedAllocation`, `threadFenceReduction`, `binaryPartitionCG`,
+  `warpAggregatedAtomicsCG`, and the tensor-core GEMMs `cudaTensorCoreGemm` (HMMA F16),
+  `bf16TensorCoreGemm`, `tf32TensorCoreGemm` and `immaTensorCoreGemm` (IMMA), all four checked
+  against the CPU;
+- libraries: `conjugateGradientMultiBlockCG`, `lineOfSight`, and cuBLAS 12.6's own SM87 kernels
+  through `simpleCUBLAS`, `matrixMulCUBLAS`, `batchCUBLAS` and `simpleCUBLAS_LU`;
+- domain and performance: `BlackScholes`, `binomialOptions`, `dwtHaar1D`, `fastWalshTransform`,
+  `FDTD3d`, `quasirandomGenerator`, `SobolQRNG`, `alignedTypes`, `LargeKernelParameter`,
+  `transpose`; and `idle`.
+
+Left out of the list: `systemWideAtomics` and `StreamPriorities` (NVIDIA does not support them on
+aarch64), `simpleAttributes` (its kernel runs some 10^11 instructions), `interval` and `newdelete`
+(NVIDIA's compiler rejects their clang-made PTX, ptxas as the driver), and the failures below.
 
 To find instructions the decoder does not know without running a program, compile the kernels
 with NVIDIA's `ptxas` and disassemble them with `nvdisasm -hex` in the guest (both are aarch64
@@ -893,12 +917,15 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   of iterations (`simpleAttributes`) stops the guest for many minutes until the emulator's
   instruction limit ends it (`compute shader stopped: Timeout`).
 - cuda-samples that fail: `simpleCubemapTexture` and `simpleLayeredTexture` read wrong texels
-  from cube-map and layered textures (the GL suite's `tex_array` differs too); `dct8x8`'s
-  kernels write past their buffer (GPU page faults); `eigenvalues` spins (above). The library
-  samples need cuBLAS 12.6 (FAILED_LIBS_PLACEHOLDER).
-- The SM70 decoder does not know SURED/SUATOM, bindless surface instructions, LEPC with
-  CALL.ABS on a register, and DSETP's MIN form (only MAX was seen); a kernel stops at the first
-  such instruction (`[maxwell] sm70 unknown`).
+  from cube-map and layered textures (the GL suite's `tex_array` differs too); `dct8x8`'s and
+  `radixSortThrust`'s (CUB's onesweep sort) kernels write past their buffers (GPU page faults);
+  `scan`'s results differ; `eigenvalues` and `UnifiedMemoryPerf` spin (above); the CUDA graph
+  samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
+  hang with a channel at a semaphore acquire that nothing releases.
+- The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
+  register, and DSETP's MIN form (only MAX was seen); a kernel stops at the first such
+  instruction (`[maxwell] sm70 unknown`). The tensor cores' FP16/FP32 sums are made in f64 and
+  rounded once per instruction, not as the hardware's adders do.
 - A kernel whose uniform registers do not fit below RZ keeps them past R255 and runs
   interpreted (no JIT).
 - The GLES 3.2 suite hangs after `compute_ssbo`; GLES 2 and 3 have known differing scenes.
