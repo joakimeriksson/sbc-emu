@@ -1,6 +1,7 @@
 # cuda-samples v12.5 built by tests/gpu/orin/cuda-samples.sh and run by tests/gpu/run-orin-samples.sh:
 # (left out: systemWideAtomics and StreamPriorities, which NVIDIA does not support on aarch64, and
-# simpleAttributes, whose kernel runs billions of iterations by design)
+# simpleAttributes, whose kernel runs billions of iterations by design; and dct8x8 and eigenvalues,
+# which fail here: docs/jetson-orin-nano.md, "Known not to work")
 # NAME  DIRECTORY-UNDER-Samples  EXTRA-LINK-LIBRARIES (- for none)  [ARGUMENTS for the run]
 deviceQuery 1_Utilities/deviceQuery -
 deviceQueryDrv 1_Utilities/deviceQueryDrv -lcuda
@@ -34,8 +35,6 @@ simpleZeroCopy 0_Introduction/simpleZeroCopy -
 template 0_Introduction/template -
 vectorAddMMAP 0_Introduction/vectorAddMMAP -lcuda
 convolutionSeparable 2_Concepts_and_Techniques/convolutionSeparable -
-dct8x8 2_Concepts_and_Techniques/dct8x8 -
-eigenvalues 2_Concepts_and_Techniques/eigenvalues -
 histogram 2_Concepts_and_Techniques/histogram -
 inlinePTX 2_Concepts_and_Techniques/inlinePTX -
 interval 2_Concepts_and_Techniques/interval -

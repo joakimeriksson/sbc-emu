@@ -882,8 +882,8 @@ fn decode_ops(addr: u32, w: W) -> Option<Vec<Op>> {
                 cmp: FCmpArgs { a: s.a, am: s.am, b, bm, cond: w.f(76, 4) as u8, ftz: false, bop: w.bop(74)?, p: w.pred(87, 90) },
             }
         }
-        // BREV
-        (0x101, false) => {
+        // BREV, UBREV
+        (0x101, false) | (0x03e, true) => {
             let (a, mut ops) = match s.b {
                 Src::Reg(r) => (r, Vec::new()),
                 b => (scratch(), vec![Op::Mov { d: scratch(), b, lanes: 15 }]),
@@ -1469,6 +1469,8 @@ mod tests {
         assert_eq!(ops(0x044fe40000000200_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: true }]);
         assert_eq!(ops(0x044fe40000000000_000000180004781a), vec![Op::Sgxt { d: 4, a: 0, b: Src::Imm(0x18), signed: false }]);
         assert_eq!(ops(0x000fe20000000000_000000030205721b), vec![Op::Bmsk { d: 5, a: 2, b: Src::Reg(3), wrap: false }]);
+        // UBREV UR4, UR5 (SobolQRNG, JIT-compiled by the driver)
+        assert_eq!(ops(0x000fe20008000000_00000005000472be), vec![Op::Bfe { d: ur(4), a: ur(5), b: Src::Imm(32 << 8), signed: false, rev: true, cc: false }]);
         // surfaces (ptxas for sust.b/suld.b/sust.p, nvdisasm): SUST.D.BA.2D.STRONG.SM.TRAP [R8], R18,
         // 0x0, 0x5c; SULD.D.BA.2D.128 R4, [R8], 0x0, 0x5c; SULD.D.BA.3D R13, [R28], 0x0, 0x5e;
         // SUST.P.2D [R8], R24, 0x0, 0x5c

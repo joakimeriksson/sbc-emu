@@ -247,6 +247,34 @@ which can be larger than the file. Linux rejects a GPT whose usable area (`LastU
 the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
 backup partition entries and the backup header. The extra sectors read as zeros.
 
+### A JetPack image under load
+
+`scripts/jetson-orin-nano-jetpack-stress.txt` logs in to such an image (jetson/jetson) and loads
+all six cores: six `gcc -O2` builds of one generated 3000-function C program at once, whose
+programs must print the same sum; six `dd | md5sum` pipelines; Python's sqlite3 and hashlib; a
+60 s `stress-ng --verify` run of CPU, memory and pipe stressors if the image has stress-ng; no
+oops, lockup, RCU stall or hung task in the kernel log. Then it reboots the guest and logs in
+again.
+
+```sh
+target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --gpu on --threads multi \
+  --uart-driver tegra --usb-drive UGV_Rover_jetson_ros2.img --kernel Image --initrd initrd \
+  --append "root=PARTUUID=8600166a-556f-4e5d-809c-f1f87429d466 rw rootwait rootfstype=ext4 console=ttyTCU0,115200 net.ifnames=0" \
+  --script scripts/jetson-orin-nano-jetpack-stress.txt --timeout 3000
+```
+
+On Waveshare's UGV Rover image (JetPack 6.0, L4T R36.3, its own kernel and initrd) it passes in
+363 s with `--threads multi` and 796 s with `--threads single` (Apple M5 Max, host load 10-15).
+Also run by hand on that image with `--threads multi`: stress-ng 0.13.12 (Ubuntu 22.04's,
+installed over `--net nat`) for 3 minutes, `--cpu 6 --cpu-method all --vm 2 --vm-bytes 128M --hdd 1
+--verify` then `--matrix 6 --switch 2 --pipe 2 --verify`, both successful; `nvpmodel -q` (10W),
+`jetson_clocks --show`, `tegrastats`; and NVIDIA's cuda-samples (built with `PTX_ISA=7.8`, below)
+on the image's own R36.3 driver stack (CUDA 12.2 with CUDA 12.6's runtime): `deviceQuery`,
+`vectorAdd`, `matrixMul`, `reduction`, `bandwidthTest`, `cudaTensorCoreGemm` (checked against the
+CPU) and the idle test pass. With `--net nat` the guest's clock jumps when timesyncd gets the
+time from sbc-net's SNTP server, as on a module without its RTC set: a stress-ng run that spans
+the jump reports a run time of months.
+
 ## Console: ttyTCU0
 
 JetPack's kernels name `console=ttyTCU0`: the Tegra Combined UART. The CPUs reach the debug UART
@@ -724,6 +752,38 @@ render node using the Host1x/VIC discovery path, and the stock fuse driver
 reports the Tegra234 A01 identity. The GPU runs on the driver's silicon path (below);
 `--gpu qt` keeps NVIDIA's QT pre-silicon platform, where nvgpu boots the falcons
 non-secure and without the PMU (and without devfreq).
+
+### NVIDIA's cuda-samples
+
+`sh tests/gpu/run-orin-samples.sh [NAME...]` builds [NVIDIA's cuda-samples](https://github.com/NVIDIA/cuda-samples)
+(v12.5) for the Orin and runs them on the CUDA fixture's R36.4.4 driver: the list is
+`tests/gpu/orin/samples.txt`, one boot for all of them. A sample passes when it exits with 0
+and no kernel of it was stopped by the emulator (an instruction it does not know, a GPU page
+fault, a timeout); each prints a `SAMPLE_RESULT` line, and the serial log is kept in
+`cache/cuda-samples/run.log`.
+
+The samples are built on the host without NVIDIA's host tools (`tests/gpu/orin/cuda-samples.sh`,
+which also downloads the pinned CUDA 12.6 packages from NVIDIA's public Jetson repository):
+clang (LLVM with the NVPTX target, `brew install llvm`) compiles each sample's kernels to PTX for
+sm_87, `tests/gpu/orin/fatbin.py` packs the PTX in a fat binary, clang compiles the host side with
+it embedded and rust-lld links it against CUDA 12.6's `libcudart.so.12`. In the guest NVIDIA's
+driver JIT-compiles the PTX for SM87, as for a program built with
+`nvcc -gencode arch=compute_87,code=compute_87`. The tensor-core GEMMs are built for 256 × 256 × 256
+matrices (their own size is 4096 and up) with their CPU check on. `PTX_ISA=7.8` builds the
+same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2), into
+`cache/cuda-samples/bin-ptx78`.
+
+`tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
+8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
+
+What runs (SAMPLES_PLACEHOLDER)
+
+To find instructions the decoder does not know without running a program, compile the kernels
+with NVIDIA's `ptxas` and disassemble them with `nvdisasm -hex` in the guest (both are aarch64
+programs from the `cuda-nvcc-12-6` and `cuda-nvdisasm-12-6` packages), then
+`cargo run -p maxwell-shader --example sm70check -- LISTING` lists each unknown opcode once, with
+NVIDIA's text for it. `SBC_DUMP_SHADERS=DIR` saves the code the driver's JIT made, for
+`nvdisasm -b SM87`. `SBC_TRACE_COMPUTE=1` prints every compute-class method.
 
 ### Silicon path
 
