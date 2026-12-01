@@ -38,13 +38,18 @@ runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
 browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back ends (AArch64,
 x86-64, WebAssembly). The counts live in a fixed table of 32,768 sets of two entries, indexed by
-a multiplicative hash of the virtual PC. A block that is not in its set takes the entry with the
-lower count and goes on from that count plus one, so blocks that share a set and run in turn
-still reach the threshold: among them one is compiled at the latest after `2 × hot` of their
-runs. All counts are halved every `32,768 × hot / 4` counted runs, so an inherited count does not
-make cold code compile early. The table used to be direct-mapped and reset a count on every
-collision; two busybox functions 0x40004 apart, run in turn by a shell loop, then reset each
-other for good and stayed in the interpreter (`arm-a64/tests/jit_hot.rs`).
+a multiplicative hash of the virtual PC; each entry holds one block and its own count. A block
+that is not in its set starts at 1 in a free or compiled block's entry, else in the entry with
+the lower count (the first on a tie). The entry that is ahead is kept while newcomers take
+turns in the other one, so blocks that share a set and run in turn are compiled one after
+another, and code that runs once never gets a count it did not earn. All counts are halved
+every `2 × 32,768 × hot` counted runs (at least 4,096), so the entry of a block that stopped
+running does not hold its set for good; in exchange a block has to run about `hot` times
+within such a period (524,288 interpreted block starts at `hot` = 8) to be compiled. The table
+used to be direct-mapped and reset a count on every collision: two busybox functions 0x40004
+apart, run in turn by a shell loop, then reset each other for good and stayed in the
+interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks, working sets of up to 40,000
+evenly used blocks, one-off code next to a loop, and a block that stopped running.
 
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
 with `--no-display`; single runs, some next to other jobs, so ±10%):

@@ -260,29 +260,32 @@ impl Jit {
 
     /// Count one execution of block `k` (not compiled); true once it is hot.
     ///
-    /// A set holds `HOT_WAYS` blocks. A block that is not in its set takes the entry with the
-    /// lowest count and goes on from that count plus one (as "space-saving" counting does), so
-    /// no execution is lost: the counts of a set only grow, and among blocks that keep running
-    /// in one set one reaches `hot` within `HOT_WAYS * hot` executions and is compiled. Blocks
-    /// that share a set and run in turn all get compiled, which a counter reset on every
-    /// collision never did. A newcomer may inherit a count it did not earn, so all counts are
-    /// halved every `HOT_SETS * hot / 4` executions (at least 4096): cold code still needs
-    /// about `hot` runs, and a block whose set runs `HOT_WAYS * hot` times between two
-    /// halvings (blocks in a loop do) is compiled.
+    /// A set holds `HOT_WAYS` (2) blocks with their own counts. A block that is not in its set
+    /// starts at 1 in a free or compiled entry, else in the entry with the lower count (way 0
+    /// on a tie). So the entry ahead is kept while newcomers take turns in the other one:
+    /// blocks that share a set and run in turn get compiled one after another (a counter that
+    /// a collision resets, as before, compiled none of them), and a block that runs once never
+    /// gets a count it did not earn. All counts are halved every `2 * sets * hot` counted runs
+    /// (at least 4096), so an entry of a block that stopped running does not hold its set
+    /// for good; a block must run about `hot` times within such a period to be compiled.
     fn count_hot(&mut self, k: (u64, u64)) -> bool {
         self.hot_tick += 1;
-        if self.hot_tick >= ((self.hot_mask as u64 + 1) * (self.hot as u64 / 4)).max(1 << 12) {
+        if self.hot_tick >= ((self.hot_mask as u64 + 1) * self.hot as u64 * 2).max(1 << 12) {
             self.hot_tick = 0;
             for e in self.hotc.iter_mut() { if e.2 != HOT_DONE { e.2 /= 2; } }
         }
         let s = hot_set(k.0, self.hot_mask) * HOT_WAYS;
         let set = &mut self.hotc[s..s + HOT_WAYS];
         let i = match set.iter().position(|e| e.0 == k.0 && e.1 == k.1) {
-            Some(i) => { set[i].2 = set[i].2.saturating_add(1); i }
+            Some(i) => {
+                // (a compiled block that was invalidated and runs again stays at HOT_DONE: hot)
+                if set[i].2 != HOT_DONE { set[i].2 = (set[i].2 + 1).min(HOT_DONE - 1); }
+                i
+            }
             None => {
                 let eff = |c: u32| if c == HOT_DONE { 0 } else { c };
                 let i = (0..HOT_WAYS).min_by_key(|&i| eff(set[i].2)).unwrap_or(0);
-                set[i] = (k.0, k.1, eff(set[i].2) + 1);
+                set[i] = (k.0, k.1, 1);
                 i
             }
         };
@@ -303,6 +306,10 @@ impl Jit {
         self.hot_mask = sets - 1;
         self.hot_tick = 0;
     }
+
+    /// Tests: the hot-counter set of virtual `pc`.
+    #[doc(hidden)]
+    pub fn hot_set_of(&self, pc: u64) -> usize { hot_set(pc, self.hot_mask) }
 
     /// Tests: whether a block starting at virtual `pc` is compiled.
     #[doc(hidden)]
