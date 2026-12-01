@@ -165,6 +165,27 @@ impl Cpu {
         self.sync_exception(ec, iss, self.pc, Some(va))
     }
 
+    /// The Data Abort a cache maintenance instruction by VA takes: ISS.CM = 1 and, as the
+    /// architecture says for these, WnR = 1 (Linux treats such a fault as a read).
+    fn cmo_abort(&mut self, va: u64, fsc: u32) -> Trap {
+        let ec = if self.el == 0 { Exc::DABT_LOWER } else { Exc::DABT_SAME };
+        self.sync_exception(ec, fsc | 1 << 8 | 1 << 6, self.pc, Some(va))
+    }
+
+    /// The physical address `IC IVAU` invalidates: the translation of `va` without its
+    /// permission check. Any access the page allows is enough (an execute-only alias of a JIT's
+    /// code page, which a read at EL0 would refuse), and invalidating a page the caller could
+    /// not access is harmless. In the EL1&0 regime a valid descriptor always grants EL1 reads,
+    /// so the translation runs as one at EL1 (through the main TLB; the micro-TLBs are not
+    /// involved). Err: the walk's fault (translation, access flag, external abort).
+    pub(crate) fn ic_translate(&mut self, bus: &mut dyn Bus, va: u64) -> Result<u64, u32> {
+        let el = self.el;
+        if el == 0 { self.el = 1; }
+        let r = self.translate(bus, va, Access::Read);
+        self.el = el;
+        r
+    }
+
     fn pa(&mut self, bus: &mut dyn Bus, va: u64, acc: Access) -> Result<u64, Trap> {
         match self.translate(bus, va, acc) {
             Ok(pa) => Ok(pa),
@@ -826,7 +847,20 @@ impl Cpu {
                 } else if op1 == 3 && crm == 5 && op2 == 1 {
                     let va = self.xr(rt);
                     // the RAM page (JIT blocks and `code_pages` are keyed by RAM offset)
-                    let page = match self.translate(bus, va, Access::Read) { Ok(pa) => pa.wrapping_sub(self.ram_base) >> 12, Err(_) => u64::MAX };
+                    let page = match self.ic_translate(bus, va) {
+                        Ok(pa) => pa.wrapping_sub(self.ram_base) >> 12,
+                        // EL0: an address that does not translate faults, as on the hardware (a
+                        // Data Abort with CM = 1, WnR = 1). Linux takes it as a read fault, maps
+                        // the page and runs the IC IVAU again, which then finds its page. A
+                        // user-space JIT that cleans a region it has not touched yet does that
+                        // one page at a time; dropping everything there cost ~9,000 JIT flushes
+                        // in one JetPack 6 boot.
+                        Err(fsc) if self.el == 0 => return Err(self.cmo_abort(va, fsc)),
+                        // EL1 and up (rare): drop everything. A no-op would not do: the page
+                        // the address gets mapped to later may hold code compiled before it
+                        // was rewritten through another mapping.
+                        Err(_) => u64::MAX,
+                    };
                     // nothing was ever compiled from this page, on any core: nothing to drop
                     if page != u64::MAX && !self.code_page_used(page) { return Ok(()); }
                     self.jit_invalidate(page);

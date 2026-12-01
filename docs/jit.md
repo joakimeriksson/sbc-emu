@@ -32,7 +32,11 @@ stay undefined); a reserved encoding the interpreter took would reach the host C
 `arm-a64/tests/simd_decode.rs` checks its FP/SIMD decode against LLVM's disassembler. Exclusives
 and acquire/release accesses at a misaligned address go to the interpreter, which raises the
 Alignment fault (the host's own LDAR/STLR and exclusives would raise SIGBUS). Blocks are keyed by virtual and physical PC, EL, SPSel and FP enable, and are
-discarded on `IC IVAU`/`IC IALLU` (CTR_EL0.DIC = 0 obliges software to issue them). Every CPU test
+discarded on `IC IVAU`/`IC IALLU` (CTR_EL0.DIC = 0 obliges software to issue them). `IC IVAU`
+drops the code of the one physical page its address maps to, whatever access the mapping allows
+(an execute-only alias included); at EL0 an address that does not translate takes the
+Data Abort the hardware takes (ISS.CM = 1: Linux maps the page and runs it again), at EL1 it drops
+all compiled code. Every CPU test
 runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
