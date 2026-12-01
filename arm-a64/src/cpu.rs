@@ -133,6 +133,17 @@ pub struct Cpu {
     /// 0 while the micro-TLBs' EL0 entries belong to the current ASID, else a bit that makes
     /// unprivileged (LDTR/STTR) probes miss: Linux's software PAN parks the reserved ASID 0
     pub(crate) utlb_unpriv: u64,
+    /// Kinds of lower-half (VA bit 55 clear, TTBR0) micro-TLB entries that may be present, a
+    /// superset of what is there: bit 0 EL0-tagged entries (EL0 accesses and EL1's LDTR/STTR),
+    /// bit 1 entries of EL1 and up (EL1's own accesses to user memory, its code and data in
+    /// the lower half). Set by `utlb_fill`, the only way an entry gets in (the generated code
+    /// only reads the tables); cleared by the scans and flushes that drop every entry of a
+    /// kind. A TTBR write skips its scan when none of the kinds it drops can be there.
+    pub(crate) utlb_low: u8,
+    /// TTBR0/TTBR1_EL1 writes that kept the ASID-tagged TLB, and how many of them scanned the
+    /// micro-TLBs (`utlb_ttbr_stats`)
+    pub(crate) ttbr_writes: u64,
+    pub(crate) utlb_scans: u64,
     /// per address half (VA bit 55): the range [lo, hi) covered by translations cached from
     /// block descriptors since the last full flush. A block is cached as separate 4 KiB
     /// entries but invalidated with one TLBI (Linux does that for huge pages), so a by-VA
@@ -240,7 +251,7 @@ impl Cpu {
             brk_to_host: false,
             firmware_calls_to_host: false,
             cur_insn: 0,
-            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None,
+            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None,
         }
     }
 
@@ -498,6 +509,7 @@ fn snapshot_fields(c: &Cpu) {
         // rebuilt (TLBs, compiled code), the machine's (RAM, profile, threads, debugger), or within a
         // step; `aarch32` and `a32` are entered again from the saved CPSR
         cur_insn: _, tlb: _, ram: _, ram_len: _, ram_base: _, utlb: _, utlb_asid: _, utlb_unpriv: _,
+        utlb_low: _, ttbr_writes: _, utlb_scans: _,
         tlb_blocks: _, jit: _, code_pages: _, jit_bus: _, jit_trap: _, store_log: _, chain_until: _,
         chain_stop: _, jit_disp: _, jit_exit: _, jit_interp: _, jit_refill: _, last_wfe: _, mt: _,
         wall_clock: _, excl_val: _, ic_bcast: _, crypto: _, jit_off: _, interp_run: _, watch: _,

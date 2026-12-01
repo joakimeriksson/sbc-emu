@@ -44,6 +44,11 @@ impl SerialBoard for Machine {
             self.now() as f64 / 1e9,
             self.interrupts,
         );
+        if std::env::var_os("SBC_UTLB_STATS").is_some() {
+            // software-PAN kernels write a TTBR on every kernel entry and user access
+            let (writes, scans) = self.cpus.iter().map(|c| c.utlb_ttbr_stats()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            eprintln!("[{tag}] TTBR writes: {writes}, micro-TLB scans: {scans}");
+        }
         if self.gpu_submissions() > 0 {
             eprintln!(
                 "[{tag}] GPU: {} completed GPFIFO entries",
