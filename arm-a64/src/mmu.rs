@@ -58,6 +58,17 @@ const SEA_ON_WALK: u32 = 0b010100;
 
 use crate::cpu::UT;
 
+/// `Cpu::utlb_low` bits: lower-half micro-TLB entries tagged EL0, and tagged EL1 and up.
+const LOW_EL0: u8 = 1;
+const LOW_EL1: u8 = 2;
+
+/// The `utlb_low` bit of micro-TLB tag `tag` (`utag`): none for an upper-half page (bit 43 is
+/// VA bit 55), which no TTBR write drops.
+#[inline(always)]
+fn utlb_low_kind(tag: u64) -> u8 {
+    if tag & (1 << 43) != 0 { 0 } else if tag >> 60 == 0 { LOW_EL0 } else { LOW_EL1 }
+}
+
 impl Cpu {
     /// Micro-TLB `k` (0 fetch, 1 load, 2 store) entry holding `tag` for `va`, moved to way 0
     /// on a way-1 hit: its index, or None.
@@ -72,9 +83,11 @@ impl Cpu {
     /// Install physical `page` for `tag` in way 0 of `va`'s set (way 0's entry moves to way
     /// 1). The fetch table (0) keeps the page (blocks are keyed by PA); the load and store
     /// tables keep PA - VA, so an access's PA is one add (`va + entry`) in generated code too.
+    /// Every entry gets in here: `utlb_low` notes the kind of a lower-half one.
     #[inline(always)]
     pub(crate) fn utlb_fill(&mut self, k: usize, va: u64, tag: u64, page: u64) -> usize {
         let s = crate::cpu::uti(va);
+        self.utlb_low |= utlb_low_kind(tag);
         let t = &mut self.utlb[k];
         t[s + 1] = t[s];
         t[s] = (tag, if k == 0 { page } else { page.wrapping_sub(va & !0xfff) });
@@ -83,6 +96,7 @@ impl Cpu {
 
     pub fn tlb_flush(&mut self) {
         self.utlb = [[crate::cpu::UTLB_EMPTY; UT]; 3];
+        self.utlb_low = 0;
         self.tlb_blocks = [(u64::MAX, 0); 2];
         self.utlb_asid = self.asid();
         self.utlb_unpriv = 0;
@@ -174,6 +188,10 @@ impl Cpu {
     /// PAN switches TTBR0 and the ASID (to the reserved 0) on every kernel entry and user
     /// access, and EL0 entries cannot be used at EL1 anyway (the tag holds the EL). Kernel
     /// (upper-half, global) pages always stay.
+    ///
+    /// The scan of all 3 x `UT` entries is skipped when `utlb_low` says no entry of the kinds
+    /// it would drop was filled since they were last dropped: a software-PAN kernel writes a
+    /// TTBR tens of millions of times per boot, and mostly nothing has to go.
     pub(crate) fn utlb_ttbr_written(&mut self) {
         let a = self.asid();
         let other_space = a != 0 && a != self.utlb_asid;
@@ -183,6 +201,12 @@ impl Cpu {
             if let Some(a) = self.a32.as_mut() { a.utlb_invalidate_all(); }
         }
         self.utlb_unpriv = if a == self.utlb_asid { 0 } else { 1 << 59 };
+        self.ttbr_writes += 1;
+        // the kinds this write drops: entries of EL1 and up always, EL0 ones for another space
+        let drop = if other_space { LOW_EL0 | LOW_EL1 } else { LOW_EL1 };
+        if self.utlb_low & drop == 0 { return; }
+        self.utlb_scans += 1;
+        self.utlb_low &= !drop;
         for t in self.utlb.iter_mut() {
             for e in t.iter_mut() {
                 // tag = va >> 12 | el << 60 (`utag`): bit 43 is VA bit 55, which selects TTBR1
@@ -191,6 +215,10 @@ impl Cpu {
             }
         }
     }
+
+    /// TTBR0/TTBR1_EL1 writes that kept the ASID-tagged TLB, and how many of them had to scan
+    /// the micro-TLBs (the rest found nothing there to drop).
+    pub fn utlb_ttbr_stats(&self) -> (u64, u64) { (self.ttbr_writes, self.utlb_scans) }
 
     /// Walk the tables for `va`; returns (PA of the page, permission bits, final level, nG).
     fn walk(&mut self, bus: &mut dyn Bus, va: u64, regime: u8) -> Result<(u64, u8, u32, bool), u32> {
@@ -348,5 +376,130 @@ mod tests {
         ram.write64(0x12000, 0).unwrap(); // a walk would fault now
         cpu.write_sysreg(crate::sysreg::TTBR0_EL1, 0x10000 | (5 << 48));
         assert_eq!(cpu.translate(&mut ram, 0x40_0000, Access::Read), Ok(0x50_0000));
+    }
+
+    /// What `utlb_ttbr_written` dropped before it could skip its scan: every lower-half entry
+    /// of EL1 and up, and the EL0 ones too when the write switched to another address space.
+    fn reference_drop(utlb: &mut [[(u64, u64); UT]; 3], other_space: bool) {
+        for e in utlb.iter_mut().flatten() {
+            if e.0 & (1 << 43) == 0 && (other_space || e.0 >> 60 != 0) { *e = crate::cpu::UTLB_EMPTY; }
+        }
+    }
+
+    fn lower_half(cpu: &Cpu, el0: bool) -> usize {
+        cpu.utlb.iter().flatten().filter(|e| e.0 & (1 << 43) == 0 && (e.0 >> 60 == 0) == el0).count()
+    }
+
+    /// Random fills (EL0/EL1/EL2, both halves, all three tables, top-byte tags, page numbers that
+    /// collide in a set), hits that swap ways, by-VA and full TLBIs, and TTBR0/TTBR1 writes with
+    /// ASIDs 0 (Linux's software PAN), 1..3 and 16-bit, taken from TTBR0 or TTBR1 (TCR.A1): after
+    /// every TTBR write the micro-TLBs hold exactly what the full scan leaves, skipped or not.
+    #[test]
+    fn ttbr_write_drops_what_a_full_scan_drops() {
+        let mut cpu = Cpu::new();
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        let (mut skipped, mut scanned) = (0, 0);
+        for round in 0..200_000u32 {
+            if round % 50_000 == 0 {
+                // TCR.A1 (ASID from TTBR1) and TCR.AS (16-bit ASIDs) in turn; a TCR write flushes
+                let tcr = [0, 1 << 22, 1 << 36, 1 << 22 | 1 << 36][(round / 50_000) as usize];
+                cpu.write_sysreg(crate::sysreg::TCR_EL1, tcr);
+                assert_eq!(cpu.utlb_low, 0);
+            }
+            let r = next();
+            match r % 16 {
+                0..=7 => {
+                    // a fill: few pages, so sets collide and ways move
+                    let page = (r >> 8) % 600;
+                    let upper = r >> 20 & 7 == 0;
+                    let tbi = if r >> 23 & 15 == 0 { 0x5a00_0000_0000_0000 } else { 0 };
+                    let va = if upper { 0xffff_ff80_0000_0000 | page << 12 } else { tbi | page << 12 };
+                    let el = [0, 0, 1, 1, 1, 2][(r >> 27) as usize % 6];
+                    let k = (r >> 32) as usize % 3;
+                    let tag = crate::cpu::utag(va, el);
+                    if cpu.utlb_hit(k, va, tag).is_none() { cpu.utlb_fill(k, va, tag, r >> 40 << 12); }
+                }
+                8 => cpu.tlb_invalidate(((r >> 8) % 600) << 12),
+                9 if r >> 8 & 63 == 0 => cpu.tlb_invalidate(u64::MAX),
+                _ => {
+                    let asid = [0, 0, 1, 1, 2, 3, 0x1234][(r >> 8) as usize % 7];
+                    let reg = if r >> 16 & 1 == 0 { crate::sysreg::TTBR0_EL1 } else { crate::sysreg::TTBR1_EL1 };
+                    let mut expect = cpu.utlb;
+                    let old_asid = cpu.utlb_asid;
+                    let scans = cpu.utlb_scans;
+                    cpu.write_sysreg(reg, 0x10000 | (asid as u64) << 48);
+                    let a = cpu.asid();
+                    reference_drop(&mut expect, a != 0 && a != old_asid);
+                    assert!(cpu.utlb == expect, "round {round}: a TTBR write left other entries than a full scan");
+                    if cpu.utlb_scans == scans { skipped += 1 } else { scanned += 1 }
+                }
+            }
+            // the mask covers what is there
+            if lower_half(&cpu, true) > 0 { assert!(cpu.utlb_low & LOW_EL0 != 0, "round {round}: EL0 entries not noted"); }
+            if lower_half(&cpu, false) > 0 { assert!(cpu.utlb_low & LOW_EL1 != 0, "round {round}: EL1 entries not noted"); }
+        }
+        // both paths ran many times
+        assert!(skipped > 1000 && scanned > 1000, "skipped {skipped}, scanned {scanned}");
+    }
+
+    /// Linux's software PAN: a user page cached by EL1 (its own access and LDTR) while the
+    /// task's ASID is live; parking the reserved ASID 0 drops the EL1 entry but keeps the EL0
+    /// one; enabling again (nothing new cached) skips the scan; another task's ASID drops both.
+    #[test]
+    fn sw_pan_switches_skip_only_when_nothing_is_dropped() {
+        let mut cpu = Cpu::new();
+        cpu.write_sysreg(crate::sysreg::TCR_EL1, 1 << 22); // A1: the ASID is TTBR1's, as Linux has it
+        let user = 0x0000_ffff_8000_0000u64;
+        let kernel = 0xffff_8000_1000_0000u64;
+        let ttbr1 = |asid: u64| 0x40_0000 | asid << 48;
+        let hit = |cpu: &mut Cpu, k: usize, va: u64, el: u64| cpu.utlb_hit(k, va, crate::cpu::utag(va, el)).is_some();
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(7));
+        cpu.write_sysreg(crate::sysreg::TTBR0_EL1, 0x50_0000);
+        let (tk, tu1, tu0) = (crate::cpu::utag(kernel, 1), crate::cpu::utag(user, 1), crate::cpu::utag(user, 0));
+        cpu.utlb_fill(0, kernel, tk, 0x1000);
+        cpu.utlb_fill(1, user, tu1, 0x2000); // EL1 reading user memory with LDR
+        cpu.utlb_fill(1, user, tu0, 0x2000); // ... and with LDTR
+        cpu.utlb_fill(2, user, tu0, 0x2000);
+        // uaccess_disable: TTBR1 gets ASID 0, TTBR0 the reserved tables
+        let (w, s) = cpu.utlb_ttbr_stats();
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(0));
+        assert!(!hit(&mut cpu, 1, user, 1), "EL1's user page survived parking ASID 0");
+        assert!(hit(&mut cpu, 1, user, 0) && hit(&mut cpu, 2, user, 0) && hit(&mut cpu, 0, kernel, 1));
+        assert_eq!(cpu.utlb_unpriv, 1 << 59, "LDTR probes must miss while ASID 0 is parked");
+        cpu.write_sysreg(crate::sysreg::TTBR0_EL1, 0x60_0000);
+        // uaccess_enable: back to ASID 7, nothing to drop
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(7));
+        cpu.write_sysreg(crate::sysreg::TTBR0_EL1, 0x50_0000);
+        assert_eq!(cpu.utlb_unpriv, 0);
+        assert_eq!(cpu.utlb_ttbr_stats(), (w + 4, s + 1), "only the first write had something to drop");
+        assert!(hit(&mut cpu, 1, user, 0) && hit(&mut cpu, 2, user, 0));
+        // EL1 touches user memory again: the next write must scan and drop it
+        cpu.utlb_fill(1, user, tu1, 0x2000);
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(0));
+        assert!(!hit(&mut cpu, 1, user, 1));
+        assert_eq!(cpu.utlb_ttbr_stats(), (w + 5, s + 2));
+        // a context switch to ASID 9: the EL0 pages of ASID 7 go too, the kernel's stay
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(9));
+        assert!(!hit(&mut cpu, 1, user, 0) && !hit(&mut cpu, 2, user, 0) && hit(&mut cpu, 0, kernel, 1));
+        assert_eq!(cpu.utlb_low, 0);
+        // nothing of ASID 9 cached yet: back and forth with ASID 0 scans nothing
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(0));
+        cpu.write_sysreg(crate::sysreg::TTBR1_EL1, ttbr1(9));
+        assert_eq!(cpu.utlb_ttbr_stats(), (w + 8, s + 3));
+    }
+
+    /// A snapshot load rebuilds the micro-TLBs empty, and their mask with them.
+    #[test]
+    fn snapshot_load_resets_the_mask() {
+        let mut cpu = Cpu::new();
+        let mut w = emu_core::snap::W(Vec::new());
+        cpu.save_state(&mut w);
+        let user = 0x1000u64;
+        cpu.utlb_fill(1, user, crate::cpu::utag(user, 1), 0x2000);
+        assert_ne!(cpu.utlb_low, 0);
+        cpu.load_state(&mut emu_core::snap::R::new(&w.0)).unwrap();
+        assert_eq!(cpu.utlb_low, 0);
+        assert!(cpu.utlb.iter().flatten().all(|e| *e == crate::cpu::UTLB_EMPTY));
     }
 }
