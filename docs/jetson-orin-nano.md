@@ -930,8 +930,14 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   reconvergence before SHFL or VOTE are approximations.
   A BAR that part of a warp reaches while the rest, which took the other way at a branch, has
   not, waits for that rest (Volta's per-thread barrier); lanes that meet at the same BAR in
-  the same calls go on together. If they meet at different barriers or in different calls, they
-  go on one after the other (counted by `maxwell_shader::exec::split_barriers`).
+  the same calls go on together. Lanes that meet at different BARs or in different calls pass
+  the barrier together but then go on one part after the other, each with its own calls, out
+  of step with the workgroup until they meet in the same place again; the emulator says so once
+  per program (`[maxwell] SM70 program ...: lanes of a warp met at a barrier in different
+  places`). Every BAR form (0xb1d: a barrier number, a thread count, `BAR.ARV`/`bar.arrive`) is
+  one barrier of the whole workgroup, and a `BAR.ARV` in a split warp now also waits for the
+  rest of the warp, which `bar.arrive` does not do on the GPU. WARPSYNC (`__syncwarp`) is a
+  no-op.
 - A kernel runs to its end when its launch is submitted, on the thread that rang the doorbell, and
   holds the machine meanwhile: a kernel that spins (cuda-samples' `eigenvalues`) or does billions
   of iterations (`simpleAttributes`) stops the guest for many minutes until the emulator's

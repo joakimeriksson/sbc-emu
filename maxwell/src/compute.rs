@@ -330,7 +330,13 @@ impl Compute {
                 eprintln!("[launch] {} empty grid {:?}: releases only", self.launches, launch.groups);
             }
         } else if let Some(program) = pipe.program(base, launch.entry, mem) {
+            let splits = maxwell_shader::exec::split_barriers();
             self.run(&launch, &program, pipe, mem);
+            // lanes of a warp that met at a barrier in different places ran on one part after the
+            // other: their results may be wrong (said once for each program)
+            if maxwell_shader::exec::split_barriers() != splits {
+                pipe.fail(format!("SM70 program {:#x}: lanes of a warp met at a barrier in different places (another BAR or other calls) and went on one part after the other", self.last.0));
+            }
             if let Some(started) = started {
                 let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
                 eprintln!(
