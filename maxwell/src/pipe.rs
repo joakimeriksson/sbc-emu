@@ -247,6 +247,15 @@ impl Pipe {
         self.programs.clear();
     }
 
+    /// Drops what only speeds up the next work: the workers (with their compute warps and
+    /// local memory), the binning lists and the decoded programs. For an engine kept while
+    /// its channel is out of the runlists.
+    pub fn release(&mut self) {
+        self.workers = Vec::new();
+        self.bins = Vec::new();
+        self.invalidate_shaders();
+    }
+
     /// Memory may have changed behind the engine's back (a new submission).
     pub fn invalidate(&mut self) {
         self.invalidate_textures();
@@ -274,7 +283,7 @@ impl Pipe {
             mem.read(base + a as u64, &mut b);
             Some(u64::from_le_bytes(b))
         };
-        let made = if self.sm70 { Program::decode_sm70_at(entry, &mut fetch) } else { Program::decode_at(entry, &mut fetch) };
+        let made = if self.sm70 { Program::decode_sm70_based(base, entry, &mut fetch) } else { Program::decode_at(entry, &mut fetch) };
         if let (true, Ok(p)) = (self.sm70, &made) {
             report_sm70(p, base, mem);
         }
@@ -518,7 +527,8 @@ impl Common<'_> {
             Handle::Bound(w) => self.bound(w),
         };
         let t = self.texture_at(h & 0xf_ffff);
-        let c = |k: usize| op.coord[k][l] as i32;
+        // (.BA: x in bytes)
+        let c = |k: usize| if k == 0 && op.ba { op.coord[0][l] as i32 / t.format.bytes.max(1) as i32 } else { op.coord[k][l] as i32 };
         let (p, layer) = match op.dim {
             SurfDim::D1 | SurfDim::Buffer => ([c(0), 0, 0], 0),
             SurfDim::D1Array => ([c(0), 0, 0], c(1) as u32),

@@ -114,7 +114,11 @@ waiting for a shootdown keep their host thread busy: six shell loops used 25 s o
 500 µs, about 2,000 host wake-ups a second even while every core sleeps in WFI.
 
 The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GPU probe and
-power-on) and `tests/gpu/run-orin-cuda.sh` pass in both modes.
+power-on), the GPU checks (`tests/gpu/run-orin-cuda.sh`, `-ioctl`, `-egl`, `-gl` with its known
+differing scenes, `-trt` with YOLOv8n's detections matching) and the JetPack stress script
+([below](#a-jetpack-image-under-load)) pass in both modes. The cuda-samples check
+(`tests/gpu/run-orin-samples.sh`) runs in `single` by default; `SBC_EMU` set to a wrapper that adds `--threads multi`
+runs it in `multi` ([below](#nvidias-cuda-samples)).
 
 ## USB
 
@@ -246,6 +250,35 @@ Such images are often cut short after their last partition: the GPT describes th
 which can be larger than the file. Linux rejects a GPT whose usable area (`LastUsableLBA`) runs past
 the end of the disk, so sbc-emu presents the drive at the size the GPT gives: the usable area, the
 backup partition entries and the backup header. The extra sectors read as zeros.
+
+### A JetPack image under load
+
+`scripts/jetson-orin-nano-jetpack-stress.txt` logs in to such an image (jetson/jetson) and loads
+all six cores: six `gcc -O2` builds of one generated 3000-function C program at once, whose
+programs must print the same sum; six `dd | md5sum` pipelines; Python's sqlite3 and hashlib; a
+60 s `stress-ng --verify` run of CPU, memory and pipe stressors if the image has stress-ng; no
+oops, lockup, RCU stall or hung task in the kernel log. Then it reboots the guest and logs in
+again.
+
+```sh
+target/release/sbc-emu run --board jetson-orin-nano-4gb --bpmp on --gpu on --threads multi \
+  --uart-driver tegra --usb-drive UGV_Rover_jetson_ros2.img --kernel Image --initrd initrd \
+  --append "root=PARTUUID=8600166a-556f-4e5d-809c-f1f87429d466 rw rootwait rootfstype=ext4 console=ttyTCU0,115200 net.ifnames=0" \
+  --script scripts/jetson-orin-nano-jetpack-stress.txt --timeout 3000
+```
+
+On Waveshare's UGV Rover image (JetPack 6.0, L4T R36.3, its own kernel and initrd) it passes in
+363 s with `--threads multi` and 796 s with `--threads single` (Apple M5 Max, host load 10-15).
+Also run by hand on that image with `--threads multi`: stress-ng 0.13.12 (Ubuntu 22.04's,
+installed over `--net nat`) for 3 minutes, `--cpu 6 --cpu-method all --vm 2 --vm-bytes 128M --hdd 1
+--verify` then `--matrix 6 --switch 2 --pipe 2 --verify`, both successful; `nvpmodel -q` (10W),
+`jetson_clocks --show`, `tegrastats`; and NVIDIA's cuda-samples (built with `PTX_ISA=7.8`, below)
+on the image's own R36.3 driver stack (CUDA 12.2 with CUDA 12.6's runtime): `deviceQuery`,
+`vectorAdd`, `matrixMul`, `simpleAtomicIntrinsics`, `reduction`, `bandwidthTest`,
+`cudaTensorCoreGemm` (checked against the CPU) and the idle test pass, 99 s from power-on to the
+last result. With `--net nat` the guest's clock jumps when timesyncd gets the
+time from sbc-net's SNTP server, as on a module without its RTC set: a stress-ng run that spans
+the jump reports a run time of months.
 
 ## Console: ttyTCU0
 
@@ -725,6 +758,77 @@ reports the Tegra234 A01 identity. The GPU runs on the driver's silicon path (be
 `--gpu qt` keeps NVIDIA's QT pre-silicon platform, where nvgpu boots the falcons
 non-secure and without the PMU (and without devfreq).
 
+### NVIDIA's cuda-samples
+
+`sh tests/gpu/run-orin-samples.sh [NAME...]` builds [NVIDIA's cuda-samples](https://github.com/NVIDIA/cuda-samples)
+(v12.5) for the Orin and runs them on the CUDA fixture's R36.4.4 driver: the list is
+`tests/gpu/orin/samples.txt`, one boot for all of them. A sample passes when it exits with 0
+and no kernel of it was stopped by the emulator (an instruction it does not know, a GPU page
+fault, a timeout); each prints a `SAMPLE_RESULT` line, and the serial log is kept in
+`cache/cuda-samples/run.log`.
+
+The samples are built on the host without NVIDIA's host tools (`tests/gpu/orin/cuda-samples.sh`,
+which also downloads the pinned CUDA 12.6 packages from NVIDIA's public Jetson repository):
+clang (LLVM with the NVPTX target, `brew install llvm`) compiles each sample's kernels to PTX for
+sm_87, `tests/gpu/orin/fatbin.py` packs the PTX in a fat binary, clang compiles the host side with
+it embedded and rust-lld links it against CUDA 12.6's `libcudart.so.12`. In the guest NVIDIA's
+driver JIT-compiles the PTX for SM87, as for a program built with
+`nvcc -gencode arch=compute_87,code=compute_87`. The tensor-core GEMMs are built for 256 × 256 × 256
+matrices (their own size is 4096 and up) with their CPU check on. `PTX_ISA=7.8` builds the
+same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2), into
+`cache/cuda-samples/bin-ptx78`.
+
+`tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
+8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
+
+The list has 64 programs, and all 64 pass in `--threads single` (266-293 s on an Apple M5 Max
+shared with other builds, load 5-35) and in `--threads multi` (303-335 s, load 17-30). The GPU
+stays powered while they run, except for `idle`, which lets Linux runtime-suspend it.
+
+`simpleCUBLAS` and `matrixMulCUBLAS` used to give wrong results in about one run in three. A
+run of both 12 times per boot shows it every time (`--threads single`: 6-10 of 24 wrong, `multi`:
+3-4 of 24; one GPU worker, `SBC_MAXWELL_THREADS=1`: none). Both use cuBLAS's SM87 SGEMM as
+serial split-K: slice 1 of each tile spins, with all 32 lanes of each warp, on a semaphore in
+global memory that slice 0 sets when its partial sums are stored. The GPU workers share memory
+as relaxed atomic words, and a warp's load of lanes that are not consecutive was one load per
+lane: when slice 0's store landed in the middle of one, some lanes saw it and the others did
+not, the warp split in its spin loop, and its two halves then ran the epilogue's barriers one
+after the other, out of step with the workgroup's other warps (the shared-memory staging of C
+read data not yet written). A warp's load now reads each 8-byte word once (`maxwell::snapshot`,
+as the GPU's one request does), and on SM70 a BAR waits for the warp's lanes that took the other
+way (below). With these, 0 of 144 runs in `single` and 0 of 72 in `multi` were wrong.
+
+The samples that pass:
+
+- utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
+  `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
+  `cppIntegration`, `cppOverload`, `fp16ScalarProduct`, `matrixMul`, `matrixMulDrv`, `mergeSort`,
+  `simpleAtomicIntrinsics`, `simpleCallback`, `simpleHyperQ`, `simpleMultiCopy`,
+  `simpleOccupancy`, `simplePitchLinearTexture`, `simpleStreams`, `simpleSurfaceWrite`, `simpleTemplates`, `simpleTexture`, `simpleTextureDrv`,
+  `simpleVoteIntrinsics`, `simpleZeroCopy`, `template`;
+- concepts and features: `convolutionSeparable`, `histogram`, `inlinePTX`, `MC_EstimatePiInlineP`,
+  `reduction`, `reductionMultiBlockCG`, `scalarProd`, `shfl_scan`, `sortingNetworks`,
+  `streamOrderedAllocation`, `threadFenceReduction`, `binaryPartitionCG`,
+  `warpAggregatedAtomicsCG`, and the tensor-core GEMMs `cudaTensorCoreGemm` (HMMA F16),
+  `bf16TensorCoreGemm`, `tf32TensorCoreGemm` and `immaTensorCoreGemm` (IMMA), all four checked
+  against the CPU;
+- libraries: `conjugateGradientMultiBlockCG`, `lineOfSight`, and cuBLAS 12.6's own SM87 kernels
+  through `simpleCUBLAS`, `matrixMulCUBLAS`, `batchCUBLAS` and `simpleCUBLAS_LU`;
+- domain and performance: `BlackScholes`, `binomialOptions`, `dwtHaar1D`, `fastWalshTransform`,
+  `FDTD3d`, `quasirandomGenerator`, `SobolQRNG`, `alignedTypes`, `LargeKernelParameter`,
+  `transpose`; and `idle`.
+
+Left out of the list: `systemWideAtomics` and `StreamPriorities` (NVIDIA does not support them on
+aarch64), `simpleAttributes` (its kernel runs some 10^11 instructions), `interval` and `newdelete`
+(NVIDIA's compiler rejects their clang-made PTX, ptxas as the driver), and the failures below.
+
+To find instructions the decoder does not know without running a program, compile the kernels
+with NVIDIA's `ptxas` and disassemble them with `nvdisasm -hex` in the guest (both are aarch64
+programs from the `cuda-nvcc-12-6` and `cuda-nvdisasm-12-6` packages), then
+`cargo run -p maxwell-shader --example sm70check -- LISTING` lists each unknown opcode once, with
+NVIDIA's text for it. `SBC_DUMP_SHADERS=DIR` saves the code the driver's JIT made, for
+`nvdisasm -b SM87`. `SBC_TRACE_COMPUTE=1` prints every compute-class method.
+
 ### Silicon path
 
 With `--gpu on` the board reports the production Tegra234 A01 chip ID and the GA10B's fuse
@@ -811,7 +915,7 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 |---|---|
 | Power-on | NVIDIA R36.4.4 powers on GA10B and opens its control device. The stock Host1x driver handles syncpoint threshold interrupts. |
 | Memory and submission | A Linux guest submits a copy across GPU page boundaries and verifies the result, completion semaphore and Host1x-backed Linux sync-file fence. GPU fault interrupts and recovery remain pending. |
-| Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). FP16 and tensor-core kernels are untested. |
+| Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). NVIDIA's cuda-samples run (`sh tests/gpu/run-orin-samples.sh`), the tensor-core GEMMs among them (HMMA F16, BF16 and TF32, IMMA), checked against the CPU. TensorRT's FP16 engines are untested. |
 | Graphics | The stock driver submits clipped, masked and layered C797 color clears and masked block-linear depth/stencil clears. NVIDIA's stock EGL and OpenGL ES stack creates a context, clears a pbuffer and reads it back, with its MME macros executed. Draw calls run Ampere vertex and fragment shaders: the GLES 2 suite passes 23 of 25 scenes and the GLES 3 suite 31 of 49 (`tests/gpu/run-orin-gl.sh gles2test gltest`); the GLES 3.2 suite hangs after `compute_ssbo`. |
 | Browser | The site worker runs the standalone rover copy demo and an Alpine shell (six cores, USB Ethernet and webcam). The stock-driver copy, compute, clear and Host1x fence tests, the full CUDA fixture (probe and vector add) and the EGL/GLES probe and triangle also pass in the WebAssembly build (`tests/gpu/orin/wasm-check.sh`). The GL suites do not fit in a wasm32 guest's RAM. |
 
@@ -824,9 +928,33 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 - The SM70 decoder models convergence barriers (BSSY/BSYNC) with the Maxwell SSY/SYNC
   stack: BREAK out of nested regions, divergent `BRA.DIV`/`BRA.CONV`, and warp-level
   reconvergence before SHFL or VOTE are approximations.
-- Linux runtime-suspends the GPU after about 5 s idle, and its resume is not modeled: the
-  next submission hangs. Keep it powered with
-  `echo on > /sys/bus/platform/devices/*gpu*/power/control`.
+  A BAR that part of a warp reaches while the rest, which took the other way at a branch, has
+  not, waits for that rest (Volta's per-thread barrier); lanes that meet at the same BAR in
+  the same calls go on together. Lanes that meet at different BARs or in different calls pass
+  the barrier together but then go on one part after the other, each with its own calls, out
+  of step with the workgroup until they meet in the same place again; the emulator says so once
+  per program (`[maxwell] SM70 program ...: lanes of a warp met at a barrier in different
+  places`). Every BAR form (0xb1d: a barrier number, a thread count, `BAR.ARV`/`bar.arrive`) is
+  one barrier of the whole workgroup, and a `BAR.ARV` in a split warp now also waits for the
+  rest of the warp, which `bar.arrive` does not do on the GPU. WARPSYNC (`__syncwarp`) is a
+  no-op.
+- A kernel runs to its end when its launch is submitted, on the thread that rang the doorbell, and
+  holds the machine meanwhile: a kernel that spins (cuda-samples' `eigenvalues`) or does billions
+  of iterations (`simpleAttributes`) stops the guest for many minutes until the emulator's
+  instruction limit ends it (`compute shader stopped: Timeout`).
+- cuda-samples that fail: `simpleCubemapTexture` and `simpleLayeredTexture` read wrong texels
+  from cube-map and layered textures (the GL suite's `tex_array` differs too); `dct8x8`'s and
+  `radixSortThrust`'s (CUB's onesweep sort) kernels write past their buffers (GPU page faults);
+  `scan`'s results differ; `eigenvalues` and `UnifiedMemoryPerf` spin (above); the CUDA graph
+  samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
+  hang with a channel at a semaphore acquire that nothing releases; `simplePrintf` and
+  `simpleCooperativeGroups` call the driver's routines through a register (CALL.ABS.NOINC Rn,
+  not decoded).
+- The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
+  register, generic LD without a uniform register (0x380), and DSETP's MIN form (only MAX was
+  seen); a kernel stops at the first such
+  instruction (`[maxwell] sm70 unknown`). The tensor cores' FP16/FP32 sums are made in f64 and
+  rounded once per instruction, not as the hardware's adders do.
 - A kernel whose uniform registers do not fit below RZ keeps them past R255 and runs
   interpreted (no JIT).
 - The GLES 3.2 suite hangs after `compute_ssbo`; GLES 2 and 3 have known differing scenes.
@@ -836,11 +964,16 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   - F2F `.H1` and I2F's byte select are ignored (the low half or byte is read);
   - a bound texture's index is cut to 16 bits, so a handle in cbuf 5 reads cbuf 1;
   - `highest_reg` counts uniform registers, so a kernel's register memset is too large.
-- Engine state (3D and compute) is kept per channel and rebuilt from each runlist submit.
-  A channel is reused only when its id, instance block and USERD all match. So two CUDA
-  streams of one context each have their own engine state, and a new process that gets the
-  same id and addresses before a runlist update inherits the old state. Ampere's QMDs carry
-  most compute state, so neither has mattered so far.
+- Engine state (3D and compute) and subchannel classes are kept per channel, as the
+  channel's context in memory would hold them. A channel that a runlist update or the GPU's
+  reset (runtime suspend) takes out keeps them (not its engines' workers and caches) for when
+  it comes back with the same id, instance block and USERD, and its USERD's GP_GET where it
+  left it. A channel nvgpu unbound (CLEAR_CHANNEL in its CHRAM word, when it frees it) before
+  the runlist update starts afresh unless a GPU reset came in between (runtime suspend unbinds
+  every channel, then resets); so does one that never finished an entry, except through a
+  reset. So two CUDA streams of one context each have their own engine state, and a new
+  process that gets the same id and addresses while the old channel is still in the runlist
+  inherits its state. Ampere's QMDs carry most compute state, so neither has mattered so far.
 
 Keep GA10B register, firmware, runlist and shader decoding in the corresponding
 Orin or Ampere modules. Reuse the Maxwell renderer and texture code where the

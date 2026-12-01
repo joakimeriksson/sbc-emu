@@ -950,7 +950,7 @@ fn other(addr: u32, w: W, top: u32) -> Option<Op> {
             let raw = w.b(52);
             let ty = if raw && !store { w.mem(20)? } else { MemTy::B128 };
             let mask = if raw && !store { 0xf } else { w.f(20, 4) as u8 };
-            let s = Surf { dim: surf_dim(w)?, raw, ty, mask, coord: a, handle: surf_handle(w), r: d };
+            let s = Surf { dim: surf_dim(w)?, raw, ty, mask, coord: a, handle: surf_handle(w), r: d, ba: false };
             return Some(if store { Op::Sust(s) } else { Op::Suld(s) });
         }
         0xea60 | 0xeac0 => {
@@ -966,6 +966,7 @@ fn other(addr: u32, w: W, top: u32) -> Option<Op> {
                 coord: a,
                 handle: surf_handle(w),
                 r: d,
+                ba: false,
             };
             return Some(Op::Suatom { s, b: w.rb(), op, ty });
         }

@@ -396,6 +396,8 @@ impl maxwell::Memory for Shared<'_> {
         if self.read_run(at, mask, n, out) {
             return;
         }
+        // (each word once: lanes reading the same bytes get one value)
+        let mut words = maxwell::snapshot::Snapshot::default();
         let mut m = mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -405,7 +407,7 @@ impl maxwell::Memory for Shared<'_> {
             let o = (va & 0xfff) as usize;
             if o + n <= 0x1000 {
                 if let Some(p) = self.page(va, false) {
-                    if load(self.ram, p + o, &mut out[i][..n]) {
+                    if words.load(self.ram, p + o, &mut out[i][..n]) {
                         continue;
                     }
                 }
@@ -653,6 +655,41 @@ mod tests {
         }
         assert!(r[20..24].iter().all(|&b| b == r[20]) && r[20] < 4, "a whole word store is one thread's: {:?}", &r[20..24]);
         assert_eq!(v.fault.get(), None);
+    }
+
+    /// All 32 lanes of a warp load one word while another GPU worker keeps storing to it (a
+    /// spin-wait on a flag): every lane gets the same value, as from the GPU's one request.
+    #[test]
+    fn a_warp_load_of_one_address_gives_every_lane_one_value() {
+        use maxwell::Memory;
+        use std::sync::atomic::AtomicBool;
+        let (mut ram, s) = mapped();
+        let (smmu, mmu) = (Smmu::default(), Mmu::default());
+        let mut v = View { ram: &mut ram, smmu: &smmu, mmu: &mmu, space: s, fault: Cell::new(None) };
+        let done = AtomicBool::new(false);
+        let mut split = 0;
+        assert!(v.split(2, &mut |views| {
+            let mut views = views.into_iter();
+            let (mut writer, reader) = (views.next().unwrap(), views.next().unwrap());
+            std::thread::scope(|scope| {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut x = 0u32;
+                    while !done.load(Relaxed) {
+                        x = x.wrapping_add(1);
+                        writer.write(0x0400_5200, &x.to_le_bytes());
+                    }
+                });
+                let at = [0x0400_5200u64; 32];
+                let mut out = [[0u8; 16]; 32];
+                for _ in 0..20_000 {
+                    reader.read_lanes(&at, !0, 4, &mut out);
+                    split += out.iter().any(|o| o[..4] != out[0][..4]) as u32;
+                }
+                done.store(true, Relaxed);
+            });
+        }));
+        assert_eq!(split, 0, "warp loads whose lanes saw different values");
     }
 
     #[test]

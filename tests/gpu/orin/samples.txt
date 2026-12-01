@@ -1,0 +1,73 @@
+# cuda-samples v12.5 built by tests/gpu/orin/cuda-samples.sh and run by tests/gpu/run-orin-samples.sh:
+# (left out: systemWideAtomics and StreamPriorities, which NVIDIA does not support on aarch64, and
+# simpleAttributes, whose kernel runs billions of iterations by design; interval and newdelete,
+# whose clang-made PTX NVIDIA's compiler rejects, as ptxas does; and the ones that fail here,
+# docs/jetson-orin-nano.md, "Known not to work": simpleCubemapTexture, simpleLayeredTexture,
+# dct8x8, eigenvalues, radixSortThrust, scan, the CUDA graph samples (graphMemoryFootprint,
+# graphMemoryNodes, jacobiCudaGraphs, simpleCudaGraphs), UnifiedMemoryPerf, and simplePrintf and
+# simpleCooperativeGroups, which call through a register: CALL.ABS.NOINC Rn)
+# NAME  DIRECTORY-UNDER-Samples  EXTRA-LINK-LIBRARIES (- for none)  [ARGUMENTS for the run]
+deviceQuery 1_Utilities/deviceQuery -
+deviceQueryDrv 1_Utilities/deviceQueryDrv -lcuda
+bandwidthTest 1_Utilities/bandwidthTest -
+topologyQuery 1_Utilities/topologyQuery -
+vectorAdd 0_Introduction/vectorAdd -
+asyncAPI 0_Introduction/asyncAPI -
+clock 0_Introduction/clock -
+concurrentKernels 0_Introduction/concurrentKernels -
+cppIntegration 0_Introduction/cppIntegration -
+cppOverload 0_Introduction/cppOverload -
+fp16ScalarProduct 0_Introduction/fp16ScalarProduct -
+matrixMul 0_Introduction/matrixMul -
+mergeSort 0_Introduction/mergeSort -
+simpleAtomicIntrinsics 0_Introduction/simpleAtomicIntrinsics -
+simpleCallback 0_Introduction/simpleCallback -lpthread
+simpleHyperQ 0_Introduction/simpleHyperQ -
+simpleMultiCopy 0_Introduction/simpleMultiCopy -
+simpleOccupancy 0_Introduction/simpleOccupancy -
+simplePitchLinearTexture 0_Introduction/simplePitchLinearTexture -
+simpleStreams 0_Introduction/simpleStreams -
+simpleSurfaceWrite 0_Introduction/simpleSurfaceWrite -
+simpleTemplates 0_Introduction/simpleTemplates -
+simpleTexture 0_Introduction/simpleTexture -
+simpleVoteIntrinsics 0_Introduction/simpleVoteIntrinsics -
+simpleZeroCopy 0_Introduction/simpleZeroCopy -
+template 0_Introduction/template -
+vectorAddMMAP 0_Introduction/vectorAddMMAP -lcuda
+convolutionSeparable 2_Concepts_and_Techniques/convolutionSeparable -
+histogram 2_Concepts_and_Techniques/histogram -
+inlinePTX 2_Concepts_and_Techniques/inlinePTX -
+MC_EstimatePiInlineP 2_Concepts_and_Techniques/MC_EstimatePiInlineP -
+reduction 2_Concepts_and_Techniques/reduction -
+reductionMultiBlockCG 2_Concepts_and_Techniques/reductionMultiBlockCG -
+scalarProd 2_Concepts_and_Techniques/scalarProd -
+shfl_scan 2_Concepts_and_Techniques/shfl_scan -
+sortingNetworks 2_Concepts_and_Techniques/sortingNetworks -
+streamOrderedAllocation 2_Concepts_and_Techniques/streamOrderedAllocation -
+threadFenceReduction 2_Concepts_and_Techniques/threadFenceReduction -
+binaryPartitionCG 3_CUDA_Features/binaryPartitionCG -
+warpAggregatedAtomicsCG 3_CUDA_Features/warpAggregatedAtomicsCG -
+conjugateGradientMultiBlockCG 4_CUDA_Libraries/conjugateGradientMultiBlockCG -
+lineOfSight 4_CUDA_Libraries/lineOfSight -
+simpleCUBLAS 4_CUDA_Libraries/simpleCUBLAS -lcublas
+matrixMulCUBLAS 4_CUDA_Libraries/matrixMulCUBLAS -lcublas
+batchCUBLAS 4_CUDA_Libraries/batchCUBLAS -lcublas
+simpleCUBLAS_LU 4_CUDA_Libraries/simpleCUBLAS_LU -lcublas
+BlackScholes 5_Domain_Specific/BlackScholes -
+binomialOptions 5_Domain_Specific/binomialOptions -
+dwtHaar1D 5_Domain_Specific/dwtHaar1D -
+fastWalshTransform 5_Domain_Specific/fastWalshTransform -
+FDTD3d 5_Domain_Specific/FDTD3d -
+quasirandomGenerator 5_Domain_Specific/quasirandomGenerator -
+SobolQRNG 5_Domain_Specific/SobolQRNG -
+alignedTypes 6_Performance/alignedTypes -
+LargeKernelParameter 6_Performance/LargeKernelParameter -
+transpose 6_Performance/transpose -
+vectorAddDrv 0_Introduction/vectorAddDrv -lcuda
+matrixMulDrv 0_Introduction/matrixMulDrv -lcuda
+simpleTextureDrv 0_Introduction/simpleTextureDrv -lcuda
+cudaTensorCoreGemm 3_CUDA_Features/cudaTensorCoreGemm -
+bf16TensorCoreGemm 3_CUDA_Features/bf16TensorCoreGemm -
+tf32TensorCoreGemm 3_CUDA_Features/tf32TensorCoreGemm -
+immaTensorCoreGemm 3_CUDA_Features/immaTensorCoreGemm -
+idle tests/gpu/orin/cuda/idle - 8

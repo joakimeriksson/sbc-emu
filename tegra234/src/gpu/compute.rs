@@ -43,6 +43,16 @@ impl Compute {
         self.pipe.invalidate();
     }
 
+    /// The channel is parked: its workers and caches go (`Pipe::release`).
+    pub fn release(&mut self) {
+        self.pipe.release();
+    }
+
+    #[cfg(test)]
+    pub fn pipe(&mut self) -> &mut maxwell::pipe::Pipe {
+        &mut self.pipe
+    }
+
     fn launch(&mut self, qmd: u64, memory: &mut View) -> Option<()> {
         let mut guest = Guest::new(memory);
         self.engine
@@ -63,6 +73,11 @@ impl Compute {
     }
 
     pub fn method(&mut self, method: u32, data: u32, memory: &mut View) -> Option<()> {
+        // SBC_TRACE_COMPUTE: every method the compute class gets
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("SBC_TRACE_COMPUTE").is_some()) {
+            eprintln!("[compute] {method:#06x} = {data:#010x}");
+        }
         match method {
             INLINE_ADDRESS_A => self.inline_address[0] = data,
             INLINE_ADDRESS_B => self.inline_address[1] = data,

@@ -6,7 +6,7 @@
 //! any more, the topmost token is popped and its lanes go on.
 
 use crate::fp;
-use crate::host::{Handle, Host, IpaOp, SurfOp, TexOp};
+use crate::host::{Handle, Host, IpaOp, SurfOp, TexOp, Window};
 use crate::isa::*;
 use crate::program::Program;
 
@@ -73,7 +73,69 @@ pub struct Lanes<const N: usize> {
     written: usize,
     /// What the JIT's blocks read (kept to reuse its memory).
     pub(crate) frame: crate::jit::Frame,
+    /// The fuel `run` had when the program started (SM70's clock counts from it); 0: not yet.
+    fuel_origin: u64,
+    /// SM70: groups of this warp's lanes, each with its own control stack, that are not
+    /// running: lanes at a barrier that the rest of the warp has not reached, and lanes that met
+    /// the rest at a barrier in another place and go on after them (`arrive`).
+    waiting: Vec<Waiting>,
 }
+
+/// Lanes of a warp that went their own way (SM70 barriers, `Lanes::arrive`).
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// Where they go on (after their barrier).
+    pc: u32,
+    lanes: u32,
+    /// True: at the barrier the warp is gathering at. False: past an earlier one, which they
+    /// reached in another place (another BAR or other calls) than the lanes that ran on; they
+    /// run before the warp's next barrier.
+    arrived: bool,
+    /// Their whole control stack. Tokens that the lanes running share with them (the stacks'
+    /// common start) hold their parked lanes only in the running copy.
+    stack: Vec<Token>,
+}
+
+/// How many tokens two control stacks start with alike.
+fn shared(a: &[Token], b: &[Token]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x.kind == y.kind && x.pc == y.pc).count()
+}
+
+/// A control stack's meeting points: its `Div` tokens left out (in a waiting group's copy, those
+/// lanes have run since, from the running copy).
+fn points(s: &[Token]) -> impl Iterator<Item = &Token> {
+    s.iter().filter(|t| t.kind != Kind::Div)
+}
+
+/// Barriers at which lanes of a warp met in different places (another BAR or other calls): the
+/// parts went on one after the other, out of step with the workgroup. In this process (for the
+/// launch's report) and on this thread.
+static SPLIT_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static SPLIT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times lanes of a warp met at a barrier in different places, in this process.
+pub fn split_barriers() -> u64 {
+    SPLIT_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The same, on this thread (for tests).
+pub fn split_barriers_here() -> u64 {
+    SPLIT_HERE.with(|c| c.get())
+}
+
+fn count_split() {
+    SPLIT_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SPLIT_HERE.with(|c| c.set(c.get() + 1));
+}
+
+/// Local addresses are 24 bits. nouveau's programs use them from 0 up; NVIDIA's CUDA puts the
+/// stack at the top of that window (R1 starts at c[0x0][0x28], 0xfffdc0, and goes down by each
+/// frame) and keeps the `LOCAL_TOP` bytes above it for itself (`STL.64 [0xfffdf8], R2` around the
+/// code it adds for MEMBAR.SYS). So each lane's local memory is the program's size plus
+/// `LOCAL_TOP`, and the window's top that many bytes map onto it too.
+const LOCAL_TOP: usize = 0x400;
 
 /// All N lanes.
 pub const fn all<const N: usize>() -> u32 {
@@ -116,6 +178,8 @@ impl<const N: usize> Lanes<N> {
             sam: Vec::new(),
             written: 0,
             frame: Default::default(),
+            fuel_origin: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -125,7 +189,7 @@ impl<const N: usize> Lanes<N> {
         if bytes != self.local_size {
             self.local_size = bytes;
             self.local.clear();
-            self.local.resize(bytes * N, 0);
+            self.local.resize((bytes + LOCAL_TOP) * N, 0);
         }
     }
 
@@ -153,6 +217,24 @@ impl<const N: usize> Lanes<N> {
         self.killed = 0;
         self.stack.clear();
         self.sam.clear();
+        self.waiting.clear();
+        self.fuel_origin = 0;
+    }
+
+    /// Where lane `lane`'s local bytes `addr..addr + n` are in `local`: from the bottom or the
+    /// top of the 24-bit window (`LOCAL_TOP`).
+    fn local_at(&self, lane: usize, addr: u32, n: usize) -> Option<usize> {
+        let at = (addr & 0xff_ffff) as usize;
+        let size = self.local_size + LOCAL_TOP;
+        let top = 0x100_0000 - size;
+        let at = if at.checked_add(n)? <= self.local_size {
+            at
+        } else if at >= top && at + n <= 0x100_0000 {
+            at - top
+        } else {
+            return None;
+        };
+        Some(lane * size + at)
     }
 
     /// Lanes that executed KIL.
@@ -334,17 +416,92 @@ impl<const N: usize> Lanes<N> {
         }
     }
 
-    /// Continues with lanes that wait, if no lane runs. False if there are none.
-    fn unwind(&mut self) -> bool {
+    /// Continues with lanes that wait, if no lane runs: None if there are none, Some(true) if
+    /// those lanes had reached a barrier that the whole warp has now reached (`arrive`).
+    fn unwind(&mut self) -> Option<bool> {
         while self.active == 0 {
-            match self.stack.pop() {
-                Some(t) => {
-                    if t.lanes != 0 {
-                        self.active = t.lanes;
-                        self.pc = t.pc;
-                    }
+            // lanes of another group whose stack all of what is left belongs to: they go on
+            // (when the lanes that ran have ended or gone back to what they share with them)
+            if let Some(i) = self.waiting.iter().rposition(|w| shared(&self.stack, &w.stack) == self.stack.len()) {
+                let w = self.waiting.remove(i);
+                self.resume(w.stack, w.lanes, w.pc);
+                return Some(w.arrived && self.arrive());
+            }
+            let t = self.stack.pop()?;
+            if t.lanes != 0 {
+                self.active = t.lanes;
+                self.pc = t.pc;
+            }
+        }
+        Some(false)
+    }
+
+    /// Runs a waiting group on its stack; the lanes parked in the tokens it shares with the
+    /// stack now go with it.
+    fn resume(&mut self, mut stack: Vec<Token>, lanes: u32, pc: u32) {
+        let n = shared(&self.stack, &stack);
+        for (t, u) in stack.iter_mut().zip(&self.stack).take(n) {
+            t.lanes |= u.lanes;
+        }
+        self.stack = stack;
+        self.active = lanes;
+        self.pc = pc;
+    }
+
+    /// Puts the running lanes aside at the barrier they reached, to run `stack`'s lanes: the
+    /// lanes parked in the tokens both share stay with the lanes that run.
+    fn set_aside(&mut self, stack: Vec<Token>, lanes: u32, pc: u32) {
+        let n = shared(&self.stack, &stack);
+        let mut own = std::mem::take(&mut self.stack);
+        self.stack = own.clone();
+        for t in &mut own[..n] {
+            t.lanes = 0;
+        }
+        self.waiting.push(Waiting { pc: self.pc, lanes: self.active, arrived: true, stack: own });
+        self.resume(stack, lanes, pc);
+    }
+
+    /// SM70: the running lanes are at a barrier (`pc` after it). On Volta and later, BAR waits
+    /// for every thread of the workgroup, also for lanes of the same warp that took the other
+    /// way at a branch and have not come back (a loop that some lanes leave before others, as
+    /// cuBLAS's spin on a semaphore): those run first, up to a barrier or their end. Then the
+    /// lanes that met at the same BAR in the same calls go on together. Lanes that met at
+    /// another BAR or in other calls have passed the barrier too: they go on, with their own
+    /// control stack, when the running lanes end or go back to what both share, or before the
+    /// warp's next barrier (counted: `split_barriers`). True if the whole warp has arrived;
+    /// false if other lanes of it run now. (Going on with part of the warp made it pass each
+    /// later barrier once per part, out of step with the other warps.)
+    fn arrive(&mut self) -> bool {
+        // lanes that took the other way, in this stack
+        if let Some(k) = self.stack.iter().rposition(|t| t.kind == Kind::Div && t.lanes != 0) {
+            let div = self.stack[k];
+            let mut rest = self.stack.clone();
+            rest.truncate(k);
+            let mut own = std::mem::take(&mut self.stack);
+            own.remove(k);
+            self.stack = own;
+            self.set_aside(rest, div.lanes, div.pc);
+            return false;
+        }
+        // lanes past an earlier barrier, in another place
+        if let Some(i) = self.waiting.iter().rposition(|w| !w.arrived) {
+            let w = self.waiting.remove(i);
+            self.set_aside(w.stack, w.lanes, w.pc);
+            return false;
+        }
+        // all here
+        for mut w in std::mem::take(&mut self.waiting) {
+            let same = w.pc == self.pc && points(&w.stack).map(|t| (t.kind, t.pc)).eq(points(&self.stack).map(|t| (t.kind, t.pc)));
+            if same {
+                self.active |= w.lanes;
+                for (t, u) in self.stack.iter_mut().filter(|t| t.kind != Kind::Div).zip(points(&w.stack)) {
+                    t.lanes |= u.lanes;
                 }
-                None => return false,
+            } else {
+                count_split();
+                w.stack.retain(|t| t.kind != Kind::Div);
+                w.arrived = false;
+                self.waiting.push(w);
             }
         }
         true
@@ -483,6 +640,24 @@ fn bool_op(op: BoolOp, a: u32, b: u32) -> u32 {
 fn bools<const N: usize>(m: u32, float: bool) -> [u32; N] {
     let t = if float { 0x3f80_0000 } else { !0 };
     std::array::from_fn(|i| if m >> i & 1 != 0 { t } else { 0 })
+}
+
+/// SM70 SGXT: the low `bits` bits of a, sign- or zero-extended (32 and more: a).
+pub(crate) fn sgxt(a: u32, bits: u32, signed: bool) -> u32 {
+    match bits {
+        0 => 0,
+        32.. => a,
+        n if signed => ((a << (32 - n)) as i32 >> (32 - n)) as u32,
+        n => a & ((1u32 << n) - 1),
+    }
+}
+
+/// SM70 BMSK: `width` one bits from bit `pos`; `wrap` takes both modulo 32, otherwise they
+/// are clamped to 32.
+pub(crate) fn bmsk(pos: u32, width: u32, wrap: bool) -> u32 {
+    let (pos, width) = if wrap { (pos & 31, width & 31) } else { (pos.min(32), width.min(32)) };
+    let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+    if pos >= 32 { 0 } else { mask << pos }
 }
 
 fn bfe(a: u32, pos: u32, len: u32, signed: bool) -> u32 {
@@ -675,6 +850,9 @@ pub fn run<const N: usize, H: Host<N>>(
     fuel: &mut u64,
 ) -> Exit {
     let jit = if crate::jit::lanes_ok(N) { p.jit() } else { None };
+    if l.fuel_origin == 0 {
+        l.fuel_origin = *fuel;
+    }
     // (after the native code gave the lanes back: the interpreter runs one instruction first)
     let mut left = false;
     loop {
@@ -709,6 +887,9 @@ pub fn run<const N: usize, H: Host<N>>(
     }
 }
 
+/// The shader clock (SR_CLOCKLO/HI) advances this much for each instruction a warp runs.
+const CLOCK_PER_INSTRUCTION: u64 = 4;
+
 /// Runs the instruction at the lanes' program counter (one of the fuel): Some if the lanes stop.
 #[inline(always)]
 pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h: &mut H, fuel: &mut u64) -> Option<Exit> {
@@ -730,6 +911,94 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
 
     match inst.op {
         Op::Nop | Op::Fence => {}
+        // SR_CLOCKLO and SR_CLOCKHI: the warp's instructions so far (the fuel spent),
+        // CLOCK_PER_INSTRUCTION cycles each; CS2R reads HI as the step after LO.
+        Op::S2R { d, sys: sys @ (0x50 | 0x51) } => {
+            let spent = l.fuel_origin.saturating_sub(*fuel + 1).saturating_sub(u64::from(sys == 0x51));
+            let clock = spent * CLOCK_PER_INSTRUCTION;
+            l.put(d, m, [if sys == 0x50 { clock as u32 } else { (clock >> 32) as u32 }; N]);
+        }
+        Op::B2r { d, pd } => {
+            let v = h.barrier_result();
+            l.put(d, m, [v; N]);
+            l.putp(pd, m, if v != 0 { !0 } else { 0 });
+        }
+        Op::Mma { .. } => {
+            // the fragments are spread over the warp's lanes: all of them have to run
+            if N != 32 || m != all::<N>() {
+                return Some(fault(p, pc));
+            }
+            mma(l, &inst.op);
+        }
+        Op::Ldsm { d, a, off, count, trans } => {
+            if N != 32 || m != all::<N>() {
+                return Some(fault(p, pc));
+            }
+            let rows: [u32; N] = std::array::from_fn(|i| l.gpr[a as usize][i].wrapping_add(off as u32));
+            let shared = h.shared();
+            let half = |at: u32| -> u32 {
+                // (a guest address: `at + 2` may not fit a 32-bit usize)
+                let at = at as usize;
+                at.checked_add(2).and_then(|end| shared.get(at..end)).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32)
+            };
+            for j in 0..count as usize {
+                let v: [u32; N] = std::array::from_fn(|i| {
+                    let (g, t) = (i / 4, i % 4);
+                    if trans {
+                        // elements (2t, g) and (2t + 1, g) of matrix j: column g of rows 2t, 2t + 1
+                        let r0 = rows[(8 * j + 2 * t) % N];
+                        let r1 = rows[(8 * j + 2 * t + 1) % N];
+                        half(r0.wrapping_add(2 * g as u32)) | half(r1.wrapping_add(2 * g as u32)) << 16
+                    } else {
+                        let r = rows[(8 * j + g) % N];
+                        half(r.wrapping_add(4 * t as u32)) | half(r.wrapping_add(4 * t as u32 + 2)) << 16
+                    }
+                });
+                l.put(reg_at(d, j), m, v);
+            }
+        }
+        Op::PLop3 { pd, a, b, c, lut } => {
+            let (x, y, z) = (l.p(a), l.p(b), l.p(c));
+            let r = (0..8).filter(|k| lut >> k & 1 != 0).fold(0u32, |r, k| {
+                let pick = |v: u32, bit: u32| if k >> bit & 1 != 0 { v } else { !v };
+                r | pick(x, 2) & pick(y, 1) & pick(z, 0)
+            });
+            l.putp(pd, m, r);
+        }
+        Op::Match { d, a, wide, all, pd } => {
+            let lo = l.gpr[a as usize];
+            let hi = if wide { l.gpr[reg2(a) as usize] } else { [0; N] };
+            let r: [u32; N] = std::array::from_fn(|i| m & mask::<N>(|j| lo[j] == lo[i] && hi[j] == hi[i]));
+            if all {
+                // the same value in every running lane: then each lane's group is all of them
+                let same = lanes(m).all(|i| r[i] == m);
+                l.put(d, m, [if same { m } else { 0 }; N]);
+                l.putp(pd, m, if same { !0 } else { 0 });
+            } else {
+                l.put(d, m, r);
+            }
+        }
+        Op::Redux { d, a, op, signed } => {
+            let v = l.gpr[a as usize];
+            let mut acc: Option<u32> = None;
+            for i in lanes(m) {
+                let x = v[i];
+                acc = Some(match acc {
+                    None => x,
+                    Some(r) => match op {
+                        AtomOp::And => r & x,
+                        AtomOp::Or => r | x,
+                        AtomOp::Xor => r ^ x,
+                        AtomOp::Add => r.wrapping_add(x),
+                        AtomOp::Min if signed => (r as i32).min(x as i32) as u32,
+                        AtomOp::Max if signed => (r as i32).max(x as i32) as u32,
+                        AtomOp::Min => r.min(x),
+                        _ => r.max(x),
+                    },
+                });
+            }
+            l.put(d, all::<N>(), [acc.unwrap_or(0); N]);
+        }
         // (the workgroups of a parallel launch share memory through relaxed atomics)
         Op::Membar => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
         Op::Invalid(_) | Op::Bpt => return Some(fault(p, pc)),
@@ -906,7 +1175,8 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
         | Op::Dfma { .. }
         | Op::DMnMx { .. }
         | Op::DSet { .. }
-        | Op::DSetP { .. } => double(l, h, m, &inst.op),
+        | Op::DSetP { .. }
+        | Op::DSetPMax { .. } => double(l, h, m, &inst.op),
         Op::F2F { from: 4, to: 4, d, b, m: md, rnd, int, ftz, sat, cc, .. } => {
             let v = l.srcf(h, b, md, ftz);
             let v = if int { v.map(|x| fp::round_int32(x, rnd)) } else { v };
@@ -1379,6 +1649,16 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             }
             l.put(d, m, r);
         }
+        Op::Sgxt { d, a, b, signed } => {
+            let (u, v) = (l.gpr[a as usize], l.src(h, b));
+            let r = std::array::from_fn(|i| sgxt(u[i], v[i], signed));
+            l.put(d, m, r);
+        }
+        Op::Bmsk { d, a, b, wrap } => {
+            let (u, v) = (l.gpr[a as usize], l.src(h, b));
+            let r = std::array::from_fn(|i| bmsk(u[i], v[i], wrap));
+            l.put(d, m, r);
+        }
         Op::Flo { d, b, not, signed, shift, cc } => {
             let v = l.src(h, b);
             let r = v.map(|x| flo(if not { !x } else { x }, signed, shift));
@@ -1516,7 +1796,11 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
         | Op::Sts { .. }
         | Op::Ldgsts { .. }
         | Op::Atom { .. }
-        | Op::AtomS { .. } => {
+        | Op::AtomS { .. }
+        | Op::LdGen { .. }
+        | Op::StGen { .. }
+        | Op::AtomGen { .. }
+        | Op::CasS { .. } => {
             // which instruction a memory fault came from, for the GPU's fault reports
             LAST_MEMORY_PC.store(p.words.get(pc as usize).map_or(0, |w| w.0), std::sync::atomic::Ordering::Relaxed);
             memory(l, h, m, &inst.op)
@@ -1633,9 +1917,18 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             let m = m & l.test(cond);
             l.exited |= m;
             l.active &= !m;
-            if !l.unfinished() || !l.unwind() {
+            if !l.unfinished() {
                 l.active = 0;
                 return Some(Exit::Done);
+            }
+            match l.unwind() {
+                None => {
+                    l.active = 0;
+                    return Some(Exit::Done);
+                }
+                // (lanes at a barrier that the others have now left by exiting)
+                Some(true) => return Some(Exit::Barrier),
+                Some(false) => {}
             }
         }
         Op::Kil { cond } => {
@@ -1730,8 +2023,10 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
             if l.stack.len() >= MAX_DEPTH {
                 return Some(fault(p, pc));
             }
-            if !l.unwind() {
-                return Some(Exit::Done);
+            match l.unwind() {
+                None => return Some(Exit::Done),
+                Some(true) => return Some(Exit::Barrier),
+                Some(false) => {}
             }
         }
         Op::Sam => {
@@ -1750,7 +2045,25 @@ pub(crate) fn step<const N: usize, H: Host<N>>(p: &Program, l: &mut Lanes<N>, h:
                 l.active = a;
             }
         }
-        Op::Bar => return Some(Exit::Barrier),
+        // (SM70: the rest of the warp first, `arrive`)
+        Op::Bar => {
+            if p.sm70() && !l.arrive() {
+                return None;
+            }
+            return Some(Exit::Barrier);
+        }
+        Op::BarRed { op, p: q } => {
+            let t = l.active & l.p(q);
+            h.barrier_reduce(op, match op {
+                0 => t.count_ones(),
+                1 => (t == l.active) as u32,
+                _ => (t != 0) as u32,
+            });
+            if p.sm70() && !l.arrive() {
+                return None;
+            }
+            return Some(Exit::Barrier);
+        }
     }
     None
 }
@@ -1862,6 +2175,7 @@ fn mufu<const N: usize>(x: [u32; N], md: Mod, op: Mufu) -> [u32; N] {
         Mufu::Rcp => f(v.map(|x| 1.0 / x)),
         Mufu::Rsq => f(v.map(|x| (1.0 / (x as f64).sqrt()) as f32)),
         Mufu::Sqrt => f(v.map(f32::sqrt)),
+        Mufu::Tanh => f(v.map(f32::tanh)),
         // (the high halves of doubles: left as the host makes them; the JIT computes them with
         // the same code, so both agree, though a NaN's sign may differ between hosts)
         Mufu::Rcp64h => v.map(|x| ((1.0 / wide(x)).to_bits() >> 32) as u32),
@@ -1965,6 +2279,12 @@ fn double<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &H, m: u32, op: &Op) 
             }
             l.put(d, m, bools(r, bf));
         }
+        Op::DSetPMax { pd, pn, a, b } => {
+            let (x, y) = (l.srcd(h, Src::Reg(a), Mod::default()), l.srcd(h, b, Mod::default()));
+            let (sel, nan) = (mask::<N>(|i| dmax_takes_a(x[i], y[i])), mask::<N>(|i| x[i].is_nan() && y[i].is_nan()));
+            l.putp(pd, m, sel);
+            l.putp(pn, m, nan);
+        }
         Op::DSetP { pd, pn, cmp } => {
             let t = dcmp(l, h, &cmp);
             let q = l.p(cmp.p);
@@ -1973,6 +2293,119 @@ fn double<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &H, m: u32, op: &Op) 
         }
         _ => {}
     }
+}
+
+/// SM80's warp-wide matrix multiply-add, with PTX's fragment layouts for mma.sync: lane i is in
+/// group g = i / 4 at position t = i % 4. A is M x K (row major), B is K x N (column major), C
+/// and D are M x N. Products and sums are made in f64 (f32 inputs are exact there) and rounded
+/// once per K step into the accumulator's type.
+fn mma<const N: usize>(l: &mut Lanes<N>, op: &Op) {
+    let Op::Mma { d, a, b, c, input, k, f32, sat } = *op else { return };
+    let k = k as usize;
+    let (m_rows, n_cols) = if input == MmaIn::F64 { (8, 8) } else { (16, 8) };
+    let reg = |r: Reg, n: usize, lane: usize| l.gpr[reg_at(r, n) as usize][lane];
+    // element (row, col) of A, as f64 (or i64 for integers), by where its fragment puts it
+    let elem_bits = match input {
+        MmaIn::F16 | MmaIn::Bf16 => 16,
+        MmaIn::I8 { .. } => 8,
+        _ => 32,
+    };
+    let per_reg = 32 / elem_bits;
+    let decode = |bits: u32, signed: bool| -> f64 {
+        match input {
+            MmaIn::F16 => fp::half_to_f32(bits as u16) as f64,
+            MmaIn::Bf16 => f32::from_bits(bits << 16) as f64,
+            MmaIn::Tf32 => f32::from_bits(bits & 0xffff_e000) as f64,
+            MmaIn::I8 { .. } => {
+                if signed {
+                    bits as u8 as i8 as f64
+                } else {
+                    bits as u8 as f64
+                }
+            }
+            MmaIn::F64 => 0.0,
+        }
+    };
+    let (a_signed, b_signed) = match input {
+        MmaIn::I8 { a_signed, b_signed } => (a_signed, b_signed),
+        _ => (true, true),
+    };
+    // A: rows g and g + 8, the K range in chunks of 4 / per_reg columns per register:
+    // register r of lane (g, t) holds row g + 8 * (r % 2), columns per_reg * t + kc * (r / 2)
+    // where kc = 4 * per_reg (the K covered by one register column of the warp)
+    let kc = 4 * per_reg;
+    let mut am = vec![0f64; m_rows * k];
+    let mut bm = vec![0f64; k * n_cols];
+    if input == MmaIn::F64 {
+        for lane in 0..32 {
+            let (g, t) = (lane / 4, lane % 4);
+            let pair = |r: Reg| f64::from_bits(reg(r, 0, lane) as u64 | (reg(r, 1, lane) as u64) << 32);
+            am[g * k + t] = pair(a);
+            bm[t * n_cols + g] = pair(b);
+        }
+    } else {
+        for lane in 0..32 {
+            let (g, t) = (lane / 4, lane % 4);
+            for r in 0..(m_rows * k / 32 / per_reg) {
+                let (row, col0) = (g + 8 * (r % 2), per_reg * t + kc * (r / 2));
+                let w = reg(a, r, lane);
+                for e in 0..per_reg {
+                    am[row * k + col0 + e] = decode(w >> (elem_bits * e), a_signed);
+                }
+            }
+            for r in 0..(k * n_cols / 32 / per_reg) {
+                let row0 = per_reg * t + kc * r;
+                let w = reg(b, r, lane);
+                for e in 0..per_reg {
+                    bm[(row0 + e) * n_cols + g] = decode(w >> (elem_bits * e), b_signed);
+                }
+            }
+        }
+    }
+    // C and D: lane (g, t) holds (g, 2t), (g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1); F16
+    // accumulators pack each pair into one register; F64 ones are register pairs.
+    let int = matches!(input, MmaIn::I8 { .. });
+    let mut out = vec![[0u32; 4]; 32];
+    for (lane, o) in out.iter_mut().enumerate() {
+        let (g, t) = (lane / 4, lane % 4);
+        let cells: Vec<(usize, usize)> = if input == MmaIn::F64 { vec![(g, 2 * t), (g, 2 * t + 1)] } else { vec![(g, 2 * t), (g, 2 * t + 1), (g + 8, 2 * t), (g + 8, 2 * t + 1)] };
+        for (n, &(row, col)) in cells.iter().enumerate() {
+            let dot = |acc: f64| (0..k).fold(acc, |s, kk| s + am[row * k + kk] * bm[kk * n_cols + col]);
+            if input == MmaIn::F64 {
+                let cv = if c == RZ { 0.0 } else { f64::from_bits(reg(c, 2 * n, lane) as u64 | (reg(c, 2 * n + 1, lane) as u64) << 32) };
+                let v = (0..k).fold(cv, |s, kk| am[row * k + kk].mul_add(bm[kk * n_cols + col], s)).to_bits();
+                o[2 * n] = v as u32;
+                o[2 * n + 1] = (v >> 32) as u32;
+            } else if int {
+                let cv = reg(c, n, lane) as i32 as i64;
+                let v = dot(0.0) as i64 + cv;
+                o[n] = if sat { v.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32 } else { v as i32 as u32 };
+            } else if f32 {
+                let cv = f32::from_bits(reg(c, n, lane)) as f64;
+                o[n] = (dot(cv) as f32).to_bits();
+            } else {
+                let cv = fp::half_to_f32((reg(c, n / 2, lane) >> (16 * (n % 2))) as u16) as f64;
+                let h = fp::f32_to_half(dot(cv) as f32, Rnd::N) as u32;
+                o[n / 2] |= h << (16 * (n % 2));
+            }
+        }
+    }
+    let regs = if f32 || int || input == MmaIn::F64 { 4 } else { 2 };
+    for r in 0..regs {
+        let v: [u32; N] = std::array::from_fn(|lane| out[lane][r]);
+        l.put(reg_at(d, r), all::<N>(), v);
+    }
+}
+
+/// DSETP.MAX: whether max(a, b) is a (b is NaN, a is larger, or +0 against -0).
+pub(crate) fn dmax_takes_a(a: f64, b: f64) -> bool {
+    if b.is_nan() {
+        return true;
+    }
+    if a.is_nan() {
+        return false;
+    }
+    a > b || a == b && !(a.is_sign_negative() && !b.is_sign_negative())
 }
 
 fn dcmp<const N: usize, H: Host<N>>(l: &Lanes<N>, h: &H, c: &FCmpArgs) -> u32 {
@@ -2228,11 +2661,9 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
         }
         Op::Ldl { d, a, off, ty } => {
             for i in lanes(m) {
-                let at = near(l, a, off, i) as usize;
                 let n = ty.bytes();
                 let mut buf = [0; 16];
-                if at.checked_add(n).is_some_and(|e| e <= l.local_size) {
-                    let at = i * l.local_size + at;
+                if let Some(at) = l.local_at(i, near(l, a, off, i), n) {
                     buf[..n].copy_from_slice(&l.local[at..at + n]);
                 }
                 load(l, d, ty, i, &buf);
@@ -2240,11 +2671,9 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
         }
         Op::Stl { r, a, off, ty } => {
             for i in lanes(m) {
-                let at = near(l, a, off, i) as usize;
                 let n = ty.bytes();
-                if at.checked_add(n).is_some_and(|e| e <= l.local_size) {
+                if let Some(at) = l.local_at(i, near(l, a, off, i), n) {
                     let buf = data(l, r, ty, i);
-                    let at = i * l.local_size + at;
                     l.local[at..at + n].copy_from_slice(&buf[..n]);
                 }
             }
@@ -2295,6 +2724,125 @@ fn memory<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: &
                 l.put1(d, i, old as u32);
                 if ty.bytes() == 8 {
                     l.put1(reg2(d), i, (old >> 32) as u32);
+                }
+            }
+        }
+        Op::LdGen { d, a, off, ty, wide } => {
+            let n = ty.bytes();
+            let mut at = [0u64; N];
+            for (i, x) in at.iter_mut().enumerate() {
+                *x = global(l, a, off, wide, i);
+            }
+            let mut buf = [[0u8; 16]; N];
+            let mut in_global = 0;
+            for i in lanes(m) {
+                match h.window(at[i]) {
+                    Window::Global => in_global |= 1 << i,
+                    Window::Shared(o) => {
+                        if let Some(s) = (o as usize).checked_add(n).and_then(|e| h.shared().get(o as usize..e)) {
+                            buf[i][..n].copy_from_slice(s);
+                        }
+                    }
+                    Window::Local(o) => {
+                        if let Some(at) = l.local_at(i, o, n) {
+                            buf[i][..n].copy_from_slice(&l.local[at..at + n]);
+                        }
+                    }
+                }
+            }
+            if in_global != 0 {
+                let mut g = [[0u8; 16]; N];
+                h.load_lanes(&at, in_global, n, &mut g);
+                for i in lanes(in_global) {
+                    buf[i] = g[i];
+                }
+            }
+            for i in lanes(m) {
+                load(l, d, ty, i, &buf[i]);
+            }
+        }
+        Op::StGen { r, a, off, ty, wide } => {
+            let m = m & !quiet;
+            let n = ty.bytes();
+            let mut at = [0u64; N];
+            for (i, x) in at.iter_mut().enumerate() {
+                *x = global(l, a, off, wide, i);
+            }
+            let buf: [[u8; 16]; N] = std::array::from_fn(|i| if m >> i & 1 != 0 { data(l, r, ty, i) } else { [0; 16] });
+            let mut in_global = 0;
+            for i in lanes(m) {
+                match h.window(at[i]) {
+                    Window::Global => in_global |= 1 << i,
+                    Window::Shared(o) => {
+                        if let Some(s) = (o as usize).checked_add(n).and_then(|e| h.shared().get_mut(o as usize..e)) {
+                            s.copy_from_slice(&buf[i][..n]);
+                        }
+                    }
+                    Window::Local(o) => {
+                        if let Some(at) = l.local_at(i, o, n) {
+                            l.local[at..at + n].copy_from_slice(&buf[i][..n]);
+                        }
+                    }
+                }
+            }
+            if in_global != 0 {
+                h.store_lanes(&at, in_global, n, &buf);
+            }
+        }
+        Op::AtomGen { d, a, b, off, op, ty, wide } => {
+            let n = ty.bytes();
+            for i in lanes(m) {
+                let x = operand(l, b, ty, i);
+                let y = operand(l, reg_at(b, n / 4), ty, i);
+                let at = global(l, a, off, wide, i);
+                let quiet_lane = quiet >> i & 1 != 0;
+                let rmw = |mem: &mut [u8]| -> u64 {
+                    let mut buf = [0; 8];
+                    buf[..n].copy_from_slice(mem);
+                    let old = u64::from_le_bytes(buf);
+                    if !quiet_lane {
+                        mem.copy_from_slice(&crate::host::atomic_apply(op, ty, old, x, y).to_le_bytes()[..n]);
+                    }
+                    old
+                };
+                let old = match h.window(at) {
+                    Window::Global if quiet_lane => 0,
+                    Window::Global => h.atomic(at, op, ty, x, y),
+                    Window::Shared(o) => (o as usize).checked_add(n).and_then(|e| h.shared().get_mut(o as usize..e)).map_or(0, rmw),
+                    Window::Local(o) => match l.local_at(i, o, n) {
+                        Some(at) => rmw(&mut l.local[at..at + n]),
+                        None => 0,
+                    },
+                };
+                l.put1(d, i, old as u32);
+                if n == 8 {
+                    l.put1(reg2(d), i, (old >> 32) as u32);
+                }
+            }
+        }
+        Op::CasS { d, a, off, b, c, wide, old } => {
+            let ty = if wide { AtomTy::U64 } else { AtomTy::U32 };
+            let n = ty.bytes();
+            for i in lanes(m) {
+                let at = near(l, a, off, i) as usize;
+                let (expect, new) = (operand(l, b, ty, i), operand(l, c, ty, i));
+                let mut stored = false;
+                let mut buf = [0; 8];
+                if let Some(s) = at.checked_add(n).and_then(|e| h.shared().get_mut(at..e)) {
+                    buf[..n].copy_from_slice(s);
+                    if u64::from_le_bytes(buf) == expect && quiet >> i & 1 == 0 {
+                        s.copy_from_slice(&new.to_le_bytes()[..n]);
+                        stored = true;
+                    }
+                }
+                if old {
+                    let was = u64::from_le_bytes(buf);
+                    l.put1(d, i, was as u32);
+                    if wide {
+                        l.put1(reg2(d), i, (was >> 32) as u32);
+                    }
+                } else {
+                    l.put1(d, i, stored as u32);
                 }
             }
         }
@@ -2418,7 +2966,7 @@ fn surface<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: 
     };
     let coord =
         std::array::from_fn(|c| if c < n { l.gpr[reg_at(s.coord, c) as usize] } else { [0; N] });
-    let so = SurfOp { dim: s.dim, handle, coord, raw: s.raw, ty: s.ty, mask: s.mask, lanes: m };
+    let so = SurfOp { dim: s.dim, handle, coord, raw: s.raw, ba: s.ba, ty: s.ty, mask: s.mask, lanes: m };
     match *op {
         Op::Suld(s) => {
             let mut v = h.surface_load(&so);
@@ -2469,6 +3017,21 @@ fn surface<const N: usize, H: Host<N>>(l: &mut Lanes<N>, h: &mut H, m: u32, op: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sgxt_and_bmsk() {
+        use super::{bmsk, sgxt};
+        assert_eq!(sgxt(0x0000_0080, 8, true), 0xffff_ff80);
+        assert_eq!(sgxt(0x0000_0180, 8, false), 0x80);
+        assert_eq!(sgxt(0x00ff_7f00, 24, true), 0xffff_7f00);
+        assert_eq!(sgxt(0x1234_5678, 0, true), 0);
+        assert_eq!(sgxt(0x8000_0001, 40, true), 0x8000_0001);
+        assert_eq!(bmsk(4, 8, false), 0xff0);
+        assert_eq!(bmsk(28, 8, false), 0xf000_0000);
+        assert_eq!(bmsk(0, 32, false), u32::MAX);
+        assert_eq!(bmsk(32, 4, false), 0);
+        assert_eq!(bmsk(33, 4, true), 0x1e);
+    }
+
     use super::prmt;
 
     /// PRMT byte by byte, as the PTX manual describes it.
@@ -2610,4 +3173,128 @@ fn count_interpreted(op: &Op) {
             eprintln!("[interp] {}M instructions: {}", c.0 / 1_000_000, top.join(", "));
         }
     });
+}
+
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::{run, split_barriers_here, Exit, Lanes};
+    use crate::isa::*;
+    use crate::jit::check::Cb;
+    use crate::program::Program;
+
+    const EXIT: Op = Op::Exit { cond: 15 };
+    const RET: Op = Op::Ret { cond: 15 };
+
+    fn i(op: Op) -> Inst {
+        Inst { pred: PT, op }
+    }
+    /// `@P0 op`
+    fn p0(op: Op) -> Inst {
+        Inst { pred: Pred { idx: 0, not: false }, op }
+    }
+    /// P0 = Ra cond b (`ICond`: 1 lt, 3 le)
+    fn cmp(a: Reg, cond: u8, b: Src) -> Inst {
+        i(Op::ISetP { pd: 0, pn: 7, cmp: ICmpArgs { a, b, cond, signed: false, x: false, ex: None, bop: BoolOp::And, p: PT } })
+    }
+    fn mov(d: Reg, v: u32) -> Inst {
+        i(Op::Mov { d, b: Src::Imm(v), lanes: 15 })
+    }
+    fn add(d: Reg, a: Reg, v: u32) -> Inst {
+        i(Op::IAdd { d, a, b: Src::Imm(v), neg_a: false, neg_b: false, x: false, sat: false, cc: false })
+    }
+    fn bra(t: u32) -> Op {
+        Op::Bra { t, cond: 15, all: false }
+    }
+
+    /// An SM70 program run as one warp: the lanes running at each barrier stop, the lanes, and
+    /// how many barriers lanes met at in different places (on this thread, while it ran).
+    fn go(code: &[Inst]) -> (Vec<u32>, Lanes<32>, u64) {
+        let p = Program::sm70_from_insts(code);
+        let mut l = Lanes::<32>::new();
+        l.start(&p, !0, 0);
+        let mut fuel = 100_000;
+        let mut at = Vec::new();
+        let splits = split_barriers_here();
+        loop {
+            match run(&p, &mut l, &mut Cb, &mut fuel) {
+                Exit::Barrier => at.push(l.active_mask()),
+                Exit::Done => return (at, l, split_barriers_here() - splits),
+                e => panic!("{e:?} after {at:x?}"),
+            }
+        }
+    }
+
+    /// Lane id in R0, then lanes 0..15 branch to `t` (instructions 0..3).
+    fn split(t: u32) -> [Inst; 3] {
+        [i(Op::S2R { d: 0, sys: 0 }), cmp(0, 1, Src::Imm(16)), p0(bra(t))]
+    }
+
+    /// R`r` of lanes 0..15 and of 16..31 (each half the same).
+    fn halves(l: &Lanes<32>, r: usize) -> (u32, u32) {
+        let v = l.gpr[r];
+        assert!(v[..16].iter().all(|&x| x == v[0]) && v[16..].iter().all(|&x| x == v[16]), "{v:?}");
+        (v[0], v[16])
+    }
+
+    /// Lanes that took different ways meet at a BAR: the warp stops there once, with all its
+    /// lanes, and not once for each part (which put it out of step with the other warps: the
+    /// part that came second passed every later barrier one round late).
+    #[test]
+    fn a_split_warp_meets_at_a_barrier() {
+        let [a, b, c] = split(4);
+        assert_eq!(go(&[a, b, c, i(Op::Nop), i(Op::Bar), i(Op::Bar), i(EXIT)]).0, [!0, !0]);
+        // the same in a called routine (cuBLAS's epilogue: its barriers are in a subroutine),
+        // with code after the call
+        let [a, b, c] = split(4);
+        let code = [a, b, c, i(Op::Nop), i(Op::Cal { t: 7 }), mov(1, 1), i(EXIT), i(Op::Bar), i(RET)];
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops, halves(&l, 1), splits), (vec![!0], (1, 1), 0));
+        // lanes that end before the barrier: the others stop at it once
+        let [a, b, c] = split(4);
+        assert_eq!(go(&[a, b, c, i(EXIT), i(Op::Bar), i(EXIT)]).0, [0xffff]);
+        // BAR.RED: the same
+        let [a, b, c] = split(4);
+        assert_eq!(go(&[a, b, c, i(Op::Nop), i(Op::BarRed { op: 0, p: PT }), i(EXIT)]).0, [!0]);
+    }
+
+    /// A loop that lanes leave on four different iterations, then two BARs, inline and in a
+    /// called routine: the four groups meet as one (each had kept a copy of the others' branch
+    /// tokens, which made them look different).
+    #[test]
+    fn four_groups_meet_at_a_barrier() {
+        // R3 = lane / 8; lanes loop while ++R2 <= R3
+        let shr = Op::Shr { d: 3, a: 0, b: Src::Imm(3), signed: false, wrap: false, x: false, cc: false, rev: false };
+        let head = [i(Op::S2R { d: 0, sys: 0 }), i(shr), mov(2, 0), add(2, 2, 1), cmp(2, 3, Src::Reg(3)), p0(bra(3))];
+        let mut code = head.to_vec();
+        code.extend([i(Op::Bar), add(4, 4, 1), i(Op::Bar), add(4, 4, 1), i(EXIT)]);
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops, splits), (vec![!0, !0], 0));
+        assert!(l.gpr[4].iter().all(|&x| x == 2), "{:?}", l.gpr[4]);
+        let mut code = head.to_vec();
+        code.extend([i(Op::Cal { t: 9 }), add(4, 4, 100), i(EXIT), i(Op::Bar), add(4, 4, 1), i(Op::Bar), add(4, 4, 1), i(RET)]);
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops, splits), (vec![!0, !0], 0));
+        assert!(l.gpr[4].iter().all(|&x| x == 102), "{:?}", l.gpr[4]);
+    }
+
+    /// Lanes that meet at a barrier in different places (a BAR in a called routine on one side
+    /// and an inline BAR on the other, or two routines) pass it together, then go on each with
+    /// its own calls: each part returns to its own call site.
+    #[test]
+    fn lanes_that_meet_in_different_calls_keep_their_calls() {
+        let [a, b, c] = split(7);
+        let code = [a, b, c, i(Op::Bar), mov(1, 2), i(EXIT), i(Op::Nop), i(Op::Cal { t: 10 }), mov(1, 1), i(EXIT), i(Op::Bar), i(RET)];
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops.len(), halves(&l, 1), splits), (1, (1, 2), 1));
+        let [a, b, c] = split(6);
+        let code = [a, b, c, i(Op::Cal { t: 9 }), mov(1, 2), i(EXIT), i(Op::Cal { t: 11 }), mov(1, 1), i(EXIT), i(Op::Bar), i(RET), i(Op::Bar), i(RET)];
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops.len(), halves(&l, 1), splits), (1, (1, 2), 1));
+        // a second barrier after the calls: the parts meet there again (in other places again)
+        let [a, b, c] = split(7);
+        let code = [a, b, c, i(Op::Cal { t: 11 }), mov(1, 2), i(Op::Bar), i(EXIT), i(Op::Cal { t: 13 }), mov(1, 1), i(Op::Bar), i(EXIT), i(Op::Bar), i(RET), i(Op::Bar), i(RET)];
+        let (stops, l, splits) = go(&code);
+        assert_eq!((stops.len(), halves(&l, 1), splits), (2, (1, 2), 2));
+    }
 }

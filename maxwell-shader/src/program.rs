@@ -13,6 +13,10 @@ pub struct Program {
     /// SM70: the upper 64-bit half of every instruction word (address, word), which `words` lacks.
     pub(crate) high: Vec<(u32, u64)>,
     pub(crate) entry: u32,
+    /// The code's GPU address where the program depends on it (SM70's LEPC puts it in
+    /// immediates): compiled code is cached by its words, and code at another address must not
+    /// share them.
+    pub(crate) pc_base: Option<u64>,
     gprs: u32,
     /// Registers past RZ (an SM70 program's uniform ones when its vector registers fill the
     /// rest): the JIT's blocks cannot address them, so the interpreter runs it.
@@ -79,7 +83,22 @@ impl Program {
             words.push((addr, word));
         }
         let entry = index(entry).map_err(|_| "no entry".to_string())?;
-        Ok(Program { code, words, high: Vec::new(), entry, gprs, past_rz: false, jit: Default::default() })
+        Ok(Program { code, words, high: Vec::new(), entry, pc_base: None, gprs, past_rz: false, jit: Default::default() })
+    }
+
+    /// `decode_sm70_at` for code at GPU address `base` (`fetch` reads `base + offset`), which
+    /// absolute calls (CALL.ABS) need.
+    pub fn decode_sm70_based(
+        base: u64,
+        entry: u32,
+        fetch: &mut dyn FnMut(u32) -> Option<u64>,
+    ) -> Result<Program, String> {
+        let mut p = crate::decode_sm70::with_code_base(base, || Self::decode_sm70_at(entry, fetch))?;
+        // LEPC (0x34e) is decoded into the address of its instruction
+        if p.words.iter().any(|&(_, w)| w & 0xfff == 0x34e) {
+            p.pc_base = Some(base);
+        }
+        Ok(p)
     }
 
     /// Decodes everything reachable from code address `entry` of SM70+ code (128-bit
@@ -93,7 +112,22 @@ impl Program {
         use crate::decode_sm70::{decode, SIZE};
         let mut found: BTreeMap<u32, (u128, Vec<Inst>)> = BTreeMap::new();
         let mut work = vec![entry];
-        while let Some(mut addr) = work.pop() {
+        let switch = std::cell::Cell::new(false);
+        loop {
+            // A BRX's targets come from a jump table (c[0x2][...]) that the code does not show:
+            // the switch's cases lie between the code found so far and after it, so the gaps
+            // are decoded too, and the code after the last found, up to the kernel's end (the
+            // BRA to itself and the padding after it).
+            if work.is_empty() && switch.get() {
+                let (&first, &last) = (found.keys().next().unwrap_or(&entry), found.keys().last().unwrap_or(&entry));
+                let end = found.get(&last).is_some_and(|(_, insts)| {
+                    insts.iter().any(|i| matches!(i.op, Op::Invalid(_)) || matches!(i.op, Op::Bra { t, .. } if t == last))
+                });
+                let next = last.wrapping_add(SIZE);
+                let after = if end || fetch(next).is_none() || fetch(next + 8).is_none() { last } else { next };
+                work.extend((first..=after).step_by(SIZE as usize).filter(|a| !found.contains_key(a)));
+            }
+            let Some(mut addr) = work.pop() else { break };
             loop {
                 if found.contains_key(&addr) {
                     break;
@@ -109,6 +143,9 @@ impl Program {
                     insts.push(Inst { pred: PT, op: Op::Nop });
                 }
                 let last = *insts.last().unwrap();
+                if insts.iter().any(|i| matches!(i.op, Op::Brx { .. })) {
+                    switch.set(true);
+                }
                 for inst in &insts {
                     if let Some(t) = target(&inst.op) {
                         work.push(t);
@@ -196,7 +233,7 @@ impl Program {
             }
         }
         let entry = index(entry).map_err(|_| "no entry".to_string())?;
-        Ok(Program { code, words, high, entry, gprs, past_rz, jit: Default::default() })
+        Ok(Program { code, words, high, entry, pc_base: None, gprs, past_rz, jit: Default::default() })
     }
 
     /// Decodes a program at address 0 of `code`.
@@ -247,7 +284,22 @@ impl Program {
         };
         let words = code.iter().enumerate().map(|(k, i)| (k as u32 * 16, word(i))).collect();
         let gprs = code.iter().map(|i| highest_reg(&i.op)).max().unwrap_or(0);
-        Program { code, words, high: Vec::new(), entry: 0, gprs, past_rz: false, jit: Default::default() }
+        Program { code, words, high: Vec::new(), entry: 0, pc_base: None, gprs, past_rz: false, jit: Default::default() }
+    }
+
+    /// An SM70 program of these instructions, one per 16 bytes (for tests of SM70 behaviour).
+    #[cfg(test)]
+    pub(crate) fn sm70_from_insts(code: &[Inst]) -> Program {
+        let word = |i: &Inst| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("sm70 {i:?}").hash(&mut h);
+            h.finish()
+        };
+        let words = code.iter().enumerate().map(|(k, i)| (k as u32 * 16, word(i))).collect();
+        let high = code.iter().enumerate().map(|(k, _)| (k as u32 * 16, 0)).collect();
+        let gprs = code.iter().map(|i| highest_reg(&i.op)).max().unwrap_or(0);
+        Program { code: code.to_vec(), words, high, entry: 0, pc_base: None, gprs, past_rz: false, jit: Default::default() }
     }
 
     /// The JIT's blocks of this program (compiled the first time), if the JIT is on.
@@ -259,6 +311,11 @@ impl Program {
         self.jit.get_or_init(|| crate::jit::code_for(self)).as_deref()
     }
 
+    /// SM70 and later code (128-bit instructions).
+    pub fn sm70(&self) -> bool {
+        !self.high.is_empty()
+    }
+
     /// Whether the program has an instruction that satisfies `f` (for example: one that stores,
     /// so that invocations cannot be skipped).
     pub fn any(&self, f: impl Fn(&Op) -> bool) -> bool {
@@ -268,7 +325,7 @@ impl Program {
     /// Whether the program writes memory (stores, atomics, images).
     pub fn writes_memory(&self) -> bool {
         self.any(|op| {
-            matches!(op, Op::St { .. } | Op::Atom { .. } | Op::Sust(_) | Op::Suatom { .. })
+            matches!(op, Op::St { .. } | Op::StGen { .. } | Op::Atom { .. } | Op::AtomGen { .. } | Op::CasS { .. } | Op::Sust(_) | Op::Suatom { .. })
         })
     }
 
@@ -278,7 +335,9 @@ impl Program {
     }
 
     pub(crate) fn index_of(&self, addr: u32) -> Option<u32> {
-        self.words.binary_search_by_key(&past_sched(addr), |w| w.0).ok().map(|i| i as u32)
+        // (SM70 code has no scheduling words to step over)
+        let addr = if self.high.is_empty() { past_sched(addr) } else { addr };
+        self.words.binary_search_by_key(&addr, |w| w.0).ok().map(|i| i as u32)
     }
 }
 
@@ -345,6 +404,12 @@ fn highest_reg(op: &Op) -> u32 {
         | Op::Shf { d, .. }
         | Op::Bfe { d, .. }
         | Op::Bfi { d, .. }
+        | Op::Sgxt { d, .. }
+        | Op::CasS { d, old: false, .. }
+        | Op::Match { d, .. }
+        | Op::B2r { d, .. }
+        | Op::Redux { d, .. }
+        | Op::Bmsk { d, .. }
         | Op::Flo { d, .. }
         | Op::PopC { d, .. }
         | Op::Prmt { d, .. }
@@ -361,13 +426,17 @@ fn highest_reg(op: &Op) -> u32 {
         Op::DAdd { d, .. } | Op::DMul { d, .. } | Op::Dfma { d, .. } | Op::DMnMx { d, .. } => {
             (d, 2)
         }
+        Op::CasS { d, wide, old: true, .. } => (d, if wide { 2 } else { 1 }),
+        Op::Mma { d, input, f32, .. } => (d, if f32 || input == MmaIn::F64 || matches!(input, MmaIn::I8 { .. }) { 4 } else { 2 }),
+        Op::Ldsm { d, count, .. } => (d, count as u32),
         Op::F2F { d, to, .. } | Op::I2F { d, to, .. } => (d, if to == 8 { 2 } else { 1 }),
         Op::F2I { d, to, .. } | Op::I2I { d, to, .. } => (d, if to.bytes == 8 { 2 } else { 1 }),
         Op::Ldc { d, ty, .. }
+        | Op::LdGen { d, ty, .. }
         | Op::Ld { d, ty, .. }
         | Op::Ldl { d, ty, .. }
         | Op::Lds { d, ty, .. } => (d, (ty.bytes() as u32).div_ceil(4)),
-        Op::Atom { d, ty, .. } | Op::AtomS { d, ty, .. } | Op::Suatom { s: Surf { r: d, .. }, ty, .. } => {
+        Op::Atom { d, ty, .. } | Op::AtomS { d, ty, .. } | Op::AtomGen { d, ty, .. } | Op::Suatom { s: Surf { r: d, .. }, ty, .. } => {
             (d, ty.bytes() as u32 / 4)
         }
         Op::Ald { d, n, .. } | Op::Al2p { d, n, .. } => (d, n as u32),

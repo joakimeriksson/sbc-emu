@@ -66,6 +66,8 @@ pub struct SurfOp<const N: usize> {
     pub coord: [[u32; N]; 3],
     /// Raw texel bits of type `ty` instead of components converted by the format.
     pub raw: bool,
+    /// x counts bytes (SM70's .BA)
+    pub ba: bool,
     pub ty: MemTy,
     pub mask: u8,
     /// Lanes that do the access (never helper lanes for writes).
@@ -81,6 +83,16 @@ pub struct IpaOp<const N: usize> {
     pub loc: IpaLoc,
     /// Offset from the pixel centre in pixels, `IpaLoc::Offset` only.
     pub offset: [[f32; N]; 2],
+}
+
+/// What a generic address (SM70's LD, ST and ATOM) points at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Window {
+    Global,
+    /// shared memory at this offset
+    Shared(u32),
+    /// the thread's local memory at this offset
+    Local(u32),
 }
 
 /// The rest of the GPU, as a shader sees it. Generic, so that calls inline.
@@ -133,6 +145,18 @@ pub trait Host<const N: usize> {
         let new = atomic_apply(op, ty, old, a, b);
         self.store(addr, &new.to_le_bytes()[..n]);
         old
+    }
+    /// Where a generic address points: the shared and local windows the launch set, or global
+    /// memory (the default).
+    fn window(&self, addr: u64) -> Window {
+        Window::Global
+    }
+    /// BAR.RED: a warp's part of the barrier's reduction (`op` 0: a count, 1: AND, 2: OR of
+    /// 0/1 values). The workgroup's warps all add theirs before any reads `barrier_result`.
+    fn barrier_reduce(&mut self, op: u8, v: u32) {}
+    /// B2R.RESULT: the reduction of the last barrier the warps all passed.
+    fn barrier_result(&mut self) -> u32 {
+        0
     }
     /// The workgroup's shared memory.
     fn shared(&mut self) -> &mut [u8] {
@@ -249,6 +273,22 @@ pub fn atomic_apply(op: AtomOp, ty: AtomTy, old: u64, a: u64, b: u64) -> u64 {
                 }
             }
         }) as u64
+    } else if ty == AtomTy::F64 {
+        let (fo, fa) = (f64::from_bits(old), f64::from_bits(a));
+        match op {
+            AtomOp::Add => (fo + fa).to_bits(),
+            AtomOp::Min => fo.min(fa).to_bits(),
+            AtomOp::Max => fo.max(fa).to_bits(),
+            AtomOp::Exch => a,
+            AtomOp::Cas => {
+                if old == a {
+                    b
+                } else {
+                    old
+                }
+            }
+            _ => old,
+        }
     } else {
         let signed = ty == AtomTy::S64;
         match op {

@@ -227,6 +227,11 @@ impl Gpu {
                 self.host.retry_blocked(ram, host1x, self.trace, now);
             }
             0 | BAR1_STATUS | PTIMER_TIME_0 | PTIMER_TIME_1 | RING_START_RESULTS => {}
+            _ if (u64::from(host::CHANNEL_RAM)..u64::from(host::CHANNEL_RAM) + 0x20000).contains(&offset) => {
+                // (kept too: nvgpu reads a channel's state back from its word)
+                self.host.chram_write(offset, value);
+                self.regs.insert(offset, value);
+            }
             _ if top::read(offset).is_none() && host::read_config(offset).is_none() => {
                 self.regs.insert(offset, value);
             }
@@ -319,7 +324,7 @@ impl Gpu {
         self.fb = fb::Fb::default();
         self.gr = gr::Gr::default();
         self.gsp = gsp::Gsp::default();
-        self.host = host::Host::default();
+        self.host.reset();
         self.pmu = pmu::Pmu::default();
         self.acr_done = false;
         self.ring_started = false;

@@ -121,6 +121,34 @@ struct Group<'a, 'm, const N: usize> {
     group: [u32; 3],
     /// each lane's thread
     local: [[u32; N]; 3],
+    /// where generic addresses reach shared and local memory (`Windows`)
+    windows: Windows,
+    /// BAR.RED's reduction: (the one being made, the last barrier's)
+    barrier: &'a mut (Option<(u8, u32)>, u32),
+}
+
+/// The generic address space's shared and local windows (SM70's LD, ST and ATOM): the launch's
+/// SET_SHADER_SHARED_MEMORY_WINDOW and SET_SHADER_LOCAL_MEMORY_WINDOW, 16 MiB each (CUDA's
+/// `cvta.shared` and `cvta.local` add these bases). A base of 0 is no window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Windows {
+    pub shared: u64,
+    pub local: u64,
+}
+
+impl Windows {
+    const SIZE: u64 = 1 << 24;
+
+    pub fn resolve(&self, addr: u64) -> maxwell_shader::Window {
+        let within = |base: u64| (base != 0 && addr.wrapping_sub(base) < Self::SIZE).then(|| (addr - base) as u32);
+        if let Some(o) = within(self.shared) {
+            maxwell_shader::Window::Shared(o)
+        } else if let Some(o) = within(self.local) {
+            maxwell_shader::Window::Local(o)
+        } else {
+            maxwell_shader::Window::Global
+        }
+    }
 }
 
 /// SBC_TRACE_PC=offset[,reg...][;offset[,reg...]...]: print the lanes' predicates and those
@@ -198,6 +226,26 @@ impl<const N: usize> Host<N> for Group<'_, '_, N> {
     fn shared(&mut self) -> &mut [u8] {
         self.shared
     }
+
+    fn window(&self, addr: u64) -> maxwell_shader::Window {
+        self.windows.resolve(addr)
+    }
+
+    fn barrier_reduce(&mut self, op: u8, v: u32) {
+        let acc = &mut self.barrier.0;
+        *acc = Some(match *acc {
+            None => (op, v),
+            Some((_, a)) => (op, match op {
+                0 => a + v,
+                1 => a & v,
+                _ => a | v,
+            }),
+        });
+    }
+
+    fn barrier_result(&mut self) -> u32 {
+        self.barrier.1
+    }
 }
 
 impl Compute {
@@ -207,6 +255,17 @@ impl Compute {
 
     fn address(&self, m: u32) -> u64 {
         ((self.r(m) & 0xff) as u64) << 32 | self.r(m + 4) as u64
+    }
+
+    /// The generic address windows (Volta and later compute classes: SET_SHADER_SHARED_MEMORY_
+    /// WINDOW_A/B at 0x2a0, SET_SHADER_LOCAL_MEMORY_WINDOW_A/B at 0x7b0; CUDA 12.6 also puts them in
+    /// c[0x0][0x18] and c[0x0][0x20]).
+    pub fn windows(&self) -> Windows {
+        if !self.sm70 {
+            return Windows::default();
+        }
+        let at = |m: u32| ((self.r(m) & 0x1_ffff) as u64) << 32 | self.r(m + 4) as u64;
+        Windows { shared: at(0x2a0), local: at(0x7b0) }
     }
 
     /// A method; true if memory may have been written (what is cached is stale).
@@ -263,13 +322,26 @@ impl Compute {
         let trace = *LAUNCHES.get_or_init(|| std::env::var_os("SBC_TRACE_LAUNCHES").is_some());
         // (the host clock only when tracing: Instant::now panics in the browser, wasm32 has none)
         let started = trace.then(std::time::Instant::now);
-        if let Some(program) = pipe.program(base, launch.entry, mem) {
+        // An empty grid runs nothing, and its program address may be 0: CUDA launches such
+        // descriptors only for their semaphore releases (stream ordering, as for a launch with
+        // stream attributes in cuda-samples' simpleAttributes).
+        if launch.groups.contains(&0) {
+            if trace {
+                eprintln!("[launch] {} empty grid {:?}: releases only", self.launches, launch.groups);
+            }
+        } else if let Some(program) = pipe.program(base, launch.entry, mem) {
+            let splits = maxwell_shader::exec::split_barriers();
             self.run(&launch, &program, pipe, mem);
+            // lanes of a warp that met at a barrier in different places ran on one part after the
+            // other: their results may be wrong (said once for each program)
+            if maxwell_shader::exec::split_barriers() != splits {
+                pipe.fail(format!("SM70 program {:#x}: lanes of a warp met at a barrier in different places (another BAR or other calls) and went on one part after the other", self.last.0));
+            }
             if let Some(started) = started {
-                let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
+                let why = if program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. })) { " atomics" } else { "" };
                 eprintln!(
-                    "[launch] {} program {:#x} groups {:?} threads {:?}: {} workers{why}, {:.1} ms",
-                    self.launches, self.last.0, launch.groups, launch.threads, LAST_WORKERS.load(Ordering::Relaxed), started.elapsed().as_secs_f64() * 1e3
+                    "[launch] {} program {:#x} groups {:?} threads {:?}: {} workers{why}, {:.1} ms, windows {:x?}",
+                    self.launches, self.last.0, launch.groups, launch.threads, LAST_WORKERS.load(Ordering::Relaxed), started.elapsed().as_secs_f64() * 1e3, self.windows()
                 );
             }
         } else {
@@ -290,32 +362,45 @@ impl Compute {
         // Volta-and-later programs name bound textures by constant buffer and word
         let tex_cb = if self.sm70 { u32::MAX } else { self.r(0x2608) };
         let narrow = cfg!(target_arch = "wasm32") && narrow(program);
+        let windows = self.windows();
         if narrow {
-            run_lanes::<16>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb);
+            run_lanes::<16>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb, windows);
         } else {
-            run_lanes::<W>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb);
+            run_lanes::<W>(launch, program, pipe, mem, self.address(0x1574), self.address(0x155c), tex_cb, windows);
         }
     }
 }
 
 /// Whether a program may run in 16 lanes, the shader JIT's, instead of a 32-lane warp: it cannot
-/// see the warp's width (no shuffles, votes, lane ids or lane masks), and its threads do not talk
-/// through shared memory (warp-synchronous code, `s[t] += s[t + 16]` with no barrier, needs the
-/// whole warp to run each step before the next).
+/// see the warp's width (no shuffles, votes, lane ids or lane masks, and none of SM70's
+/// whole-warp operations: tensor-core MMA and LDSM fragments, REDUX, MATCH), and its threads do
+/// not talk through shared memory (warp-synchronous code, `s[t] += s[t + 16]` with no barrier,
+/// needs the whole warp to run each step before the next).
 fn narrow(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
-    !shares_memory(program) && !program.any(|op| matches!(op, Op::Shfl { .. } | Op::Vote { .. } | Op::S2R { sys: 0x00 | 0x38..=0x3c, .. }))
+    !shares_memory(program)
+        && !program.any(|op| {
+            matches!(op, Op::Shfl { .. } | Op::Vote { .. } | Op::S2R { sys: 0x00 | 0x38..=0x3c, .. } | Op::Mma { .. } | Op::Ldsm { .. } | Op::Redux { .. } | Op::Match { .. })
+        })
 }
 
 /// Whether a workgroup's threads meet through shared memory or wait for each other at barriers.
 fn shares_memory(program: &Program) -> bool {
     use maxwell_shader::isa::Op;
-    program.any(|op| matches!(op, Op::Bar | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. }))
+    // (generic accesses may reach shared memory through its window)
+    // (LDGSTS writes shared memory and LDSM reads it, as STS and LDS do)
+    program.any(|op| {
+        matches!(
+            op,
+            Op::Bar | Op::BarRed { .. } | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. } | Op::CasS { .. } | Op::LdGen { .. } | Op::StGen { .. } | Op::AtomGen { .. } | Op::Ldsm { .. } | Op::Ldgsts { .. }
+        )
+    })
 }
 
 /// Run a launch's workgroups in batches of `N` lanes (a warp: 32), on the GPU worker pool unless
 /// the shader uses global atomics.
-fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe, mem: &mut dyn Memory, local_base: u64, shared_base: u64, tex_cb: u32) {
+#[allow(clippy::too_many_arguments)]
+fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe, mem: &mut dyn Memory, local_base: u64, shared_base: u64, tex_cb: u32, windows: Windows) {
     let [tx, ty, tz] = launch.threads.map(|t| t.max(1));
     let threads = tx as u64 * ty as u64 * tz as u64;
     if threads > MAX_THREADS {
@@ -339,7 +424,7 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
     let locals: Vec<[[u32; N]; 3]> = (0..batches).map(|b| std::array::from_fn(|k| std::array::from_fn(|l| thread(b, l)[k]))).collect();
     let [gx, gy, gz] = launch.groups;
     let groups = gx as u64 * gy as u64 * gz as u64;
-    let atomics = program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::Suatom { .. }));
+    let atomics = program.any(|op| matches!(op, maxwell_shader::isa::Op::Atom { .. } | maxwell_shader::isa::Op::AtomGen { .. } | maxwell_shader::isa::Op::Suatom { .. }));
     // Warps of a workgroup that neither waits at barriers nor shares memory do not meet: they
     // are run as work of their own, which spreads a launch of few workgroups over more threads.
     let apart = batches > 1 && !shares_memory(program);
@@ -389,12 +474,17 @@ fn run_lanes<const N: usize>(launch: &Launch, program: &Program, pipe: &mut Pipe
             }
             // everyone to the next barrier, until all are done
             let mut stop = None;
+            let mut barrier = (None, 0);
             while stop.is_none() && left.iter().any(|&l| l) {
+                // (a BAR.RED's result is there once every warp has reached the barrier)
+                if let Some((_, v)) = barrier.0.take() {
+                    barrier.1 = v;
+                }
                 for b in 0..batches {
                     if !left[b] {
                         continue;
                     }
-                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b] };
+                    let mut host = Group::<N> { common: &mut common, shared: &mut shared[..], group: [x, y, z], local: locals[b], windows, barrier: &mut barrier };
                     match maxwell_shader::run(program, &mut lanes[b], &mut host, &mut fuel) {
                         Exit::Done => left[b] = false,
                         Exit::Barrier => {}
@@ -651,7 +741,7 @@ mod tests {
         let mut pipe = Pipe::default();
         let mut mem = Ram((0..0x400).map(|_| Word::new(0)).collect());
         let groups = 8;
-        run_lanes::<W>(&launch(groups), &p, &mut pipe, &mut mem, 0, 0, 0);
+        run_lanes::<W>(&launch(groups), &p, &mut pipe, &mut mem, 0, 0, 0, Windows::default());
         assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
         let mut b = [0u8; 4];
         mem.read(0x1000, &mut b);
@@ -660,6 +750,25 @@ mod tests {
             mem.read(0x1100 + 4 * g, &mut b);
             assert_eq!(b, 20000u32.to_le_bytes(), "group {g}");
         }
+    }
+
+    /// A QMD v3 with an empty grid and no program (what CUDA 12.6 sends after a launch on a
+    /// stream with attributes, simpleAttributes): its release is written, nothing runs or faults.
+    #[test]
+    fn empty_grid_only_releases() {
+        let mut w = [0u32; 64];
+        (w[4], w[5]) = (0x7f, 0x3e00_0000);
+        (w[18], w[19]) = (0x0001_0030, 0x0001_0001);
+        (w[24], w[25], w[26]) = (0x1000, 0x4080_0000, 6);
+        let mut mem = Ram((0..0x400).map(|_| Word::new(0)).collect());
+        mem.write(0x800, &w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let mut c = Compute { sm70: true, ..Default::default() };
+        let mut pipe = Pipe::default();
+        c.launch_at(0x800, &mut pipe, &mut mem, 0);
+        assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
+        let mut b = [0u8; 4];
+        mem.read(0x1000, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 6);
     }
 
     #[test]
@@ -673,6 +782,110 @@ mod tests {
         assert!(!narrow(&program(&[sts, lds])));
         // the lane id
         assert!(!narrow(&program(&[word(0xf0c8, 7, &[(0, 8, 0), (20, 8, 0)])])));
+        // SM70's whole-warp operations: HMMA.16816.F32 R16, R16, R20, R24 (fragments loaded from
+        // global memory, no shared memory), LDSM.16.M88.4 R20, [R16], REDUX.SUM.S32 UR4, R5,
+        // MATCH.ANY R0, R5, MATCH.ALL P0, R9, R17
+        for w in [
+            0x0e0fe40000001820_000000141018723cu128,
+            0x000e680000000200_000000001014783b,
+            0x000e24000000c200_00000000050473c4,
+            0x000e6200000e8000_00000000050073a1,
+            0x000e620000000000_00000000110973a1,
+        ] {
+            assert!(!narrow(&sm70(&[w])), "{w:#x}");
+        }
+        // and an SM70 store alone may
+        assert!(narrow(&sm70(&[0x0001d8000c101908_0000000502007986])));
+    }
+
+    /// SM70 code from 128-bit words at address 0, then EXIT.
+    fn sm70(code: &[u128]) -> Program {
+        let words: Vec<u64> = code.iter().chain([&0x000fea0003800000_000000000000794du128]).flat_map(|w| [*w as u64, (*w >> 64) as u64]).collect();
+        Program::decode_sm70_at(0, &mut |a| words.get(a as usize / 8).copied()).unwrap()
+    }
+
+    /// CTA 0 stores 64 words, MEMBAR.SC.GPU, then a flag with STG.E.STRONG.GPU; the other CTAs
+    /// spin on the flag with LDG.E.STRONG.GPU and copy the words. The CTAs run on different GPU
+    /// workers, through memory shared as relaxed atomic words: the MEMBAR and the strong
+    /// accesses must order the stores and loads around them on the host too. (ptxas 12.6 for
+    /// sm_87 from `membar.gl` and `st/ld.relaxed.gpu.global`, nvdisasm beside each word.)
+    /// What guards the ordering is the check of the decoded program (the three fences where
+    /// they belong): the run that follows passed every time on an Apple M-series host with the
+    /// fences decoded as no-ops too, so it shows that the handoff works, not that it is ordered.
+    #[test]
+    fn ctas_hand_off_through_a_global_flag() {
+        use maxwell_shader::isa::Op;
+        let p = sm70(&[
+            0x000fe400078e00ff_00000a00ff017624, // IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
+            0x000e220000002500_00000000000479c3, // S2UR UR4, SR_CTAID.X
+            0x000fe20000000a00_0000460000087ab9, // ULDC.64 UR8, c[0x0][0x118]
+            0x001fda000bf05070_00000004ff007c0c, // ISETP.NE.U32.AND P0, PT, RZ, UR4, PT
+            0x000fea0003800000_0000014000000947, // @P0 BRA `(.L_x_1)
+            0x000fe200078e00ff_000000ffff007224, // IMAD.MOV.U32 R0, RZ, RZ, RZ
+            0x000fe40000000000_0000100000057882, // UMOV UR5, 0x1000
+            0x000fe40008000000_0000003f00047c82, // UMOV UR4, URZ
+            0x000fe200000001ff_00000007ff057435, // HFMA2.MMA R5, -RZ, RZ, 0, 4.17232513427734375e-07
+            0x000fe2000f8e00ff_00000005ff027e24, // .L_x_2: IMAD.U32 R2, RZ, RZ, UR5
+            0x000fe2000ff1e03f_0000000405057890, // UIADD3 UR5, UP0, UR5, 0x4, URZ
+            0x000fc6000f8e00ff_00000004ff037e24, // IMAD.U32 R3, RZ, RZ, UR4
+            0x000fc800087fe43f_000000043f047290, // UIADD3.X UR4, URZ, UR4, URZ, UP0, !UPT
+            0x040fe200078e0205_0000000100057424, // IMAD R5, R0.reuse, R5, 0x1
+            0x000fc80007ffe0ff_0000000100007810, // IADD3 R0, R0, 0x1, RZ
+            0x000fe20003f06070_000000400000780c, // ISETP.GE.U32.AND P0, PT, R0, 0x40, PT
+            0x0001d8000c101908_0000000502007986, // STG.E [R2.64], R5
+            0x001fea000383ffff_ffffff6000008947, // @!P0 BRA `(.L_x_2)
+            0x000fec0000002000_0000000000007992, // MEMBAR.SC.GPU
+            0x000fc00000000000_00000000000079ab, // ERRBAR
+            0x000fe20000000f00_0000000100057802, // MOV R5, 0x1
+            0x000fe2000001ff00_0000000000027805, // CS2R R2, SRZ
+            0x000fca0002000000_00000000ff00798f, // CCTL.IVALL
+            0x000fe2000c10f908_0014000502007986, // STG.E.STRONG.GPU [R2.64+0x1400], R5
+            0x000fea0003800000_000000000000794d, // EXIT
+            0x000fcc000001ff00_0000000000027805, // .L_x_1: CS2R R2, SRZ
+            0x000ea4000c1ef900_0014000802027981, // LDG.E.STRONG.GPU R2, [R2.64+0x1400]
+            0x004fda0003f05070_000000010200780c, // ISETP.NE.U32.AND P0, PT, R2, 0x1, PT
+            0x000fea000383ffff_ffffffc000000947, // @P0 BRA `(.L_x_1)
+            0x000fe200078e00ff_000000ffff007224, // IMAD.MOV.U32 R0, RZ, RZ, RZ
+            0x000fe4000f8e403f_0000180004067891, // ULEA UR6, UR4, 0x1800, 0x8
+            0x000fe40000000000_0000100000077882, // UMOV UR7, 0x1000
+            0x000fe40008000000_0000003f00047c82, // UMOV UR4, URZ
+            0x000fe40008000000_0000003f00057c82, // UMOV UR5, URZ
+            0x001fe20008000f00_0000000400037c02, // .L_x_3: MOV R3, UR4
+            0x000fca000f8e00ff_00000007ff027e24, // IMAD.U32 R2, RZ, RZ, UR7
+            0x000ea2000c1e1900_0000000802037981, // LDG.E R3, [R2.64]
+            0x000fe20007ffe0ff_0000000100007810, // IADD3 R0, R0, 0x1, RZ
+            0x000fe2000f8e00ff_00000006ff047e24, // IMAD.U32 R4, RZ, RZ, UR6
+            0x000fe20008000f00_0000000500057c02, // MOV R5, UR5
+            0x000fe2000ff1e03f_0000000407077890, // UIADD3 UR7, UP0, UR7, 0x4, URZ
+            0x000fe20003f06070_000000400000780c, // ISETP.GE.U32.AND P0, PT, R0, 0x40, PT
+            0x000fe4000ff3e03f_0000000406067890, // UIADD3 UR6, UP1, UR6, 0x4, URZ
+            0x000fe400087fe43f_000000043f047290, // UIADD3.X UR4, URZ, UR4, URZ, UP0, !UPT
+            0x000fe20008ffe43f_000000053f057290, // UIADD3.X UR5, URZ, UR5, URZ, UP1, !UPT
+            0x0041ee000c101908_0000000304007986, // STG.E [R4.64], R3
+            0x000fea000383ffff_ffffff3000008947, // @!P0 BRA `(.L_x_3)
+        ]);
+        // MEMBAR.GPU, a release before the strong store and an acquire after the strong load
+        let ops: Vec<Op> = p.insts().iter().map(|i| i.op).collect();
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Membar)).count(), 3);
+        let at = |f: &dyn Fn(&Op) -> bool| ops.iter().position(f).unwrap();
+        let store = at(&|op| matches!(op, Op::St { off: 0x1400, .. }));
+        let load = at(&|op| matches!(op, Op::Ld { off: 0x1400, .. }));
+        assert!(matches!(ops[store - 1], Op::Membar) && matches!(ops[load + 1], Op::Membar));
+        // run it, the CTAs on as many workers as there are (the handoff works; see above)
+        let groups = 8u64;
+        for _ in 0..50 {
+            let mut pipe = Pipe::default();
+            let mut mem = Ram((0..0x600).map(|_| Word::new(0)).collect());
+            run_lanes::<W>(&launch(groups as u32), &p, &mut pipe, &mut mem, 0, 0, 0, Windows::default());
+            assert!(pipe.errors.is_empty(), "{:?}", pipe.errors);
+            let mut b = [0u8; 4];
+            for g in 1..groups {
+                for i in 0..64u64 {
+                    mem.read(0x1800 + 0x100 * g + 4 * i, &mut b);
+                    assert_eq!(u32::from_le_bytes(b), 7 * i as u32 + 1, "CTA {g} word {i}");
+                }
+            }
+        }
     }
 
 }

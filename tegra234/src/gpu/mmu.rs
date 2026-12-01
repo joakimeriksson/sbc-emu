@@ -454,6 +454,8 @@ impl maxwell::Memory for Shared<'_> {
         if self.read_run(at, mask, n, out) {
             return;
         }
+        // (each word once: lanes reading the same bytes get one value)
+        let mut words = maxwell::snapshot::Snapshot::default();
         let mut m = mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -462,11 +464,12 @@ impl maxwell::Memory for Shared<'_> {
             let o = (va & 0xfff) as usize;
             if o + n <= 0x1000 {
                 if let Some(p) = self.page(va, false) {
-                    if load(self.ram, p + o, &mut out[i][..n]) {
+                    if words.load(self.ram, p + o, &mut out[i][..n]) {
                         continue;
                     }
                 }
             }
+            // (across a page or not in RAM)
             self.read(va, &mut out[i][..n]);
         }
     }
@@ -608,5 +611,49 @@ mod tests {
         }));
         drop(guest);
         assert_eq!(&view.ram[0x20100..0x20108], &[0x00, 0x71, 0x02, 0x00, 0x80, 0x38, 0x01, 0x00]);
+    }
+
+    /// All 32 lanes of a warp load one word while another GPU worker keeps storing to it (a
+    /// spin-wait on a flag): every lane gets the same value. Per-lane loads gave the lanes
+    /// different values, the warp split in its spin loop, and its halves ran the workgroup's
+    /// barriers apart (cuBLAS's split-K SGEMM gave wrong results).
+    #[test]
+    fn a_warp_load_of_one_address_gives_every_lane_one_value() {
+        use maxwell::Memory;
+        use std::sync::atomic::AtomicBool;
+        let mut words = vec![0u64; 0x40000 / 8];
+        let ram: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 0x40000) };
+        let encode = |physical: u64, flags: u64| ((physical >> 4) | flags).to_le_bytes();
+        ram[0..8].copy_from_slice(&encode(RAM_BASE + 0x1000, 4));
+        ram[0x1000..0x1008].copy_from_slice(&encode(RAM_BASE + 0x2000, 4));
+        ram[0x2000..0x2008].copy_from_slice(&encode(RAM_BASE + 0x3000, 4));
+        ram[0x3000..0x3008].copy_from_slice(&encode(RAM_BASE + 0x4100, 4));
+        ram[0x4100..0x4108].copy_from_slice(&encode(RAM_BASE + 0x20000, 5));
+        let mut view = View::new(ram, RAM_BASE);
+        let mut guest = Guest::new(&mut view);
+        let done = AtomicBool::new(false);
+        let mut split = 0;
+        assert!(guest.split(2, &mut |views| {
+            let mut views = views.into_iter();
+            let (mut writer, reader) = (views.next().unwrap(), views.next().unwrap());
+            std::thread::scope(|scope| {
+                let done = &done;
+                scope.spawn(move || {
+                    let mut v = 0u32;
+                    while !done.load(Relaxed) {
+                        v = v.wrapping_add(1);
+                        writer.write(0x200, &v.to_le_bytes());
+                    }
+                });
+                let at = [0x200u64; 32];
+                let mut out = [[0u8; 16]; 32];
+                for _ in 0..20_000 {
+                    reader.read_lanes(&at, !0, 4, &mut out);
+                    split += out.iter().any(|o| o[..4] != out[0][..4]) as u32;
+                }
+                done.store(true, Relaxed);
+            });
+        }));
+        assert_eq!(split, 0, "warp loads whose lanes saw different values");
     }
 }

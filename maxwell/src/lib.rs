@@ -10,6 +10,7 @@ pub mod pipe;
 pub mod pool;
 pub mod raster;
 pub mod rop;
+pub mod snapshot;
 pub mod threed;
 pub mod twod;
 pub mod vertex;
