@@ -12,6 +12,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Serial boards (every board but the Raspberry Pi 4): `--events FILE` writes the console and the
+  `--script` steps as NDJSON stamped with the guest's own clock: `log` lines, `script` steps
+  done and `reset`s, each with `t` in guest nanoseconds, `node` and `seq`, the event shape of the
+  Agent Simulation Protocol's `events.ndjson`. Time keeps counting forward across a reset. For
+  lining a board up with other simulators (a Jetson driving an ESP32 in esp32sim, say) on
+  simulated rather than wall time (`cli/src/events.rs`).
 - Jetson Orin Nano: the developer kit's onboard Ethernet with `--net nat|local`. The carrier's
   Realtek RTL8111H behind the Orin's PCIe controller C8 (`0008:01:00.0`, as in NVIDIA's device
   tree), driven by JetPack's `r8168.ko` (Realtek's vendor driver: PHY state and patch handshake,

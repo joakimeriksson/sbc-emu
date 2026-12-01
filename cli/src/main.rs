@@ -23,6 +23,7 @@ mod tinkerboard;
 mod orangepi_rv;
 mod jetson_nano;
 mod jetson_orin_nano;
+mod events;
 mod serial_board;
 mod script;
 
