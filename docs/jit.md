@@ -35,6 +35,17 @@ Alignment fault (the host's own LDAR/STLR and exclusives would raise SIGBUS). Bl
 discarded on `IC IVAU`/`IC IALLU` (CTR_EL0.DIC = 0 obliges software to issue them). Every CPU test
 runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
+A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
+browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back ends (AArch64,
+x86-64, WebAssembly). The counts live in a fixed table of 32,768 sets of two entries, indexed by
+a multiplicative hash of the virtual PC. A block that is not in its set takes the entry with the
+lower count and goes on from that count plus one, so blocks that share a set and run in turn
+still reach the threshold: among them one is compiled at the latest after `2 × hot` of their
+runs. All counts are halved every `32,768 × hot / 4` counted runs, so an inherited count does not
+make cold code compile early. The table used to be direct-mapped and reset a count on every
+collision; two busybox functions 0x40004 apart, run in turn by a shell loop, then reset each
+other for good and stayed in the interpreter (`arm-a64/tests/jit_hot.rs`).
+
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
 with `--no-display`; single runs, some next to other jobs, so ±10%):
 
@@ -136,8 +147,7 @@ front cache. Translated natively: integer data processing (incl. extended-regist
 CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditional select,
 branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
 barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one
-instruction. Execution counting before compilation uses a direct-mapped table (no hashing on the
-interpreter's path).
+instruction. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)).
 
 On by default (`pi4.html?jit=0` or `gpu.html?jit=0` turns it off). Raspberry Pi OS cold boot to `login:` in the
 browser build (`tools/wasm-smoke-sd.mjs`, Node 26, M5, runs alone):
