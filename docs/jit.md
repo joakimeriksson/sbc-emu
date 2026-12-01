@@ -40,16 +40,25 @@ browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back end
 x86-64, WebAssembly). The counts live in a fixed table of 32,768 sets of two entries, indexed by
 a multiplicative hash of the virtual PC; each entry holds one block and its own count. A block
 that is not in its set starts at 1 in a free or compiled block's entry, else in the entry with
-the lower count (the first on a tie). The entry that is ahead is kept while newcomers take
-turns in the other one, so blocks that share a set and run in turn are compiled one after
-another, and code that runs once never gets a count it did not earn. All counts are halved
-every `2 × 32,768 × hot` counted runs (at least 4,096), so the entry of a block that stopped
-running does not hold its set for good; in exchange a block has to run about `hot` times
-within such a period (524,288 interpreted block starts at `hot` = 8) to be compiled. The table
-used to be direct-mapped and reset a count on every collision: two busybox functions 0x40004
+the lower count (the first on a tie), so code that runs once never gets a count it did not
+earn. The entry ahead stays while newcomers take turns in the other one, and every 16th
+newcomer to a set lowers the count of the entry that stays by one. A block that keeps running
+still climbs as long as fewer than 16 newcomers come between its runs; a block that stopped
+at count `c` gives its entry up after `16 × c` newcomers. So blocks that share a set and run
+in turn are compiled one after another: two of them after `hot` runs each if the other entry
+is free or holds a compiled block, and after about `hot + 8 × c` runs if a block that stopped
+at count `c` holds it (at most about 70 runs at `hot` = 8, and 9,200 at 1024). Nothing is aged
+by time, so the threshold does not depend on how much other code runs. The limit is the
+number of evenly used blocks per set: loops over up to about 400,000 evenly used blocks at
+contiguous addresses are compiled (fewer than 16 per set), at scattered addresses part of
+them from about 300,000; at 600,000 almost none are. (The direct-mapped table before it
+compiled contiguous working sets of up to 65,536 blocks, and above that only the blocks alone
+in their slot.) The old table reset a count on every collision: two busybox functions 0x40004
 apart, run in turn by a shell loop, then reset each other for good and stayed in the
-interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks, working sets of up to 40,000
-evenly used blocks, one-off code next to a loop, and a block that stopped running.
+interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks, a block that stopped running
+(at hot 8 and 1024, in the full table), a compiled block's entry, recompiling an invalidated
+block at once, working sets of up to 150,000 evenly used blocks and one-off code next to a
+loop.
 
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
 with `--no-display`; single runs, some next to other jobs, so ±10%):
@@ -152,7 +161,9 @@ front cache. Translated natively: integer data processing (incl. extended-regist
 CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditional select,
 branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
 barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one
-instruction. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)).
+instruction. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)),
+with `hot` = 1024: a block is compiled after 1,024 runs, or after up to about 9,200 when it
+and another block that runs in turn with it share their set with a block that stopped running.
 
 On by default (`pi4.html?jit=0` or `gpu.html?jit=0` turns it off). Raspberry Pi OS cold boot to `login:` in the
 browser build (`tools/wasm-smoke-sd.mjs`, Node 26, M5, runs alone):

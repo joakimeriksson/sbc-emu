@@ -184,8 +184,8 @@ pub struct Jit {
     hotc: Box<[(u64, u64, u32)]>,
     /// sets in `hotc` - 1 (a power of two)
     hot_mask: usize,
-    /// counted executions since the counters were last halved
-    hot_tick: u64,
+    /// per set: newcomers since the entry that stayed was last aged (see `count_hot`)
+    hot_miss: Box<[u8]>,
     /// FP/SIMD instruction words the interpreter implements (see `interp_supports`)
     probe: Map<u32, bool>,
     scratch: Option<Box<(Cpu, emu_core::FlatRam)>>,
@@ -240,6 +240,9 @@ const HOT_WAYS: usize = 2;
 /// the count of a block that was compiled: it compiles again at once if it is invalidated and
 /// runs again, and it is the first entry of its set to make room for another block
 const HOT_DONE: u32 = u32::MAX;
+/// every `HOT_AGE`th block that comes new into a set lowers the count of the entry that stays
+/// by one
+const HOT_AGE: u8 = 16;
 /// wasm32: live compiled blocks before the cache is flushed (each is a module in the engine)
 #[cfg(target_arch = "wasm32")]
 const WASM_MAX_BLOCKS: usize = 32768;
@@ -255,27 +258,25 @@ impl Jit {
     pub fn with(code_bytes: usize, hot: u32) -> Option<Box<Jit>> {
         if !available() { return None; }
         Some(Box::new(Jit { code: host::CodeCache::new(code_bytes)?, blocks: Map::default(), front: vec![(u64::MAX, u64::MAX, 0); FRONT].into_boxed_slice(),
-                            hotc: vec![(u64::MAX, u64::MAX, 0); HOT_SETS * HOT_WAYS].into_boxed_slice(), hot_mask: HOT_SETS - 1, hot_tick: 0, probe: Map::default(), scratch: None, pages: Map::default(), compiled: 0, flushes: 0, native: 0, hot, verify: false, report: None, code_hash: Map::default(), stale_skips: 0, execs: 0, exec_insns: 0, disp: None, exit: 0, enter: 0, interp: 0, refill: 0, links: Map::default(), new_sites: Vec::new(), xlinks: Map::default(), linked: 0, full_flushes: 0, inval_pages: 0, inval_blocks: 0 }))
+                            hotc: vec![(u64::MAX, u64::MAX, 0); HOT_SETS * HOT_WAYS].into_boxed_slice(), hot_mask: HOT_SETS - 1, hot_miss: vec![0; HOT_SETS].into_boxed_slice(), probe: Map::default(), scratch: None, pages: Map::default(), compiled: 0, flushes: 0, native: 0, hot, verify: false, report: None, code_hash: Map::default(), stale_skips: 0, execs: 0, exec_insns: 0, disp: None, exit: 0, enter: 0, interp: 0, refill: 0, links: Map::default(), new_sites: Vec::new(), xlinks: Map::default(), linked: 0, full_flushes: 0, inval_pages: 0, inval_blocks: 0 }))
     }
 
     /// Count one execution of block `k` (not compiled); true once it is hot.
     ///
     /// A set holds `HOT_WAYS` (2) blocks with their own counts. A block that is not in its set
-    /// starts at 1 in a free or compiled entry, else in the entry with the lower count (way 0
-    /// on a tie). So the entry ahead is kept while newcomers take turns in the other one:
-    /// blocks that share a set and run in turn get compiled one after another (a counter that
-    /// a collision resets, as before, compiled none of them), and a block that runs once never
-    /// gets a count it did not earn. All counts are halved every `2 * sets * hot` counted runs
-    /// (at least 4096), so an entry of a block that stopped running does not hold its set
-    /// for good; a block must run about `hot` times within such a period to be compiled.
+    /// starts at 1 in a free or compiled block's entry, else in the entry with the lower count
+    /// (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
+    /// and a block that runs once never gets a count it did not earn. Every `HOT_AGE`th
+    /// newcomer lowers the entry that stays by one: a block that stopped running gives its
+    /// entry up after `HOT_AGE` newcomers per count it has, while a block that keeps running
+    /// still climbs as long as fewer than `HOT_AGE` newcomers come between its runs. So blocks
+    /// that share a set and run in turn are all compiled: two of them after `hot` runs each
+    /// when the other entry is free or compiled, and after about `HOT_AGE / 2 * c` more when a
+    /// block that stopped at count `c` holds it (55 runs for c = 7 at hot 8; 9,200 for
+    /// c = 1023 at hot 1024).
     fn count_hot(&mut self, k: (u64, u64)) -> bool {
-        self.hot_tick += 1;
-        if self.hot_tick >= ((self.hot_mask as u64 + 1) * self.hot as u64 * 2).max(1 << 12) {
-            self.hot_tick = 0;
-            for e in self.hotc.iter_mut() { if e.2 != HOT_DONE { e.2 /= 2; } }
-        }
-        let s = hot_set(k.0, self.hot_mask) * HOT_WAYS;
-        let set = &mut self.hotc[s..s + HOT_WAYS];
+        let si = hot_set(k.0, self.hot_mask);
+        let set = &mut self.hotc[si * HOT_WAYS..(si + 1) * HOT_WAYS];
         let i = match set.iter().position(|e| e.0 == k.0 && e.1 == k.1) {
             Some(i) => {
                 // (a compiled block that was invalidated and runs again stays at HOT_DONE: hot)
@@ -286,6 +287,12 @@ impl Jit {
                 let eff = |c: u32| if c == HOT_DONE { 0 } else { c };
                 let i = (0..HOT_WAYS).min_by_key(|&i| eff(set[i].2)).unwrap_or(0);
                 set[i] = (k.0, k.1, 1);
+                let m = &mut self.hot_miss[si];
+                *m += 1;
+                if *m >= HOT_AGE {
+                    *m = 0;
+                    for (w, e) in set.iter_mut().enumerate() { if w != i && e.2 != HOT_DONE { e.2 = e.2.saturating_sub(1); } }
+                }
                 i
             }
         };
@@ -303,8 +310,8 @@ impl Jit {
     pub fn set_hot_sets(&mut self, sets: usize) {
         assert!(sets.is_power_of_two() && sets <= 1 << 24);
         self.hotc = vec![(u64::MAX, u64::MAX, 0); sets * HOT_WAYS].into_boxed_slice();
+        self.hot_miss = vec![0; sets].into_boxed_slice();
         self.hot_mask = sets - 1;
-        self.hot_tick = 0;
     }
 
     /// Tests: the hot-counter set of virtual `pc`.
@@ -319,7 +326,7 @@ impl Jit {
         if watch_page().is_some() { eprintln!("[jit-watch] flush all"); }
         self.blocks.clear();
         self.hotc.fill((u64::MAX, u64::MAX, 0));
-        self.hot_tick = 0;
+        self.hot_miss.fill(0);
         self.pages.clear();
         self.front.fill((u64::MAX, u64::MAX, 0));
         self.code.reset();

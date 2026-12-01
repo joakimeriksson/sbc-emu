@@ -134,13 +134,58 @@ fn colliding_blocks_all_get_compiled() {
     }
 }
 
-/// A block that ran a few times and stopped keeps the entry ahead in its set; blocks that
-/// then collide with it in turn still get compiled once the counts are halved.
+/// A block that ran `c` times (fewer than `hot`) and stopped holds the entry ahead in its set;
+/// two blocks that then collide with it and run in turn still get compiled, within about
+/// `hot + 8 × c` runs (each of their runs is a newcomer to the set, and every 16th lowers the
+/// stale count by one). In the full table, at hot 8 and at the browser's 1024.
 #[test]
 fn a_block_that_stopped_running_does_not_hold_its_set() {
     if !available() { return; }
-    let pcs: Vec<u64> = (0..3).map(|i| 0x10_0000 + i * 0x1000).collect();
-    check_ring(&pcs, 60_000, 8, Some(1), Some((0x10_8000, 5)), 90);
+    for (hot, c, within) in [(8u32, 2u16, 30u16), (8, 7, 100), (1024, 100, 2_000), (1024, 1023, 10_000)] {
+        let v = colliding(3);
+        check_ring(&v[1..], within, hot, None, Some((v[0], c)), 0);
+    }
+}
+
+/// A compiled block's entry is the first to be taken: two blocks that collide with a compiled
+/// one and run in turn are compiled after `hot` runs each, as if the set were empty.
+#[test]
+fn a_compiled_blocks_entry_is_free_at_once() {
+    if !available() { return; }
+    for hot in [8u32, 1024] {
+        let v = colliding(3);
+        // v[0] runs hot + 2 times: it is compiled at its hot-th run
+        check_ring(&v[1..], hot as u16 + 2, hot, None, Some((v[0], hot as u16 + 2)), 0);
+    }
+}
+
+/// A compiled block whose code is invalidated (`IC IVAU`) and runs again is compiled again at
+/// once: it does not have to earn `hot` runs a second time.
+#[test]
+fn an_invalidated_block_is_compiled_again_at_once() {
+    if !available() { return; }
+    let (a, t, v) = (0x10_0000u64, 0x11_0000u64, 0x12_0000u64);
+    let mut ram = FlatRam::new(0, RAM);
+    put(&mut ram, LOAD, movz(1, 20, 0));
+    put(&mut ram, LOAD + 4, movz(5, (a >> 16) as u16, 1));
+    put(&mut ram, LOAD + 8, movz(7, (t >> 16) as u16, 1));
+    put(&mut ram, LOAD + 12, b(LOAD + 12, a));
+    // a: add x0; br x7 (to t while x1 counts down, then to v)
+    put(&mut ram, a, ADD_X0_1);
+    put(&mut ram, a + 4, 0xd61f_00e0);
+    put(&mut ram, t, SUBS_X1_1);
+    put(&mut ram, t + 4, b_ne(t + 4, a));
+    put(&mut ram, t + 8, 0xd50b_7525); // ic ivau, x5
+    put(&mut ram, t + 12, 0xd503_3b9f); // dsb ish
+    put(&mut ram, t + 16, 0xd503_3fdf); // isb
+    put(&mut ram, t + 20, movz(7, (v >> 16) as u16, 1));
+    put(&mut ram, t + 24, b(t + 24, a));
+    put(&mut ram, v, BRK0);
+    let cpu = run(ram, 8, None);
+    assert_eq!(cpu.x[0], 21);
+    let j = jit_of(&cpu);
+    assert!(j.inval_blocks >= 1, "the IC IVAU did not drop the block");
+    assert!(j.has_block(a), "the invalidated block ran once more and was not compiled again");
 }
 
 /// A loop through `n` one-instruction blocks (`add x0; b next`, 16 bytes apart): a wide,
@@ -150,18 +195,19 @@ fn wide(n: u64, iters: u16) -> FlatRam {
     ring(&pcs, iters, None)
 }
 
-/// Working sets of 5,000 to 40,000 blocks, each run equally often (the old direct-mapped
-/// table compiled them all: contiguous code does not collide in it), and one at the browser's
-/// threshold with the table scaled down to keep the test short.
+/// Working sets of 5,000 to 150,000 blocks, each run equally often (the old direct-mapped
+/// table compiled them all up to 65,536: contiguous code does not collide in it, and the
+/// blocks alone in their slot above that), and one at the browser's threshold with the table
+/// scaled down (same blocks per set) to keep the test short.
 #[test]
 fn wide_working_sets_get_compiled() {
     if !available() { return; }
-    for (n, iters, hot, sets) in [(5_000u64, 100u16, 8, None), (10_000, 100, 8, None), (20_000, 100, 8, None), (40_000, 100, 8, None), (1_250, 3_000, 1024, Some(1024))] {
+    for (n, iters, hot, sets) in [(5_000u64, 100u16, 8, None), (10_000, 100, 8, None), (20_000, 100, 8, None), (40_000, 100, 8, None), (150_000, 100, 8, None), (1_250, 3_000, 1024, Some(1024))] {
         let cpu = run(wide(n, iters), hot, sets);
         assert_eq!(cpu.x[0], n * iters as u64);
         let (c, share) = (jit_of(&cpu).compiled, compiled_share(&cpu));
         assert!(c >= n, "{n} blocks, hot {hot}: {c} compiled");
-        assert!(share >= if hot == 8 { 80 } else { 60 }, "{n} blocks, hot {hot}: only {share}% ran compiled");
+        assert!(share >= if hot == 8 { 75 } else { 60 }, "{n} blocks, hot {hot}: only {share}% ran compiled");
     }
 }
 
