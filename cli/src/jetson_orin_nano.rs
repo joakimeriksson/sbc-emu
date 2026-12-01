@@ -50,6 +50,17 @@ impl SerialBoard for Machine {
                 self.gpu_submissions()
             );
         }
+        // SBC_JIT_STATS=1: the JIT counters of all cores, summed (flushes include the ones
+        // another core's instruction-cache invalidation caused)
+        if std::env::var_os("SBC_JIT_STATS").is_some() {
+            let js: Vec<&arm_a64::jit::Jit> = self.cpus.iter().filter_map(|c| c.jit.as_deref()).collect();
+            let sum = |f: fn(&arm_a64::jit::Jit) -> u64| js.iter().map(|j| f(j)).sum::<u64>();
+            eprintln!(
+                "[{tag}] jit ({} cores): {} blocks compiled, {} flushes ({} with the cache full), {} pages invalidated ({} blocks), {} block runs",
+                js.len(), sum(|j| j.compiled), sum(|j| j.flushes), sum(|j| j.full_flushes),
+                sum(|j| j.inval_pages), sum(|j| j.inval_blocks), sum(|j| j.execs),
+            );
+        }
     }
 }
 
