@@ -36,7 +36,8 @@ discarded on `IC IVAU`/`IC IALLU` (CTR_EL0.DIC = 0 obliges software to issue the
 drops the code of the one physical page its address maps to, whatever access the mapping allows
 (an execute-only alias included); at EL0 an address that does not translate takes the
 Data Abort the hardware takes (ISS.CM = 1: Linux maps the page and runs it again), at EL1 it drops
-all compiled code. Every CPU test
+all compiled code. Its address may carry a TBI tag; with SCTLR_EL1.UCI = 0 it (and DC CVAU and
+friends) traps at EL0 first. Every CPU test
 runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host

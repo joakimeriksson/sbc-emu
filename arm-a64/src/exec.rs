@@ -178,8 +178,17 @@ impl Cpu {
     /// not access is harmless. In the EL1&0 regime a valid descriptor always grants EL1 reads,
     /// so the translation runs as one at EL1 (through the main TLB; the micro-TLBs are not
     /// involved). Err: the walk's fault (translation, access flag, external abort).
+    ///
+    /// The top byte of an EL1&0 address is ignored where TCR_EL1.TBI0/TBI1 says so, as the
+    /// hardware does (Linux sets TBI0: tagged user pointers). The general walk does not model
+    /// TBI yet; without this a tagged address would fault at level 0, and Linux, finding the
+    /// page present, would run the instruction again forever.
     pub(crate) fn ic_translate(&mut self, bus: &mut dyn Bus, va: u64) -> Result<u64, u32> {
         let el = self.el;
+        let upper = va >> 55 & 1 != 0;
+        let va = if el <= 1 && self.sys.tcr[1] >> (37 + upper as u32) & 1 != 0 {
+            if upper { va | 0xff00_0000_0000_0000 } else { va & 0x00ff_ffff_ffff_ffff }
+        } else { va };
         if el == 0 { self.el = 1; }
         let r = self.translate(bus, va, Access::Read);
         self.el = el;
@@ -817,6 +826,19 @@ impl Cpu {
         }
         match crn {
             7 => {
+                if self.el == 0 {
+                    // EL0 may use only the op1 = 3 forms (IC IVAU, DC ZVA, DC CVAU, ...); the rest
+                    // (IC IALLU[IS], AT, DC by set/way) are UNDEFINED, before any side effect
+                    if op1 != 3 {
+                        return Err(self.undefined());
+                    }
+                    // SCTLR_EL1.UCI = 0: IC IVAU and DC CVAU, CVAC, CVAP, CVADP, CIVAC trap to
+                    // EL1 (before any fault their address would give). Linux sets UCI.
+                    if op2 == 1 && matches!(crm, 5 | 10..=14) && self.sctlr[1] & (1 << 26) == 0 {
+                        let iss = 1 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1;
+                        return Err(self.sync_exception(Exc::SYSREG, iss, self.pc, None));
+                    }
+                }
                 if op1 == 3 && crm == 4 && op2 == 1 {
                     // DC ZVA: zero a 64-byte block
                     let va = self.xr(rt) & !63;
@@ -867,9 +889,6 @@ impl Cpu {
                     self.ic_bcast = Some(match self.ic_bcast { Some(p) if p != page => u64::MAX, _ => page });
                 }
                 // DC / IC maintenance: caches are not modelled
-                if self.el == 0 && op1 != 3 {
-                    return Err(self.undefined());
-                }
                 Ok(())
             }
             8 => {
