@@ -803,6 +803,9 @@ mod tests {
     /// workers, through memory shared as relaxed atomic words: the MEMBAR and the strong
     /// accesses must order the stores and loads around them on the host too. (ptxas 12.6 for
     /// sm_87 from `membar.gl` and `st/ld.relaxed.gpu.global`, nvdisasm beside each word.)
+    /// What guards the ordering is the check of the decoded program (the three fences where
+    /// they belong): the run that follows passed every time on an Apple M-series host with the
+    /// fences decoded as no-ops too, so it shows that the handoff works, not that it is ordered.
     #[test]
     fn ctas_hand_off_through_a_global_flag() {
         use maxwell_shader::isa::Op;
@@ -862,7 +865,7 @@ mod tests {
         let store = at(&|op| matches!(op, Op::St { off: 0x1400, .. }));
         let load = at(&|op| matches!(op, Op::Ld { off: 0x1400, .. }));
         assert!(matches!(ops[store - 1], Op::Membar) && matches!(ops[load + 1], Op::Membar));
-        // run it, the CTAs on as many workers as there are
+        // run it, the CTAs on as many workers as there are (the handoff works; see above)
         let groups = 8u64;
         for _ in 0..50 {
             let mut pipe = Pipe::default();

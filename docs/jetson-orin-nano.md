@@ -781,12 +781,24 @@ same programs for an older driver (JetPack 6.0's CUDA 12.2 takes PTX up to 8.2),
 `tests/gpu/orin/cuda/idle` is the repository's own: a CUDA context that runs a kernel, idles
 8 s (Linux runtime-suspends the GPU meanwhile), and runs it again, three times.
 
-The list has 64 programs. All 64 pass in most `--threads single` runs (266-285 s on an Apple M5 Max
-shared with other builds, load 5-35; one `multi` run took 303 s at load 30);
-`simpleCUBLAS`, and less often `matrixMulCUBLAS`, sometimes give wrong results (below): in
-seven `single` runs of the list (two and two at once), three had such a failure, and so did one
-`multi` run at load 30. The GPU stays powered while they run, except for `idle`, which lets
-Linux runtime-suspend it:
+The list has 64 programs, and all 64 pass in `--threads single` (266-293 s on an Apple M5 Max
+shared with other builds, load 5-35) and in `--threads multi` (303-335 s, load 17-30). The GPU
+stays powered while they run, except for `idle`, which lets Linux runtime-suspend it.
+
+`simpleCUBLAS` and `matrixMulCUBLAS` used to give wrong results in about one run in three. A
+run of both 12 times per boot shows it every time (`--threads single`: 6-10 of 24 wrong, `multi`:
+3-4 of 24; one GPU worker, `SBC_MAXWELL_THREADS=1`: none). Both use cuBLAS's SM87 SGEMM as
+serial split-K: slice 1 of each tile spins, with all 32 lanes of each warp, on a semaphore in
+global memory that slice 0 sets when its partial sums are stored. The GPU workers share memory
+as relaxed atomic words, and a warp's load of lanes that are not consecutive was one load per
+lane: when slice 0's store landed in the middle of one, some lanes saw it and the others did
+not, the warp split in its spin loop, and its two halves then ran the epilogue's barriers one
+after the other, out of step with the workgroup's other warps (the shared-memory staging of C
+read data not yet written). A warp's load now reads each 8-byte word once (`maxwell::snapshot`,
+as the GPU's one request does), and on SM70 a BAR waits for the warp's lanes that took the other
+way (below). With these, 0 of 144 runs in `single` and 0 of 72 in `multi` were wrong.
+
+The samples that pass:
 
 - utilities and introduction: `deviceQuery`, `deviceQueryDrv`, `bandwidthTest`, `topologyQuery`,
   `vectorAdd`, `vectorAddDrv`, `vectorAddMMAP`, `asyncAPI`, `clock`, `concurrentKernels`,
@@ -916,6 +928,10 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 - The SM70 decoder models convergence barriers (BSSY/BSYNC) with the Maxwell SSY/SYNC
   stack: BREAK out of nested regions, divergent `BRA.DIV`/`BRA.CONV`, and warp-level
   reconvergence before SHFL or VOTE are approximations.
+  A BAR that part of a warp reaches while the rest, which took the other way at a branch, has
+  not, waits for that rest (Volta's per-thread barrier); lanes that meet at the same BAR in
+  the same calls go on together. If they meet at different barriers or in different calls, they
+  go on one after the other (counted by `maxwell_shader::exec::split_barriers`).
 - A kernel runs to its end when its launch is submitted, on the thread that rang the doorbell, and
   holds the machine meanwhile: a kernel that spins (cuda-samples' `eigenvalues`) or does billions
   of iterations (`simpleAttributes`) stops the guest for many minutes until the emulator's
@@ -927,13 +943,7 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
   samples (`simpleCudaGraphs`, `jacobiCudaGraphs`, `graphMemoryNodes`, `graphMemoryFootprint`)
   hang with a channel at a semaphore acquire that nothing releases; `simplePrintf` and
   `simpleCooperativeGroups` call the driver's routines through a register (CALL.ABS.NOINC Rn,
-  not decoded). `simpleCUBLAS` and `matrixMulCUBLAS` sometimes give wrong results (no emulator
-  message) in runs of the whole list, in either mode, more often on a busy host; they pass when
-  run on their own. Both run cuBLAS's SM87 SGEMM as serial split-K (grid z = 2, the slices
-  handing off through a semaphore in global memory) and get that same kernel in passing and
-  failing runs. MEMBAR.GPU and `.STRONG.GPU` accesses now order the host's memory accesses
-  across GPU workers, and the semaphores read 0 before and 2 after every launch in a failing
-  run, so the handoff completes; the cause is not found yet.
+  not decoded).
 - The SM70 decoder does not know SURED/SUATOM, the bindless surface instructions, CALL.ABS on a
   register, generic LD without a uniform register (0x380), and DSETP's MIN form (only MAX was
   seen); a kernel stops at the first such
