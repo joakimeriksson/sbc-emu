@@ -209,6 +209,47 @@ impl Lower {
     fn ftz(&mut self, x: Id) -> Id {
         self.b.un(Un::Ftz, x)
     }
+    /// A mask: the absolute bits `aa` are a NaN's.
+    fn is_nan(&mut self, aa: Id) -> Id {
+        let inf = self.b.imm(0x7f80_0000);
+        self.b.bin(Bin::ULt, inf, aa)
+    }
+    /// [`crate::qpu::fmin`] / [`crate::qpu::fmax`] on the raw operands, with selects.
+    fn fminmax(&mut self, max: bool, a: Id, b: Id) -> Id {
+        let (aa, ab) = (self.b.bin_imm(Bin::And, a, 0x7fff_ffff), self.b.bin_imm(Bin::And, b, 0x7fff_ffff));
+        let (na, nb) = (self.is_nan(aa), self.is_nan(ab));
+        let (sa, sb) = (self.b.sar(a, 31), self.b.sar(b, 31));
+        let (ta, tb) = (self.b.bin_imm(Bin::ULt, aa, 0x0080_0000), self.b.bin_imm(Bin::ULt, ab, 0x0080_0000));
+        let tt = self.b.bin(Bin::And, ta, tb);
+        let or = self.b.bin(Bin::Or, aa, ab);
+        let zz = self.b.bin_imm(Bin::IEq, or, 0);
+        let (ka, kb) = (self.fkey(a), self.fkey(b));
+        if max {
+            // (a < b) ? b : a; two tiny ones by absolute value, two zeros: b
+            let lt = self.b.bin(Bin::ILt, ka, kb);
+            let general = self.b.sel(lt, b, a);
+            let gt = self.b.bin(Bin::ULt, ab, aa);
+            let t = self.b.sel(gt, a, b);
+            let t = self.b.sel(zz, b, t);
+            let r = self.b.sel(tt, t, general);
+            let r_nb = self.b.sel(sb, a, b);
+            let r = self.b.sel(nb, r_nb, r);
+            let r_na = self.b.sel(sa, b, a);
+            self.b.sel(na, r_na, r)
+        } else {
+            // (b < a) ? b : a; two tiny ones by absolute value, two zeros: a
+            let lt = self.b.bin(Bin::ILt, kb, ka);
+            let general = self.b.sel(lt, b, a);
+            let lt2 = self.b.bin(Bin::ULt, aa, ab);
+            let t = self.b.sel(lt2, a, b);
+            let t = self.b.sel(zz, a, t);
+            let r = self.b.sel(tt, t, general);
+            let r_nb = self.b.sel(sb, b, a);
+            let r = self.b.sel(nb, r_nb, r);
+            let r_na = self.b.sel(sa, a, b);
+            self.b.sel(na, r_na, r)
+        }
+    }
     /// [`crate::qpu::fkey`]: x ^ ((x >> 31, arithmetic) & 0x7fffffff)
     fn fkey(&mut self, x: Id) -> Id {
         let s = self.b.sar(x, 31);
@@ -335,19 +376,15 @@ impl Lower {
                 let r = f2(self, if o == op::FADD { Bin::FAdd } else { Bin::FSub });
                 self.ftz(r)
             }
-            // compared as sign-magnitude integers ([`crate::qpu::fkey`]): the key is its own
-            // inverse, so the smaller (larger) key maps back to the operand
-            op::FMIN | op::FMAX => {
-                let (x, y) = (self.ftz(a), self.ftz(b));
-                let (kx, ky) = (self.fkey(x), self.fkey(y));
-                let k = self.b.bin(if o == op::FMIN { Bin::IMin } else { Bin::IMax }, kx, ky);
-                self.fkey(k)
-            }
+            op::FMIN | op::FMAX => self.fminmax(o == op::FMAX, a, b),
             op::FMINABS | op::FMAXABS => {
-                let (x, y) = (self.ftz(a), self.ftz(b));
-                let x = self.b.bin_imm(Bin::And, x, 0x7fff_ffff);
-                let y = self.b.bin_imm(Bin::And, y, 0x7fff_ffff);
-                self.b.bin(if o == op::FMINABS { Bin::FMinNum } else { Bin::FMaxNum }, x, y)
+                // [`crate::qpu::fminabs`], [`crate::qpu::fmaxabs`]: unsigned on the absolute bits
+                let (aa, ab) = (self.b.bin_imm(Bin::And, a, 0x7fff_ffff), self.b.bin_imm(Bin::And, b, 0x7fff_ffff));
+                let (na, nb) = (self.is_nan(aa), self.is_nan(ab));
+                let max = o == op::FMAXABS;
+                let r = self.b.bin(if max { Bin::UMax } else { Bin::UMin }, aa, ab);
+                let r = self.b.sel(nb, if max { ab } else { aa }, r);
+                self.b.sel(na, if max { aa } else { ab }, r)
             }
             op::FTOI => {
                 let x = self.ftz(a);

@@ -63,11 +63,17 @@ fn float_add_ops() {
     let a: [f32; 16] = [1.0, -2.5, 0.0, -0.0, 3.0, 1e30, -1e30, 0.5, 7.75, -7.75, 100.0, 1.0e-40, 2.0, -3.0, 16.0, 1.5];
     let b: [f32; 16] = [2.0, 2.5, -0.0, 0.0, -4.0, 1e30, 1e30, -0.25, 0.25, 0.25, 0.001, 1.0, -2.0, 3.0, 4.0, 1.5];
     let flush = |x: f32| if x.is_subnormal() { 0.0f32.copysign(x) } else { x };
-    let ops: [(u8, fn(f32, f32) -> f32); 6] = [(op::FADD, |a, b| a + b), (op::FSUB, |a, b| a - b), (op::FMIN, |a, b| a.min(b)), (op::FMAX, |a, b| a.max(b)),
-                                               (op::FMINABS, |a, b| a.abs().min(b.abs())), (op::FMAXABS, |a, b| a.abs().max(b.abs()))];
-    for (o, f) in ops {
+    // add and subtract flush denormals; the min/max family compares and selects the operands as
+    // they are (VC4C: two denormals compare by their absolute values)
+    let ops: [(u8, fn(f32, f32) -> f32, bool); 6] = [(op::FADD, |a, b| a + b, true), (op::FSUB, |a, b| a - b, true),
+                                                     (op::FMIN, |a, b| a.min(b), false), (op::FMAX, |a, b| a.max(b), false),
+                                                     (op::FMINABS, |a, b| a.abs().min(b.abs()), false), (op::FMAXABS, |a, b| a.abs().max(b.abs()), false)];
+    for (o, f, flushes) in ops {
         let q = run(&[nop().add(o, 5, A, B).ra(1).rb(2)], &[], |q| { q.ra[1] = lanes(|i| fl(a[i])); q.rb[2] = lanes(|i| fl(b[i])); });
-        for i in 0..16 { assert_eq!(f32::from_bits(q.ra[5][i]), flush(f(flush(a[i]), flush(b[i]))), "op {o} lane {i}"); }
+        for i in 0..16 {
+            let want = if flushes { flush(f(flush(a[i]), flush(b[i]))) } else { f(a[i], b[i]) };
+            assert_eq!(f32::from_bits(q.ra[5][i]), want, "op {o} lane {i}");
+        }
     }
     // conversions
     let q = run(&[nop().add(op::FTOI, 5, A, A).ra(1), nop().add(op::ITOF, 6, B, B).rb(2)], &[], |q| {
@@ -110,15 +116,44 @@ fn zero_products_and_nan_ordering() {
     assert_eq!(qpu::mul_op(op::FMUL, fl(3.0), inf), inf);
     assert_eq!(qpu::mul_op(op::FMUL, fl(-0.5), fl(4.0)), fl(-2.0));
     let ninf = f32::NEG_INFINITY.to_bits();
+    let (nnan, z, nz) = (nan | 0x8000_0000, 0u32, 0x8000_0000u32);
+    // (op, a, b, result): in this operand order only
     for (o, a, b, r) in [
-        (op::FMAX, nan, inf, nan), (op::FMIN, nan, inf, inf), (op::FMAX, nan, ninf, nan), (op::FMIN, nan, ninf, ninf),
-        (op::FMAX, nan, 0, nan), (op::FMIN, nan, fl(1.0), fl(1.0)), (op::FMAX, fl(3.0), nan | 0x8000_0000, fl(3.0)),
+        // a positive NaN is above +Inf, a negative one below -Inf; not skipped
+        (op::FMAX, nan, inf, nan), (op::FMAX, inf, nan, nan), (op::FMIN, nan, inf, inf), (op::FMIN, inf, nan, inf),
+        (op::FMAX, nan, ninf, nan), (op::FMIN, nan, ninf, ninf), (op::FMIN, ninf, nan, ninf),
+        (op::FMAX, nan, 0, nan), (op::FMAX, 0, nan, nan), (op::FMIN, nan, fl(1.0), fl(1.0)),
+        (op::FMAX, fl(3.0), nnan, fl(3.0)), (op::FMAX, nnan, fl(3.0), fl(3.0)), (op::FMIN, fl(3.0), nnan, nnan),
         (op::FMIN, ninf, inf, ninf), (op::FMAX, fl(-1.0), fl(-2.0), fl(-1.0)), (op::FMIN, fl(-1.0), fl(-2.0), fl(-2.0)),
-        (op::FMIN, 0x8000_0000, 0, 0x8000_0000), (op::FMAX, 0x8000_0000, 0, 0), (op::FMIN, 1, 0x8000_0001, 0x8000_0000),
+        // two zeros are equal: fmin returns the first, fmax the second
+        (op::FMIN, nz, z, nz), (op::FMIN, z, nz, z), (op::FMAX, z, nz, nz), (op::FMAX, nz, z, z),
+        // denormals are not flushed; two of them (or one and a zero) compare by absolute value
+        (op::FMIN, 1, 0x8000_0002, 1), (op::FMIN, 0x8000_0002, 1, 1), (op::FMAX, 1, 0x8000_0002, 0x8000_0002),
+        (op::FMAX, z, 0x8000_0001, 0x8000_0001), (op::FMIN, 0x8000_0001, z, z), (op::FMIN, 0x8000_0001, fl(1.0), 0x8000_0001),
+        (op::FMAX, 0x8000_0001, fl(-1.0), 0x8000_0001),
+        // the absolute values, unsigned: a NaN above Inf
+        (op::FMAXABS, nan, inf, nan), (op::FMAXABS, inf, nnan, nan), (op::FMINABS, nan, ninf, inf), (op::FMINABS, ninf, nnan, inf),
+        (op::FMINABS, fl(-2.0), fl(3.0), fl(2.0)), (op::FMAXABS, fl(-2.0), fl(1.0), fl(2.0)), (op::FMINABS, 0x8000_0003, 2, 2),
     ] {
         assert_eq!(qpu::add_op(o, a, b), r, "op {o} {a:#x} {b:#x}");
-        assert_eq!(qpu::add_op(o, b, a), r, "op {o} {b:#x} {a:#x}");
     }
+    // the same with the JIT and without, all sixteen lanes in one program
+    let (av, bv): (Vec<u32>, Vec<u32>) = [(nan, inf), (nnan, fl(2.0)), (z, nz), (nz, z), (1, 0x8000_0002), (0x8000_0001, fl(1.0)),
+                                          (inf, ninf), (fl(-3.0), fl(2.5)), (nan, nnan), (0x7f80_0001, 0x7f80_0002), (fl(1e-38), 3),
+                                          (ninf, nnan), (fl(-0.5), nz), (0x7fff_ffff, inf), (fl(7.0), fl(7.0)), (0xffff_ffff, z)].into_iter().unzip();
+    let prog = [nop().add(op::FMIN, 5, A, B).ra(1).rb(2), nop().add(op::FMAX, 6, A, B).ra(1).rb(2),
+                nop().add(op::FMINABS, 7, A, B).ra(1).rb(2), nop().add(op::FMAXABS, 8, A, B).ra(1).rb(2)];
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    for jit in [false, true] {
+        crate::jit::set_enabled(jit);
+        let q = run(&prog, &[], |q| { q.ra[1] = lanes(|i| av[i]); q.rb[2] = lanes(|i| bv[i]); });
+        for i in 0..16 {
+            for (k, f) in [(5, qpu::fmin as fn(u32, u32) -> u32), (6, qpu::fmax), (7, qpu::fminabs), (8, qpu::fmaxabs)] {
+                assert_eq!(q.ra[k][i], f(av[i], bv[i]), "jit {jit} ra{k} lane {i}: {:#x} {:#x}", av[i], bv[i]);
+            }
+        }
+    }
+    crate::jit::set_enabled(true);
 }
 
 /// Mesa's `sqrt(x)`, `rcp(rsq(x))` with a Newton-Raphson step on each (vc4_program.c), then
