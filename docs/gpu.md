@@ -67,6 +67,21 @@ program in the Pi OS guest first (Ubuntu Desktop has no compiler), and
 compiler puts real work in all three branch delay slots, which caught the emulator running only
 two of them (scatter128 failed, Firefox lost rectangles and drew stray glyphs).
 
+Firefox's text found another. Glyphs went missing on text-heavy pages (GitHub's): they reached
+the atlas and the text shader sampled them, but some never reached the page tiles. Mesa grows a
+control list by branching to a new buffer wherever the allocator puts it, and the list
+walker stopped at the first address past the list's end, so a list chained through a buffer
+above its end lost the draws after it (the later glyphs of a frame) and one starting above its
+end was skipped. A list now ends where its address meets the end address, as on the hardware
+(`bin::tests`: a list continued in a lower buffer, and one continued through a higher buffer).
+That alone is enough to drop glyphs, and it happens: counted in December 2026, opening a dense
+text page or a GitHub repository page in Firefox makes three or four such lists, cut after 0, 686
+or 2048 packets by the old check. The same change (November 2026, before 0.1.0) also stopped
+render jobs from replaying another job's stale tile lists, which could lose or garble draws as
+well; which of the two the November reports saw was not separated. With both fixed, those pages
+give the same pixels as Firefox on llvmpipe (the glyphs' antialiasing aside: see
+[docs/raspberry-pi-4.md](raspberry-pi-4.md)).
+
 Firefox also found what no scene did: the TMU cached each texture setup by the address of its
 records for the whole job, but Mesa's PBO uploads (a buffer-texture view per `glTexSubImage2D`
 from a pixel buffer, drawn into the glyph atlas) free and reuse that memory within one job, so

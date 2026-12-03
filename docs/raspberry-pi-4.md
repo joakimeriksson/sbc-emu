@@ -24,7 +24,7 @@ the browser (WebAssembly). The [3D demo page](../web/gpu.html) runs its GPU demo
 | Debugging, display | GDB remote stub (`--gdb PORT`, one thread per core, breakpoints and watchpoints), monitor (Ctrl-A c: registers, memory, stop/cont, savevm/loadvm, screendump), VNC server (`--vnc :N`) | lldb: kernel breakpoint, step, memory read, detach; a VNC client sees the console and types into it |
 | Port forwarding | `--hostfwd tcp::2222-:22` (QEMU's syntax) through the user-mode NAT | `ssh-keyscan -p 2222 127.0.0.1` reads the Pi OS host keys |
 | HDMI | the vc4 KMS pipeline the image's `config.txt` asks for (`dtoverlay=vc4-kms-v3d`): HVS compositor, pixel valve, HDMI0 encoder + PHY, DDC with a 1080p monitor's EDID, HDMI audio; `--display fb` keeps the firmware's `simple-framebuffer` (1024×768) instead | stock `vc4`: `HDMI-A-1` connected, modes from the EDID, the console at 1920×1080; `kmstest` switches to 1024×768 and page-flips at 60.00 fps; `speaker-test -D hdmi:…`: a 440.0 Hz tone at 48 kHz on the host; screenshots via `--screenshot` / `shot` |
-| 3D GPU | V3D 4.2 (VideoCore VI) for the stock `v3d` kernel driver and Mesa's `v3d` (OpenGL ES 3.1) and `v3dv` (Vulkan 1.3) drivers: QPU shader cores, binner, rasterizer, tile buffer, texture unit, TFU, compute dispatch, GPU MMU ([docs/gpu.md](gpu.md)) | `kmscube` on HDMI; 33 GLES scenes (depth, stencil, blending, mipmapped/cube/float textures, points/lines, instancing, discard, derivatives, a lit cube, and the habits of Firefox's WebRender) match llvmpipe pixel for pixel in the guest, also under the Mesa that Ubuntu's snaps use, and a compute shader with shared memory and a barrier is exact; all 33 `glmark2-es2-drm` benchmark scenes run at 1920×1080 (score 117) |
+| 3D GPU | V3D 4.2 (VideoCore VI) for the stock `v3d` kernel driver and Mesa's `v3d` (OpenGL ES 3.1) and `v3dv` (Vulkan 1.3) drivers: QPU shader cores, binner, rasterizer, tile buffer, texture unit, TFU, compute dispatch, GPU MMU ([docs/gpu.md](gpu.md)) | `kmscube` on HDMI; 33 GLES scenes (depth, stencil, blending, mipmapped/cube/float textures, points/lines, instancing, discard, derivatives, a lit cube, and the habits of Firefox's WebRender) match llvmpipe pixel for pixel in the guest, also under the Mesa that Ubuntu's snaps use, and a compute shader with shared memory and a barrier is exact; all 33 `glmark2-es2-drm` benchmark scenes run at 1920×1080 (score 132 with the QPU shader JIT, on an Apple-silicon host) |
 | Browser | the same machine as WebAssembly; SD image read lazily over HTTP range requests | `tools/wasm-smoke-sd.mjs`: login prompt in ~2.7 min (JIT on), ~200 MiB of the image read |
 
 Compatibility labels in the plan's terms (per-feature evidence above; nothing else is claimed):
@@ -62,7 +62,7 @@ Compatibility labels in the plan's terms (per-feature evidence above; nothing el
 | HDMI0 | encoder, PHY, DVP clocks/resets, packet RAM, scheduler; MAI audio (IEC 958 subframes through DMA on DREQ 10); hot-plug from the always-on L2 interrupt controller; CEC registers | `vc4`, `clk-bcm2711-dvp`, `irq-brcmstb-l2` |
 | DDC | brcmstb BSC controller (polled) with an EDID EEPROM: 1920×1080 preferred, 1280×720, 1024×768…, CEA block with HDMI and LPCM audio | `i2c-brcmstb` |
 | TXP | the transposer's registers (writeback; never busy) | `vc4` |
-| V3D | hub + core registers, GPU MMU, control-list executors (binning, rendering), QPUs (interpreted, 16 lanes; tiles and vertices shaded on up to 16 host threads), TMU, TLB, TFU, CSD; jobs finish when started, their interrupt follows after the host time they took (`SBC_GPU_TIME` scales it) | `v3d`, Mesa `v3d`/`v3dv` |
+| V3D | hub + core registers, GPU MMU, control-list executors (binning, rendering), QPUs (16 lanes; a shader JIT to native code on 64-bit ARM macOS and Linux hosts and to WebAssembly in the browser, interpreted elsewhere (x86-64 hosts included); tiles and vertices shaded on up to 16 host threads), TMU, TLB, TFU, CSD; jobs finish when started, their interrupt follows after the host time they took (`SBC_GPU_TIME` scales it) | `v3d`, Mesa `v3d`/`v3dv` |
 | Firmware framebuffer | `simple-framebuffer` in the GPU memory carve-out until `vc4` takes over (the only display with `--display fb`) | `simplefb`, fbcon |
 | Ethernet | GENET v5 (DMA rings, status blocks, INTRL2), UniMAC MDIO, BCM54213PE PHY | `bcmgenet`, `unimac-mdio`, Broadcom PHY |
 | Wi-Fi | second SD host (SDIO) + CYW43455: CCCR/FBR/CIS, backplane, EROM, SDIO core, emulated FullMAC; open `sbc-emu` and WPA2-PSK `sbc-emu-wpa2` (passphrase `raspberry-pi`) | `sdhci-iproc`, `brcmfmac`, `brcmfmac-wcc` |
@@ -167,7 +167,15 @@ A logged-in desktop resumes in seconds from a snapshot: `scripts/ubuntu-desktop-
 frozen copy of the image (`cache/os/ubuntu-desktop-base.img`, never written), logs in and saves
 `cache/os/ubuntu-desktop.snap`; `tools/ubuntu-resume.sh` resumes it with VNC on :1 (password
 `raspberry`). Changes live in memory and are gone at exit. Firefox (the snap, on its own Mesa
-25.2) renders pages on the V3D.
+25.2) renders pages on the V3D with WebRender: a page of 60 boxes of dense text in three font
+families, ten sizes, bold, italic and translucent, with rounded and shadowed boxes, gives the same
+pixels on the V3D (16 GPU threads with the QPU JIT, or one thread interpreted) as with
+`LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe), and GitHub's repository pages show every glyph (December
+2026; there Firefox draws grayscale glyphs on the V3D and subpixel ones on llvmpipe, in the same
+places). The glyphs that went missing on such pages in November are explained by control lists
+chained through buffers on both sides of their end address, which the list walker cut short (the
+same change also stopped render jobs replaying stale tile lists); both were fixed then, before
+0.1.0 ([docs/gpu.md](gpu.md#evaluation)).
 
 ### In the browser
 
@@ -220,11 +228,10 @@ library rebuilt with atomics (a nightly-only `-Z build-std`), and this project b
 
 ## Known gaps
 
-Firefox (the Ubuntu snap) drops some glyphs on text-heavy pages such as GitHub's: the glyphs reach
-the atlas and the text shader samples them, but some never reach the page tiles (under
-investigation). The 3D GPU's shader cores are interpreted (glmark2 runs at 2–258 fps at 1080p, score 117; no ASTC, transform feedback or
-geometry shaders), no HDMI1 (the second port has
-no monitor), no CEC devices; the HVS draws RGB planes only (no YUV video planes, no tiled
+The 3D GPU has no ASTC textures, transform feedback or geometry shaders, and its shader cores
+run interpreted on x86-64 hosts (the QPU JIT is built for 64-bit ARM macOS and Linux hosts and
+for the browser); no HDMI1 (the
+second port has no monitor), no CEC devices; the HVS draws RGB planes only (no YUV video planes, no tiled
 formats) and scales with nearest neighbour;
 no CSI camera (the webcam is USB); no USB 3 devices (the USB 3 root ports stay empty), no USB
 hubs, no isochronous transfers; Bluetooth has no connections (the sensor only advertises) and
@@ -277,7 +284,7 @@ from the host between serial markers); single runs, on a host with other jobs, s
 | `python3`: sum of 10 M squares | 2.4 s | 4.0 s |
 | the same, four at once | 2.6 s | 4.9 s |
 | `sha256sum` of 1 GB of zeros | 3.1 s | 4.5 s |
-| glmark2 at 1920×1080 | score 117 | no 3D GPU |
+| glmark2 at 1920×1080 | score 132 | no 3D GPU |
 
 QEMU needed three changes to boot the image at all: the kernel uncompressed, the Bluetooth node
 removed from the device tree (its PL011 is the console), and `systemd.watchdog_sec=off` (its

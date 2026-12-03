@@ -645,4 +645,31 @@ mod tests {
         while let Some((o, _)) = cl.next(&mut m) { assert_eq!(o, op); seen.push(cl.pc - len); }
         assert_eq!(seen, vec![0x3000, 0x1000, 0x1000 + len], "every packet up to the end, none after it");
     }
+
+    /// A list chained through a buffer above its end address: it goes on there and in the
+    /// buffer after it. A walker that stopped at the first address past the end ran only the
+    /// draws before that buffer, so a long WebRender text batch lost its later glyphs (they
+    /// never reached the tile lists).
+    #[test]
+    fn list_continued_through_a_higher_buffer() {
+        let mut ram = vec![0u8; 0x5000];
+        let op = (19..=255u8).find(|&o| PACKET_LEN[o as usize] != 0).unwrap();
+        let len = PACKET_LEN[op as usize] as u32;
+        let branch = |ram: &mut Vec<u8>, at: usize, to: u32| { ram[at] = 16; ram[at + 1..at + 5].copy_from_slice(&to.to_le_bytes()); };
+        // 0x1000: a packet, then to 0x4000 (above the end); a packet there, then to 0x2000,
+        // where the list ends after two packets
+        ram[0x1000] = op;
+        branch(&mut ram, 0x1000 + len as usize, 0x4000);
+        ram[0x4000] = op;
+        branch(&mut ram, 0x4000 + len as usize, 0x2000);
+        ram[0x2000] = op;
+        ram[0x2000 + len as usize] = op;
+        let end = 0x2000 + 2 * len;
+        ram[end as usize] = op;
+        let mut m = Gmem::new(&mut ram, 0, false);
+        let mut cl = Cl::new(0x1000, end);
+        let mut seen = Vec::new();
+        while let Some((o, _)) = cl.next(&mut m) { assert_eq!(o, op); seen.push(cl.pc - len); }
+        assert_eq!(seen, vec![0x1000, 0x4000, 0x2000, 0x2000 + len], "the packets of all three buffers, none after the end");
+    }
 }
