@@ -45,6 +45,11 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Fixed
 
+- Raspberry Pi 4: Firefox (Ubuntu snap) does not drop glyphs on text-heavy pages; 0.1.0 listed
+  that as a known limitation, but the cause (control lists chained through buffers above their
+  end address were cut short) was already fixed before 0.1.0. Checked again on a dense text page
+  and GitHub pages, against Firefox on llvmpipe; a second unit test pins the chained case
+  (docs/gpu.md, "Evaluation").
 - Maxwell GPU: in the browser, kernels whose threads talk through shared memory (warp-synchronous
   reductions) run in 32-lane warps instead of the shader JIT's 16 lanes.
 - Jetson Nano GPU: a closed process's graphics context is no longer inherited by a new one.
