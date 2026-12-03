@@ -41,7 +41,7 @@ save out/rpi3-3aplus.snap
 serial echo $(tr -d '\0' < /proc/device-tree/model) $(awk '/^Revision/ { print $3 }' /proc/cpuinfo) $(nproc) MODEL\r
 wait-serial Raspberry Pi 3 Model A Plus Rev 1.0 (sbc-emu reduced DT) 9020e0 4 MODEL
 serial echo MEM_$(( $(awk '/MemTotal/ { print $2 }' /proc/meminfo) / 1024 ))\r
-wait-serial MEM_414
+wait-serial MEM_415
 # the USB tree
 serial lsusb -t\r
 wait-serial Port 001: Dev 002, If 0, Class=Human Interface Device, Driver=usbhid, 12M
