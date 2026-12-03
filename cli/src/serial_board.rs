@@ -96,6 +96,9 @@ fn screenshot<B: SerialBoard>(m: &mut B, tag: &str, path: &str) {
 /// How long a snapshot waits for a guest that takes none of the input typed before it.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// How often (guest time) `wait-pixel` composes the screen to look at its pixel.
+const PIXEL_CHECK_NS: u64 = 20_000_000;
+
 /// Write a snapshot; `typed` bytes of input have not reached the guest.
 fn save<B: SerialBoard>(m: &B, tag: &str, path: &str, typed: usize) -> Result<(), String> {
     let file = m.save()?;
@@ -292,6 +295,8 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     let mut owed: Option<Stop> = None;
     // the last wall time the guest ran a full slice without going idle (`wait-idle`)
     let mut last_busy = Instant::now();
+    // `wait-pixel`: the guest time (ns) of its next look at the screen
+    let mut next_pixel_check = 0u64;
     if let Some(g) = gdb.as_mut().filter(|_| config.gdb_wait) {
         g.wait_for_client();
         let core = m.stopped_core();
@@ -399,13 +404,21 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                         (Some(x), Some(y), Some(c)) => (x, y, c),
                         _ => return Err(format!("script: {line} (wait-pixel X Y RRGGBB)")),
                     };
-                    let mut rgba = Vec::new();
-                    match m.screen().and_then(|s| s.render(&mut rgba)) {
-                        Some((w, h)) if x < w && y < h => {
-                            let o = ((y * w + x) * 4) as usize;
-                            (0..3).all(|k| (rgba[o + k] as i32 - ((rgb >> (16 - 8 * k)) & 0xff) as i32).abs() <= 8)
+                    // the whole picture is composed for one pixel: look every 20 ms of guest
+                    // time, not after every slice (that was a third of a single-threaded Pi 3's
+                    // host time while it booted to the desktop at 1920x1080)
+                    if m.now() < next_pixel_check {
+                        false
+                    } else {
+                        next_pixel_check = m.now().saturating_add(PIXEL_CHECK_NS);
+                        let mut rgba = Vec::new();
+                        match m.screen().and_then(|s| s.render(&mut rgba)) {
+                            Some((w, h)) if x < w && y < h => {
+                                let o = ((y * w + x) * 4) as usize;
+                                (0..3).all(|k| (rgba[o + k] as i32 - ((rgb >> (16 - 8 * k)) & 0xff) as i32).abs() <= 8)
+                            }
+                            _ => false,
                         }
-                        _ => false,
                     }
                 }
                 // hdmi connect|disconnect: plug the monitor in or out
@@ -449,6 +462,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 _ => unreachable!(),
             };
             if done {
+                next_pixel_check = 0;
                 // guest time and host time since the run started, as the Pi 4's runner prints them
                 eprintln!("[{tag} script] t={:.1}s wall={:.1}s {line}", m.now() as f64 / 1e9, start.elapsed().as_secs_f64());
                 script.pop_front();
