@@ -1,0 +1,70 @@
+# Raspberry Pi 3 Model B+ (1 GiB) with Raspberry Pi OS with desktop (trixie, labwc) on HDMI through
+# vc4 KMS, its 3D drawn by the emulated VideoCore IV (Mesa's vc4, "VC4 V3D 2.1"). The working image
+# of scripts/raspios-desktop-fixture.sh after scripts/rpi3-desktop-setup.txt (OpenGL ES test
+# programs), copy-on-write here:
+#   sbc-emu run --board pi3b --sd cache/os/raspios-desktop-work.img --script scripts/rpi3-desktop.txt \
+#       --timeout 3600 [--threads multi]
+# 1. Cold boot to the desktop (the panel and the wallpaper on HDMI; the script's log line has the
+#    guest and host time). labwc composes in software (pixman) here, as Pi OS's labwc-pi sets it on
+#    every Pi without a GPU MMU (Pi 3 and older); its clients draw with the GPU.
+# 2. On that desktop: eglinfo (VC4 V3D 2.1 on Wayland), es2gears in a window (the red gear's face
+#    has llvmpipe's colour), glmark2-es2-wayland, a terminal, Chromium (GPU rasterization and
+#    compositing on vc4: its light-blue tab strip; it was black before the QPU's 0 x Inf fix).
+# 3. labwc with its GLES2 renderer on the V3D (WLR_RENDERER=gles2 in ~/.config/labwc/environment,
+#    the Pi 4's default): the desktop as the compositor reads it back (grim) is compared, pixel by
+#    pixel, with the software compositor's, outside the notifications' corner; es2gears again.
+# 4. No GPU errors in the kernel log. Screenshots in out/.
+wait-pixel 800 18 ffffff
+wait-pixel 960 600 67401f
+screenshot out/rpi3-desktop-01.png
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial S() { echo raspberry | sudo -S -p '' "$@"; }; export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland DISPLAY=:0; echo SUDO_$((1))\r
+wait-serial SUDO_1
+serial cut -d' ' -f1 /proc/uptime; S grep -c libgallium /proc/$(pidof labwc)/maps; S cat /proc/$(pidof labwc)/environ | tr '\000' '\012' | grep --color=never WLR_RENDERER; echo COMP_$((2))\r
+wait-serial WLR_RENDERER=pixman
+wait-serial COMP_2
+# OpenGL ES on Wayland: Mesa's vc4
+serial eglinfo -B -p wayland 2>&1 | grep --color=never -E 'OpenGL ES profile (renderer|version)'; echo EGL_$((3))\r
+wait-serial OpenGL ES profile renderer: VC4 V3D 2.1
+wait-serial EGL_3
+# es2gears in a window: the red gear's front face (lit the same at any angle)
+serial (es2gears_wayland > /tmp/gears.log 2>&1 &); echo GEARS_$((4))\r
+wait-serial GEARS_4
+wait-pixel 870 615 c11800
+screenshot out/rpi3-desktop-02-gears.png
+serial pkill es2gears; sleep 2; glmark2-es2-wayland -s 800x600 -b build:duration=3 -b texture:duration=3 -b shading:shading=phong:duration=3 -b desktop:effect=shadow:windows=4:duration=3 2>&1 | grep --color=never -E 'GL_RENDERER|FPS|Score'; echo GLMARK_$((5))\r
+wait-serial GL_RENDERER:    VC4 V3D 2.1
+wait-serial glmark2 Score:
+wait-serial GLMARK_5
+# a terminal, then Chromium (GPU raster on vc4): the tab strip's light blue
+serial (lxterminal &); sleep 20; (chromium --no-first-run --password-store=basic > /tmp/chromium.log 2>&1 &); echo CHROMIUM_$((6))\r
+wait-serial CHROMIUM_6
+wait-pixel 900 60 d3e3fd
+wait-pixel 1200 75 d3e3fd
+sleep 10
+screenshot out/rpi3-desktop-03-chromium.png
+serial for p in $(pgrep -f type=gpu-process); do S ls -l /proc/$p/fd | grep --color=never -q renderD128 && echo CHROMIUM_GPU_ON_$((0x7c4)); done; echo CG_$((7))\r
+wait-serial CHROMIUM_GPU_ON_1988
+wait-serial CG_7
+serial pkill -f chromium; pkill lxterminal; sleep 10; grim /tmp/pixman.png; echo GRIM_$((8))\r
+wait-serial GRIM_8
+# labwc on the GPU: restart the session with the GLES2 renderer
+serial mkdir -p ~/.config/labwc; echo WLR_RENDERER=gles2 > ~/.config/labwc/environment; S systemctl restart lightdm; sleep 45; echo LABWC_GL $(S grep -c libgallium /proc/$(pidof labwc)/maps); S cat /sys/kernel/debug/dri/0/bo_stats | grep --color=never -E 'V3D:|binner'; echo RESTART_$((9))\r
+wait-serial RESTART_9
+wait-pixel 800 18 ffffff
+wait-pixel 960 600 67401f
+screenshot out/rpi3-desktop-04-gles2.png
+serial grim /tmp/gles2.png; python3 -c "from PIL import Image, ImageChops; a, b = (Image.open(f).convert('RGB') for f in ('/tmp/pixman.png', '/tmp/gles2.png')); d = ImageChops.difference(a, b); d.paste((0, 0, 0), (1540, 0, 1920, 200)); print('COMPOSITOR_DIFF', sum(1 for p in d.getdata() if max(p) > 2), d.getbbox())"\r
+wait-serial COMPOSITOR_DIFF 0 None
+serial (es2gears_wayland > /tmp/gears2.log 2>&1 &); echo GEARS_$((10))\r
+wait-serial GEARS_10
+wait-pixel 870 615 c11800
+screenshot out/rpi3-desktop-05-gles2-gears.png
+serial pkill es2gears; rm ~/.config/labwc/environment; echo GPU_ERRORS=$(S dmesg | grep --color=never -ciE 'vc4.*(error|fail|timeout|hang)|v3d.*(error|hang|reset|timeout)|cma.*fail'); grep --color=never -i cma /proc/meminfo | tr '\n' ' '; echo; echo DONE_$((11))\r
+wait-serial GPU_ERRORS=0
+wait-serial DONE_11
+quit

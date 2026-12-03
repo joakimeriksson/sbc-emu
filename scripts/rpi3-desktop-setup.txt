@@ -1,0 +1,18 @@
+# One-time setup of the Raspberry Pi OS with desktop working image for scripts/rpi3-desktop.txt,
+# on the emulated Raspberry Pi 3B+: its first boot (cloud-init makes the user pi from the seeded
+# user-data, the root file system grows to the card), then OpenGL ES test programs from the Pi
+# OS/Debian archives over the emulated network: mesa-utils (eglinfo, es2gears_wayland) and
+# glmark2-es2-wayland. The guest has no RTC, so the clock is set from the mirror's Date header
+# first (apt rejects signatures "from the future" otherwise).
+#   scripts/raspios-desktop-fixture.sh
+#   sbc-emu run --board pi3b --sd cache/os/raspios-desktop-work.img --sd-persist --threads multi \
+#       --script scripts/rpi3-desktop-setup.txt --timeout 3600
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial echo raspberry | sudo -S -p '' sh -c 'date -u -s "$(curl -sI http://deb.debian.org/debian/ | tr -d "\015" | sed -n "s/^[Dd]ate: //p")"; apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mesa-utils mesa-utils-bin glmark2-es2-wayland; echo APT-""DONE $?; df -h /; dpkg -l mesa-utils glmark2-es2-wayland | tail -2; sync; echo SYNC-""DONE'\r
+wait-serial SYNC-DONE
+sleep 3
+quit
