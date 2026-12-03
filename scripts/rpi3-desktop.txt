@@ -7,8 +7,8 @@
 # 1. Cold boot to the desktop (the panel and the wallpaper on HDMI; the script's log line has the
 #    guest and host time). labwc composes in software (pixman) here, as Pi OS's labwc-pi sets it on
 #    every Pi without a GPU MMU (Pi 3 and older); its clients draw with the GPU.
-# 2. On that desktop: eglinfo (VC4 V3D 2.1 on Wayland), es2gears in a window (the red gear's face
-#    has llvmpipe's colour), glmark2-es2-wayland, a terminal, Chromium (GPU rasterization and
+# 2. On that desktop: eglinfo (VC4 V3D 2.1 on Wayland), es2gears in a window (on the vc4 render
+#    node; the red gear's face drawn), glmark2-es2-wayland, a terminal, Chromium (GPU rasterization and
 #    compositing on vc4: its light-blue tab strip; it was black before the QPU's 0 x Inf fix).
 # 3. labwc with its GLES2 renderer on the V3D (WLR_RENDERER=gles2 in ~/.config/labwc/environment,
 #    the Pi 4's default): the desktop as the compositor reads it back (grim) is compared, pixel by
@@ -31,10 +31,15 @@ wait-serial COMP_2
 serial eglinfo -B -p wayland 2>&1 | grep --color=never -E 'OpenGL ES profile (renderer|version)'; echo EGL_$((3))\r
 wait-serial OpenGL ES profile renderer: VC4 V3D 2.1
 wait-serial EGL_3
-# es2gears in a window: the red gear's front face (lit the same at any angle)
+# es2gears in a window: the red gear's front face (lit the same at any angle; llvmpipe's colour
+# is within the tolerance too, so the GPU is shown by es2gears holding the vc4 render node, which
+# it does not on llvmpipe)
 serial (es2gears_wayland > /tmp/gears.log 2>&1 &); echo GEARS_$((4))\r
 wait-serial GEARS_4
 wait-pixel 870 615 c11800
+serial for p in $(pidof es2gears_wayland); do S ls -l /proc/$p/fd | grep --color=never -q renderD128 && echo GEARS_GPU_$((0x7c4)); done; echo GG_$((41))\r
+wait-serial GEARS_GPU_1988
+wait-serial GG_41
 screenshot out/rpi3-desktop-02-gears.png
 serial pkill es2gears; sleep 2; glmark2-es2-wayland -s 800x600 -b build:duration=3 -b texture:duration=3 -b shading:shading=phong:duration=3 -b desktop:effect=shadow:windows=4:duration=3 2>&1 | grep --color=never -E 'GL_RENDERER|FPS|Score'; echo GLMARK_$((5))\r
 wait-serial GL_RENDERER:    VC4 V3D 2.1
@@ -63,6 +68,9 @@ wait-serial COMPOSITOR_DIFF 0 None
 serial (es2gears_wayland > /tmp/gears2.log 2>&1 &); echo GEARS_$((10))\r
 wait-serial GEARS_10
 wait-pixel 870 615 c11800
+serial for p in $(pidof es2gears_wayland); do S ls -l /proc/$p/fd | grep --color=never -q renderD128 && echo GEARS_GPU_$((0x7c4)); done; echo GG_$((42))\r
+wait-serial GEARS_GPU_1988
+wait-serial GG_42
 screenshot out/rpi3-desktop-05-gles2-gears.png
 serial pkill es2gears; rm ~/.config/labwc/environment; echo GPU_ERRORS=$(S dmesg | grep --color=never -ciE 'vc4.*(error|fail|timeout|hang)|v3d.*(error|hang|reset|timeout)|cma.*fail'); grep --color=never -i cma /proc/meminfo | tr '\n' ' '; echo; echo DONE_$((11))\r
 wait-serial GPU_ERRORS=0

@@ -33,9 +33,12 @@ rm -f "$work"
 cp -c "$OUT/raspios-desktop.img" "$work" 2>/dev/null || cp "$OUT/raspios-desktop.img" "$work"
 truncate -s 16g "$work"
 dev=$(diskutil image attach --noMount "$work" | awk 'NR==1{print $1}')
+# a failed mount or copy still detaches the image
+trap 'diskutil unmount "${dev}s1" >/dev/null 2>&1; diskutil eject "$dev" >/dev/null 2>&1' EXIT
 diskutil mount -mountOptions nobrowse "${dev}s1" >/dev/null
 mnt=$(diskutil info "${dev}s1" | awk -F': *' '/Mount Point/{print $2}')
 cp "$HERE/raspios-desktop-user-data.yaml" "$mnt/user-data"
 diskutil unmount "${dev}s1" >/dev/null
 diskutil eject "$dev" >/dev/null
+trap - EXIT
 echo "$work: seeded with scripts/raspios-desktop-user-data.yaml"
