@@ -31,6 +31,15 @@ pub struct BootInfo<'a> {
     pub bluetooth: bool,
 }
 
+/// The CMA pool `dtoverlay=vc4-kms-v3d` asks for: 256 MiB (the overlay's `cma-256` default, which
+/// the firmware passes on unchanged on every Pi 3 model, the 512 MiB ones included), so a
+/// desktop's scanout buffers, Mesa's buffers and the binner's memory fit as on a real board. Only
+/// a smaller `--ram-mb` than any real model has gets a quarter of Linux's RAM (in whole 4 MiB
+/// page blocks).
+fn cma_size(ram: u64) -> u32 {
+    if ram >= 384 << 20 { 256 << 20 } else { (ram / 4) as u32 & !0x3f_ffff }
+}
+
 /// Interrupt flags in the two controllers' second cell.
 const LEVEL_HIGH: u32 = 4;
 /// ARM-side controller specifiers: (bank, number); bank 1 = GPU 0..31, bank 2 = GPU 32..63.
@@ -106,8 +115,7 @@ pub fn tree(b: &BootInfo) -> Vec<u8> {
         f.empty("ranges");
         f.begin("linux,cma");
         f.str("compatible", "shared-dma-pool");
-        // (at most a quarter of Linux's RAM, in whole 4 MiB page blocks: 236 MiB on a 3B+)
-        f.cells("size", &[(256u32 << 20).min((b.ram / 4) as u32 & !0x3f_ffff)]);
+        f.cells("size", &[cma_size(b.ram)]);
         f.empty("reusable");
         f.empty("linux,cma-default");
         f.end();
@@ -579,6 +587,25 @@ mod tests {
         assert!(child(&child(&soc, "mmc@7e300000").unwrap(), "wifi@1").is_some());
         assert_eq!(bus(crate::machine::V3D), 0x7ec0_0000);
         assert_eq!(gpu(crate::machine::GPU_V3D as u32), [1, 10]);
+    }
+
+    #[test]
+    fn cma_is_the_overlays_256_mib() {
+        let size = |model, ram: u64| {
+            let blob = tree(&BootInfo { model, ram, bootargs: "", initrd: None, fb: None, cpus: 4, kms: true, v3d: true,
+                                       outputs: bcm2711::boot::KmsOutputs { hdmi: true, composite: false }, bluetooth: false });
+            let root = emu_core::fdt::Node::parse(&blob).unwrap();
+            let rm = root.children.iter().find(|c| c.name == "reserved-memory").unwrap();
+            let cma = rm.children.iter().find(|c| c.name == "linux,cma").unwrap();
+            u32::from_be_bytes(cma.prop("size").unwrap()[..4].try_into().unwrap())
+        };
+        // each model's RAM below the VideoCore's share: the overlay's 256 MiB (a 3B+ had 236)
+        for model in crate::Model::ALL {
+            let linux = ((model.ram_mb() - model.gpu_mb()) as u64) << 20;
+            assert_eq!(size(model, linux), 256 << 20, "{}", model.name());
+        }
+        // --ram-mb 256: a quarter of Linux's 192 MiB
+        assert_eq!(size(crate::Model::B3Plus, (256 - 64) << 20), 48 << 20);
     }
 
     #[test]

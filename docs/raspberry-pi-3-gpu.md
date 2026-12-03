@@ -6,8 +6,9 @@ its copy of the kernel's validator in `src/gallium/drivers/vc4/kernel/`, Linux's
 This is milestone 7 of the [plan](rpi3-plan.md). Linux's `vc4` binds the V3D as one component of
 its DRM device, together with the HVS, pixel valves and HDMI (milestone 4): on the unmodified Pi OS
 image (`dtoverlay=vc4-kms-v3d`) `vc4-drm` binds `3fc00000.v3d`, Mesa 26.2 reports
-`VC4 V3D 2.1 / OpenGL ES 2.0`, and kmscube, the GLES 2 scenes of the GL suite and glmark2 run on
-it ([results](#results-in-the-guest)).
+`VC4 V3D 2.1 / OpenGL ES 2.0`, and kmscube, the GLES 2 scenes of the GL suite, glmark2 and the
+OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among them, run on it
+([results](#results-in-the-guest)).
 
 ## What is modelled
 
@@ -18,7 +19,7 @@ it ([results](#results-in-the-guest)).
 | Rendering thread (CT1) | `TILE_RENDERING_MODE_CONFIG`, `CLEAR_COLORS`, tile coordinates (loads happen there, as on the hardware), branches and sub-lists, the semaphore with the binner, `STORE_TILE_BUFFER_GENERAL`/`LOAD_TILE_BUFFER_GENERAL` (colour RGBA8888 or BGR565, Z+stencil, Z, VG mask; raster, T or LT; sample 0 or resolved), `STORE_MS_TILE_BUFFER(_AND_EOF)`, full-resolution loads and stores (the raw per-sample layout Mesa's `txf_ms` lowering reads), clears on store unless disabled |
 | Setup and rasterizer | 12.4 screen positions plus the viewport offset, top-left fill rule at pixel centres (four rotated-grid samples in 4x mode), the clip window, depth offset (factor and units), Zs to 24 bits, 1/Wc for perspective; lines and points as quads with their line and sprite coordinates as the hardware varyings Mesa expects |
 | Fragment shading and the tile buffer (TLB) | four 2x2 quads per program run; the W and Z payload in ra15/rb15; varyings as the varying unit gives them (the shader multiplies by W and adds C from r5); flat shading flags; TLB Z writes with the depth test and Z updates from the configuration bits; stencil setup words (front, back, both, write masks) with all eight ops and functions; colour writes to all samples or sample by sample; colour, coverage and VG-mask loads into r4; the multisample mask; the reverse-facing flag; conditional writes for discards |
-| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4) |
+| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals |
 | TMU | requests by coordinate writes with the configuration words taken from the uniform stream (P0, P1, P2/P3), direct memory reads (S only); RGBA8888, RGBX8888, RGBA4444, RGBA5551, RGB565, luminance, alpha, luminance-alpha, ETC1, S8/S16, RGBA32R; T, LT and raster layouts; mip levels below the base with power-of-two sizes; repeat, clamp, mirror, border (colour from R); nearest, bilinear and the four mipmap filters with the LOD from each quad, bias or explicit LOD; cube maps (face from the major axis, face stride from P2) |
 | VPM | generic reads and writes (32-bit, 16/8-bit laned, horizontal and vertical); for vertex batches the vertex cache DMA loads the attributes one vertex per column and the shaders' outputs are read back from their own rows; VPM DMA loads and stores (32-bit) for user programs |
 | User QPU programs | the queue (16 deep), twelve QPUs in turns, semaphores and the mutex between programs, completion counts |
@@ -343,6 +344,65 @@ and with the default (16 here), `--threads multi` so the guest's clock is the ho
 caps a job's time: the table in [raspberry-pi-3.md](raspberry-pi-3.md#3d-gpu-speed)
 (`scripts/rpi3-glmark2-scenes.txt`, the Pi 4's scenes, 5 s each).
 
+**The desktop** (`scripts/rpi3-desktop.txt`): Raspberry Pi OS with desktop (trixie 2026-10-06,
+labwc, Mesa 26.2.2; `scripts/raspios-desktop-fixture.sh` makes the working image, with a cloud-init
+user as Raspberry Pi Imager would, and `scripts/rpi3-desktop-setup.txt` adds mesa-utils and
+glmark2-es2-wayland on its first boot) on the 3B+ with 1 GiB, HDMI at 1920x1080. It boots to the
+labwc desktop (the panel, the wallpaper, the Wastebasket) without changes to the image. **labwc
+composes in software on a Pi 3**, emulated or real: Pi OS's `labwc-pi` sets `WLR_RENDERER=pixman`
+on every Pi whose GPU has no MMU (`raspi-config nonint gpu_has_mmu` is true only on a Pi 4 or 5),
+so on a Pi 3 the V3D draws the applications that use OpenGL ES, not the desktop itself; the HVS
+scans the composed frame out. On that desktop the script checks:
+
+- `eglinfo -p wayland`: `OpenGL ES profile renderer: VC4 V3D 2.1`;
+- es2gears in a window, on the vc4 render node (on llvmpipe it holds none): the red gear's face
+  is drawn (`c11800`; llvmpipe in the same guest gives `c21800`, so the colour alone does not tell
+  them apart);
+- glmark2-es2-wayland, 800x600 in a window: build 157 fps, texture 336, shading (phong) 119,
+  desktop (shadow) 97, score 176 (`--threads multi`, host load 6–8; guest-time rates, as above);
+- Chromium 154 with its defaults on Pi OS (GPU rasterization and compositing on vc4; its GPU
+  process holds `renderD128`): the window, its light-blue tab strip (`d3e3fd`) and the page;
+- labwc restarted with its GLES2 renderer (`WLR_RENDERER=gles2` in
+  `~/.config/labwc/environment`, what the Pi 4 runs): the desktop composed on the V3D is the same,
+  pixel for pixel, as the software compositor's (both read back with `grim`, the notifications'
+  corner left out), and es2gears draws in it;
+- no vc4 or V3D errors in the kernel log.
+
+Chromium found a QPU bug: its tab strip was black. Skia clips the strip with an analytic rounded
+rectangle whose coverage is `clamp(r - length(d), 0, 1)` with `d = 0` inside the shape; Mesa's
+`sqrt` is `rcp(rsq(x))` with a Newton-Raphson step on each, which multiplies `rsq(0) = Inf` by 0,
+and the model's IEEE `0 x Inf = NaN` then lost the NaN in `fmax(NaN, 0) = 0`: coverage 0. The
+model now follows [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator of the QPU: a product with a zero operand is +0
+whatever the other operand is ("multiplication with zero beats any NaN/Inf considerations"), so
+`sqrt(0)` comes out 0 and the strip is drawn; and `fmin`, `fmax`, `fminabs` and `fmaxabs` order NaN
+above Inf instead of skipping it (its hardware measurements in `OpCodes.h`; Mesa's CI lists piglit's
+`fs-nan-builtin-max`/`-min` as failing on a real Pi 3, which the old `maxNum` behaviour would
+pass), with its rules for zeros and denormals. Both in the interpreter and the JIT
+(`zero_products_and_nan_ordering`, `sqrt_of_zero_as_mesa_computes_it`). Found with a capture of
+Chromium's start (`SBC_VC4_CAPTURE`): 880 jobs; replaying the one that rasterized the strip,
+pixel by pixel, pointed at the fragment shader.
+
+Time to the desktop (the panel and the wallpaper on HDMI, from power-on; Apple M5 Max, 18 cores,
+shared: load 6–9): `--threads multi` 26 s of guest time, 52 s of host time; the whole script
+(Chromium, the compositor restart included) 148 s of guest time, 179 s of host time, 104 G
+instructions, 2.1 GB of host memory. One thread (`--threads single`, the four cores in turns,
+load 5–6): the desktop at 381 s of guest time, 407 s of host time; the whole script 499 s of guest
+time, 553 s of host time, 465 G instructions. Almost all of that is one stall: the initramfs's
+plymouthd (the splash, `splash` in the image's `cmdline.txt`) keeps one core busy in tty and VT
+ioctls and console output (sampled over the gdb stub) from 2.5 s until 367 s of guest time, while
+the other three idle; with `plymouth.enable=0` the same boot reaches the serial login prompt at
+14.8 s of guest time (33 s of host time), as Pi OS Lite does. With `--threads multi` plymouth is
+done before 2.7 s. Why plymouth spins on one thread is not found yet. From a fresh working image
+(the fixture, then `rpi3-desktop-setup.txt`: the first boot's serial login at 41 s of guest time,
+the packages installed by 69 s) the check passes too: the desktop at 22 s of guest time (32 s of
+host time), the whole script in 143 s (150 s of host time).
+
+**Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
+desktop): a third of it was the script's own `wait-pixel`, which composed the whole 1920x1080
+screen after every slice to look at one pixel. It now looks every 20 ms of guest time: the same
+381 s of guest time to the desktop took 640 s of host time before and 407 s after. The rest is the
+CPU JIT's code and its dispatch.
+
 ## Not modelled or not verified yet
 
 - Early Z is not used to skip fragments (results are the same: the late test decides).
@@ -352,10 +412,21 @@ caps a job's time: the table in [raspberry-pi-3.md](raspberry-pi-3.md#3d-gpu-spe
   are there at once: correct programs do not notice).
 - VPM DMA in 16- and 8-bit modes; VG shader state; the alpha-mask and VG-mask paths are minimal.
 - Performance counters read 0.
+- Float edge cases beyond those above: `fadd`/`fsub`/`fmul` with Inf or NaN operands follow IEEE
+  (VC4C measured the hardware treating NaN as Inf there: NaN + NaN = Inf); the SFU's results for
+  0 and negative inputs are IEEE's (1/0 = Inf, rsqrt of a negative number NaN).
+- The flags of `fmin`, `fmax`, `fminabs` and `fmaxabs` are those of any float result (Z and N
+  from the result, flushed; C set when it is above 0); VC4C has C set when the first operand is
+  the greater.
 
 ## Remaining
 
-- The desktop (Pi OS with desktop, labwc) on the GPU.
+- The desktop with labwc's GLES2 renderer is checked for a static desktop and a GL client, not
+  for long use: vc4 keeps every buffer in CMA (256 MiB), which is why Pi OS composes in software
+  on a Pi 3. Firefox was not tried.
+- On one host thread the desktop image's boot stalls for about 6 minutes of guest time in the
+  initramfs's plymouth splash (see [the desktop](#results-in-the-guest)); `--threads multi` does
+  not.
 - Faster TMU paths (texel addressing, format decoding and filtering per lane: now the largest
   part of a frame in the textured scenes).
 - The QPU JIT: blocks across branches (loops stay in the interpreter), and an x86-64 backend
