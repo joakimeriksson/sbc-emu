@@ -111,9 +111,9 @@ direct-mapped and reset on every collision, and two busybox functions that the l
 turn, 0x40004 apart, shared a counter: they reset each other and stayed in the interpreter.
 Whether that happened depended on where the kernel placed busybox; it happened in every
 measured `multi` run of six loops. With the counters fixed ([JIT](jit.md#the-a64-jit-on-aarch64-hosts)),
-six loops of 1,000,000 iterations in `multi` took 8.8 and 9.3 s against 23.6 and 12.5 s
-before (two runs each, load average 5-7, other jobs running), and the instructions the
-interpreter ran fell from 1.41 and 0.53 G to 10 M. TLB shootdowns are not the cause:
+six loops of 1,000,000 iterations in `multi` took 9.9 and 10.0 s against 15.3 and 11.4 s
+before (two runs each, load average 7-9, other jobs running), and the instructions the
+interpreter ran fell from 0.70 and 0.37 G to 10 M. TLB shootdowns are not the cause:
 in a profile of six loops, waiting for TLB broadcasts took 2.4 ms of 46 s of host CPU time, and
 about 1% of the CPU time of a JetPack 6 boot. The gain depends on free host
 cores: on the same Mac with other builds running (load average around 20), six parallel jobs
