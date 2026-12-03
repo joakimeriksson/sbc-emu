@@ -74,9 +74,12 @@ walker stopped at the first address past the list's end, so a list chained throu
 above its end lost the draws after it (the later glyphs of a frame) and one starting above its
 end was skipped. A list now ends where its address meets the end address, as on the hardware
 (`bin::tests`: a list continued in a lower buffer, and one continued through a higher buffer).
-Counted in December 2026, opening a dense text page or a GitHub repository page in Firefox makes
-three or four such lists, cut after 0, 686 or 2048 packets by the old check; with today's walker
-those pages give the same pixels as Firefox on llvmpipe (the glyphs' antialiasing aside: see
+That alone is enough to drop glyphs, and it happens: counted in December 2026, opening a dense
+text page or a GitHub repository page in Firefox makes three or four such lists, cut after 0, 686
+or 2048 packets by the old check. The same change (November 2026, before 0.1.0) also stopped
+render jobs from replaying another job's stale tile lists, which could lose or garble draws as
+well; which of the two the November reports saw was not separated. With both fixed, those pages
+give the same pixels as Firefox on llvmpipe (the glyphs' antialiasing aside: see
 [docs/raspberry-pi-4.md](raspberry-pi-4.md)).
 
 Firefox also found what no scene did: the TMU cached each texture setup by the address of its

@@ -43,13 +43,17 @@ in an earlier repository whose history was rewritten; it is summarised here with
   ffmpeg) on the Raspberry Pi 4 and the Jetson Nano; the Jetson Nano gets `--camera`. A demo finds
   objects in them with YOLOv8n on the emulated GPU (`demos/jetson-yolo-cam/`).
 
+### Documentation
+
+- Raspberry Pi 4: the 0.1.0 known limitation "Firefox (Ubuntu snap) drops some glyphs on
+  text-heavy pages" was stale: the fix shipped in 0.1.0 itself (the control-list walker no longer
+  cuts short lists chained through buffers above their end address, and render jobs no longer
+  replay stale tile lists). No code changed now; checked again on a dense text page and GitHub
+  pages against Firefox on llvmpipe, with a second unit test for the chained case (docs/gpu.md,
+  "Evaluation").
+
 ### Fixed
 
-- Raspberry Pi 4: Firefox (Ubuntu snap) does not drop glyphs on text-heavy pages; 0.1.0 listed
-  that as a known limitation, but the cause (control lists chained through buffers above their
-  end address were cut short) was already fixed before 0.1.0. Checked again on a dense text page
-  and GitHub pages, against Firefox on llvmpipe; a second unit test pins the chained case
-  (docs/gpu.md, "Evaluation").
 - Maxwell GPU: in the browser, kernels whose threads talk through shared memory (warp-synchronous
   reductions) run in 32-lane warps instead of the shader JIT's 16 lanes.
 - Jetson Nano GPU: a closed process's graphics context is no longer inherited by a new one.

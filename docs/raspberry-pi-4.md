@@ -62,7 +62,7 @@ Compatibility labels in the plan's terms (per-feature evidence above; nothing el
 | HDMI0 | encoder, PHY, DVP clocks/resets, packet RAM, scheduler; MAI audio (IEC 958 subframes through DMA on DREQ 10); hot-plug from the always-on L2 interrupt controller; CEC registers | `vc4`, `clk-bcm2711-dvp`, `irq-brcmstb-l2` |
 | DDC | brcmstb BSC controller (polled) with an EDID EEPROM: 1920×1080 preferred, 1280×720, 1024×768…, CEA block with HDMI and LPCM audio | `i2c-brcmstb` |
 | TXP | the transposer's registers (writeback; never busy) | `vc4` |
-| V3D | hub + core registers, GPU MMU, control-list executors (binning, rendering), QPUs (16 lanes; a shader JIT to native code on AArch64 hosts and to WebAssembly in the browser, interpreted on x86-64 hosts; tiles and vertices shaded on up to 16 host threads), TMU, TLB, TFU, CSD; jobs finish when started, their interrupt follows after the host time they took (`SBC_GPU_TIME` scales it) | `v3d`, Mesa `v3d`/`v3dv` |
+| V3D | hub + core registers, GPU MMU, control-list executors (binning, rendering), QPUs (16 lanes; a shader JIT to native code on 64-bit ARM macOS and Linux hosts and to WebAssembly in the browser, interpreted elsewhere (x86-64 hosts included); tiles and vertices shaded on up to 16 host threads), TMU, TLB, TFU, CSD; jobs finish when started, their interrupt follows after the host time they took (`SBC_GPU_TIME` scales it) | `v3d`, Mesa `v3d`/`v3dv` |
 | Firmware framebuffer | `simple-framebuffer` in the GPU memory carve-out until `vc4` takes over (the only display with `--display fb`) | `simplefb`, fbcon |
 | Ethernet | GENET v5 (DMA rings, status blocks, INTRL2), UniMAC MDIO, BCM54213PE PHY | `bcmgenet`, `unimac-mdio`, Broadcom PHY |
 | Wi-Fi | second SD host (SDIO) + CYW43455: CCCR/FBR/CIS, backplane, EROM, SDIO core, emulated FullMAC; open `sbc-emu` and WPA2-PSK `sbc-emu-wpa2` (passphrase `raspberry-pi`) | `sdhci-iproc`, `brcmfmac`, `brcmfmac-wcc` |
@@ -172,8 +172,10 @@ families, ten sizes, bold, italic and translucent, with rounded and shadowed box
 pixels on the V3D (16 GPU threads with the QPU JIT, or one thread interpreted) as with
 `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe), and GitHub's repository pages show every glyph (December
 2026; there Firefox draws grayscale glyphs on the V3D and subpixel ones on llvmpipe, in the same
-places). The glyphs that went missing on such pages in November came from control lists chained
-through buffers on both sides of their end address, fixed then ([docs/gpu.md](gpu.md#evaluation)).
+places). The glyphs that went missing on such pages in November are explained by control lists
+chained through buffers on both sides of their end address, which the list walker cut short (the
+same change also stopped render jobs replaying stale tile lists); both were fixed then, before
+0.1.0 ([docs/gpu.md](gpu.md#evaluation)).
 
 ### In the browser
 
@@ -227,7 +229,8 @@ library rebuilt with atomics (a nightly-only `-Z build-std`), and this project b
 ## Known gaps
 
 The 3D GPU has no ASTC textures, transform feedback or geometry shaders, and its shader cores
-run interpreted on x86-64 hosts (the QPU JIT is for AArch64 hosts and the browser); no HDMI1 (the
+run interpreted on x86-64 hosts (the QPU JIT is built for 64-bit ARM macOS and Linux hosts and
+for the browser); no HDMI1 (the
 second port has no monitor), no CEC devices; the HVS draws RGB planes only (no YUV video planes, no tiled
 formats) and scales with nearest neighbour;
 no CSI camera (the webcam is USB); no USB 3 devices (the USB 3 root ports stay empty), no USB
