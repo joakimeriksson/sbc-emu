@@ -449,7 +449,8 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 _ => unreachable!(),
             };
             if done {
-                eprintln!("[{tag} script] {line}");
+                // guest time and host time since the run started, as the Pi 4's runner prints them
+                eprintln!("[{tag} script] t={:.1}s wall={:.1}s {line}", m.now() as f64 / 1e9, start.elapsed().as_secs_f64());
                 script.pop_front();
                 searched = 0;
                 if cmd == "wait-serial" {
