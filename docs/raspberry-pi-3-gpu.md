@@ -19,7 +19,7 @@ OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among t
 | Rendering thread (CT1) | `TILE_RENDERING_MODE_CONFIG`, `CLEAR_COLORS`, tile coordinates (loads happen there, as on the hardware), branches and sub-lists, the semaphore with the binner, `STORE_TILE_BUFFER_GENERAL`/`LOAD_TILE_BUFFER_GENERAL` (colour RGBA8888 or BGR565, Z+stencil, Z, VG mask; raster, T or LT; sample 0 or resolved), `STORE_MS_TILE_BUFFER(_AND_EOF)`, full-resolution loads and stores (the raw per-sample layout Mesa's `txf_ms` lowering reads), clears on store unless disabled |
 | Setup and rasterizer | 12.4 screen positions plus the viewport offset, top-left fill rule at pixel centres (four rotated-grid samples in 4x mode), the clip window, depth offset (factor and units), Zs to 24 bits, 1/Wc for perspective; lines and points as quads with their line and sprite coordinates as the hardware varyings Mesa expects |
 | Fragment shading and the tile buffer (TLB) | four 2x2 quads per program run; the W and Z payload in ra15/rb15; varyings as the varying unit gives them (the shader multiplies by W and adds C from r5); flat shading flags; TLB Z writes with the depth test and Z updates from the configuration bits; stencil setup words (front, back, both, write masks) with all eight ops and functions; colour writes to all samples or sample by sample; colour, coverage and VG-mask loads into r4; the multisample mask; the reverse-facing flag; conditional writes for discards |
-| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals |
+| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals; the add pipe's flags as VC4C's [table measured on a Pi](https://github.com/doe300/VC4C/blob/master/test/opcode_test.h) has them for every add operation (see [flags](#flags)) |
 | TMU | requests by coordinate writes with the configuration words taken from the uniform stream (P0, P1, P2/P3), direct memory reads (S only); RGBA8888, RGBX8888, RGBA4444, RGBA5551, RGB565, luminance, alpha, luminance-alpha, ETC1, S8/S16, RGBA32R; T, LT and raster layouts; mip levels below the base with power-of-two sizes; repeat, clamp, mirror, border (colour from R); nearest, bilinear and the four mipmap filters with the LOD from each quad, bias or explicit LOD; cube maps (face from the major axis, face stride from P2) |
 | VPM | generic reads and writes (32-bit, 16/8-bit laned, horizontal and vertical); for vertex batches the vertex cache DMA loads the attributes one vertex per column and the shaders' outputs are read back from their own rows; VPM DMA loads and stores (32-bit) for user programs |
 | User QPU programs | the queue (16 deep), twelve QPUs in turns, semaphores and the mutex between programs, completion counts |
@@ -27,6 +27,39 @@ OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among t
 Vertices are shaded once per job and cached (the hardware shades again for each tile; the
 results are the same). The tile lists' primitive records are this model's own encoding (`bin.rs`
 describes it): only the rendering thread reads them, and nothing in Linux or Mesa looks inside.
+
+### Flags
+
+The reference guide says only that `sf` sets Z, N and C from the add pipe's result (from the
+multiply pipe's when the add pipe does nothing), not what they mean for each operation. VC4C's
+[`test/opcode_test.h`](https://github.com/doe300/VC4C/blob/master/test/opcode_test.h) is a table
+of results and flags measured on a Pi for every add operation, all pairs of 15 operands (±0, a
+NaN of each sign, denormals, ±1, 2 and large values). The model (`qpu::add_flags_float` and
+`qpu::add_carry`, the JIT the same) gives the table's flags for every entry whose result it gives
+too; `vc4-3d/src/tests/flags.rs` checks that with the JIT and without, from the table copied into
+`vc4-3d/src/tests/vc4c_hw.rs` (`tools/vc4c-opcode-table.py`):
+
+- `fadd`, `fsub`, `itof`: from the result as a float: Z for zero, N below zero, C above zero
+  (measured). The hardware gives +0 where these give -0, so Z for -0 matches it too.
+- Every other add operation: Z when all 32 bits are zero, N from bit 31 (measured: `fmin` of -0
+  and -0 sets N, not Z). A `fmin`/`fmax` result can be a denormal, which sets neither Z nor N.
+- C: add carry and subtract borrow; shifts, the last bit shifted out (`shl` bit 32); integer
+  `min` and `max`, the first operand greater (signed); `fminabs` and `fmaxabs`, the first absolute
+  value greater with NaN above Inf; `fmin` and `fmax`, the first operand greater: a positive NaN
+  above everything and a negative one below, two zeros or denormals by absolute value, otherwise
+  as floats with -0 equal to +0. The table has these for its operands; for what it lacks
+  (negative denormals, NaNs with other payloads) the rules are VC4C's emulator's
+  (`checkMinMaxCarry` and the denormal rule in `OpCodes.cpp`): two NaNs compare as signed
+  integers, so of two negative NaNs the one with the larger payload counts as the greater.
+  `vc4-3d/src/tests/flags.rs` also checks the four float and the integer min and max and the
+  shifts against a translation of VC4C's emulator, results and flags, over every pair of edge
+  values (zeros, denormals, FLT_MIN, 1, 2, FLT_MAX, Inf, NaNs with payloads, both signs).
+- The rest (`ror`, the bitwise operations, `clz`, `ftoi`, `v8adds`, `v8subs`) leave C clear.
+
+Mesa's vc4 compiler reads C only after `add` and `sub` (`uadd_with_carry`); it sets flags on a
+`fmin`, `fmax` or `fabs` (`fmaxabs x, x`) result only when `sign()` or `fcsel` takes it directly
+(`qir_SF` puts `sf` on the instruction that made the value). There `sign(min(-0.0, 0.0))` is now
+-1 (N set, Z clear) where it was 0, as the hardware's flags give it.
 
 ## Jobs, time and threads
 
@@ -164,7 +197,9 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 (`v3d_on_the_bus`, `v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
-  (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
+  (integer carry and borrow, float sign), every add operation's results and flags against VC4C's
+  table measured on a Pi and the min/max and shift flags against VC4C's emulator, with the JIT
+  and without ([flags](#flags)), packs and unpacks (16-bit float and integer halves,
   bytes, saturation, colour packs), small immediates and rotations, load immediates, the uniform
   stream and its reset, the SFU, r5 replication, branches (delay slots, link, all/any), program end,
   the TMU (direct reads and a texture, a bounded result FIFO), VPM generic access, two user programs that hand data over
@@ -415,9 +450,16 @@ CPU JIT's code and its dispatch.
 - Float edge cases beyond those above: `fadd`/`fsub`/`fmul` with Inf or NaN operands follow IEEE
   (VC4C measured the hardware treating NaN as Inf there: NaN + NaN = Inf); the SFU's results for
   0 and negative inputs are IEEE's (1/0 = Inf, rsqrt of a negative number NaN).
-- The flags of `fmin`, `fmax`, `fminabs` and `fmaxabs` are those of any float result (Z and N
-  from the result, flushed; C set when it is above 0); VC4C has C set when the first operand is
-  the greater.
+- Rounding and signed zeros, from VC4C's measured table: `fadd`, `fsub` and `itof` round to
+  nearest where the hardware truncates (1 + -2^-95 is 0x3f7fffff there); `fadd` and `fsub` give
+  -0 for -0 + -0 and -0 - 0 where the hardware gives +0 (and flush a negative denormal result
+  to -0, VC4C's emulator to +0); `ftoi` saturates out of range, the hardware gives 0 (or
+  INT_MIN). The flags match the hardware's in
+  these cases all the same (`vc4-3d/src/tests/flags.rs` counts the differing results).
+- The multiply pipe's flags (`sf` with the add pipe idle) are not verified: VC4C's table took
+  them from the add pipe. `fmul` sets them from the result as a float (C above zero) and `mul24`
+  and the 8-bit operations Z and N from the bits with C clear; VC4C's emulator has C never set
+  for `fmul` (but set for its NaN case) and set on a 32-bit overflow for `mul24`.
 
 ## Remaining
 
