@@ -33,12 +33,16 @@ rm -f "$work"
 cp -c "$OUT/raspios-desktop.img" "$work" 2>/dev/null || cp "$OUT/raspios-desktop.img" "$work"
 truncate -s 16g "$work"
 dev=$(diskutil image attach --noMount "$work" | awk 'NR==1{print $1}')
-# a failed mount or copy still detaches the image
-trap 'diskutil unmount "${dev}s1" >/dev/null 2>&1; diskutil eject "$dev" >/dev/null 2>&1' EXIT
+: "${dev:?diskutil did not attach $work}"
+# a failed mount or copy, or an interrupt, still detaches the image
+detach() { diskutil unmount "${dev}s1" >/dev/null 2>&1; diskutil eject "$dev" >/dev/null 2>&1; }
+trap detach EXIT
+trap 'detach; trap - EXIT; exit 130' INT TERM
 diskutil mount -mountOptions nobrowse "${dev}s1" >/dev/null
 mnt=$(diskutil info "${dev}s1" | awk -F': *' '/Mount Point/{print $2}')
+: "${mnt:?the boot partition of $work is not mounted}"
 cp "$HERE/raspios-desktop-user-data.yaml" "$mnt/user-data"
 diskutil unmount "${dev}s1" >/dev/null
 diskutil eject "$dev" >/dev/null
-trap - EXIT
+trap - EXIT INT TERM
 echo "$work: seeded with scripts/raspios-desktop-user-data.yaml"

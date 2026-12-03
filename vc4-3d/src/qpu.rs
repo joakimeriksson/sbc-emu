@@ -254,8 +254,9 @@ fn is_nan(u: u32) -> bool { u & ABS > 0x7f80_0000 }
 #[inline(always)]
 fn tiny(u: u32) -> bool { u & ABS < 0x0080_0000 }
 
-// `fmin`, `fmax`, `fminabs` and `fmaxabs` as VC4C measured them on the hardware (`src/asm/
-// OpCodes.h` and the emulator in `OpCodes.cpp`): NaN is ordered, not skipped as IEEE's
+// `fmin`, `fmax`, `fminabs` and `fmaxabs` as VC4C's emulator models them (`src/asm/OpCodes.cpp`,
+// from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both
+// operands are NaN, are its own choices): NaN is ordered, not skipped as IEEE's
 // minNum/maxNum would (a positive NaN above +Inf, a negative one below -Inf: fmax(NaN, Inf) = NaN,
 // fmin(NaN, -Inf) = -Inf; Mesa's CI lists piglit's fs-nan-builtin-min/max as failing on a real
 // Pi 3); the inputs are not flushed; two zeros are equal (fmin returns the first, fmax the
@@ -294,9 +295,9 @@ pub fn fmaxabs(a: u32, b: u32) -> u32 {
 }
 
 /// The float multiply: a zero (or denormal, flushed) operand gives +0, whatever the other is, so
-/// 0 x Inf is 0, not NaN. Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a Newton-Raphson
-/// step that multiplies the SFU's infinity for 0 by 0 (Skia's rounded-rect tests pass on a real
-/// Pi 3 in Mesa's CI, so the hardware gets 0 there): with IEEE's NaN there,
+/// 0 x Inf is 0, not NaN (VC4C's emulator, `OpCodes.cpp`: "multiplication with zero beats any
+/// NaN/Inf considerations"). Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a
+/// Newton-Raphson step that multiplies the SFU's infinity for 0 by 0: with IEEE's NaN there,
 /// `length()` of a zero vector came out NaN and Skia's analytic rounded-rect coverage 0 inside
 /// the shape (Chromium's tab strip black on the desktop); the hardware draws it. Other products
 /// are IEEE's with denormal results flushed to a zero of their sign (-1e-30 x 1e-30 is -0).
