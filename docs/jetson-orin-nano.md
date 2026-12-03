@@ -96,7 +96,8 @@ drained the rover UART's receive FIFO or written to it, so the link keeps its ra
 debugger's breakpoints, watchpoints and single steps run on one thread.
 
 CPU-bound jobs in the Alpine fixture, host seconds on an 18-core Apple M5 Max (6 performance
-and 12 efficiency cores) with nothing else running (`--threads single` / `multi`):
+and 12 efficiency cores) with nothing else running (`--threads single` / `multi`), measured
+before the JIT's hot counters were fixed (see below):
 
 | Guest work | single | multi |
 |---|---|---|
@@ -105,12 +106,19 @@ and 12 efficiency cores) with nothing else running (`--threads single` / `multi`
 | one busybox `sh` loop of 400,000 increments | 1.98 | 1.99 |
 | six of them at once | 15.18 | 5.51 |
 
-The shell loops scale less: they make the kernel shoot down TLB entries about 4,000 times a
-second, and each shootdown waits until every running core has applied it. The gain depends on
-free host cores: on the same Mac with other builds running (load average around 20), six parallel
-jobs ran 2.5 to 3 times faster with `multi`, not 5.7 times. A core spinning in WFE and a core
-waiting for a shootdown keep their host thread busy: six shell loops used 25 s of host CPU in
-5.9 s. An idle guest costs little CPU but not nothing: with `multi`, the devices are served every
+The shell loops scaled less because of the JIT, not the guest. Its execution counters were
+direct-mapped and reset on every collision, and two busybox functions that the loop runs in
+turn, 0x40004 apart, shared a counter: they reset each other and stayed in the interpreter.
+Whether that happened depended on where the kernel placed busybox; it happened in every
+measured `multi` run of six loops. With the counters fixed ([JIT](jit.md#the-a64-jit-on-aarch64-hosts)),
+six loops of 1,000,000 iterations in `multi` took 9.9 and 10.0 s against 15.3 and 11.4 s
+before (two runs each, load average 7-9, other jobs running), and the instructions the
+interpreter ran fell from 0.70 and 0.37 G to 10 M. TLB shootdowns are not the cause:
+in a profile of six loops, waiting for TLB broadcasts took 2.4 ms of 46 s of host CPU time, and
+about 1% of the CPU time of a JetPack 6 boot. The gain depends on free host
+cores: on the same Mac with other builds running (load average around 20), six parallel jobs
+ran 2.5 to 3 times faster with `multi`, not 5.7 times. A core spinning in WFE keeps its host
+thread busy. An idle guest costs little CPU but not nothing: with `multi`, the devices are served every
 500 µs, about 2,000 host wake-ups a second even while every core sleeps in WFI.
 
 The boot scripts (shell, rover UART, USB with BPMP and the Tegra UART driver, GPU probe and
