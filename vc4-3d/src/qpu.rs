@@ -242,12 +242,31 @@ pub fn ff(u: u32) -> f32 { if u & 0x7f80_0000 == 0 { f32::from_bits(u & 0x8000_0
 #[inline(always)]
 pub fn fo(x: f32) -> u32 { let u = x.to_bits(); if u & 0x7f80_0000 == 0 { u & 0x8000_0000 } else { u } }
 
+/// The order `fmin` and `fmax` compare in: the bits as a sign-magnitude integer, so that
+/// -NaN < -Inf < ... < -0 < +0 < ... < +Inf < +NaN (measured on the hardware by VC4C,
+/// `src/asm/OpCodes.h`: fmax(NaN, Inf) = NaN, fmin(NaN, -Inf) = -Inf). A NaN is not skipped as
+/// IEEE's minNum/maxNum would; Mesa's CI lists piglit's fs-nan-builtin-min/max as failing on a
+/// real Pi 3 for that reason.
+#[inline(always)]
+pub fn fkey(u: u32) -> i32 { (u ^ ((u as i32 >> 31) as u32 & 0x7fff_ffff)) as i32 }
+
+/// The float multiply: a zero operand gives +0, whatever the other is (0 x Inf is 0, not NaN;
+/// VC4C measured +-0 results as +0). Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a
+/// Newton-Raphson step that multiplies the SFU's infinity for 0 by 0: with IEEE's NaN there,
+/// `length()` of a zero vector came out NaN and Skia's analytic rounded-rect coverage 0 inside
+/// the shape (Chromium's tab strip black on the desktop); the hardware draws it.
+#[inline(always)]
+pub fn fmul(a: u32, b: u32) -> u32 {
+    let (x, y) = (ff(a), ff(b));
+    if x == 0.0 || y == 0.0 { 0 } else { fo(x * y) }
+}
+
 pub fn add_op(o: u8, a: u32, b: u32) -> u32 {
     match o {
         op::FADD => fo(ff(a) + ff(b)),
         op::FSUB => fo(ff(a) - ff(b)),
-        op::FMIN => { let (x, y) = (ff(a), ff(b)); fo(if x.is_nan() { y } else if y.is_nan() { x } else if x < y || (x == y && x.is_sign_negative()) { x } else { y }) }
-        op::FMAX => { let (x, y) = (ff(a), ff(b)); fo(if x.is_nan() { y } else if y.is_nan() { x } else if x > y || (x == y && y.is_sign_negative()) { x } else { y }) }
+        op::FMIN => { let (x, y) = (fo(ff(a)), fo(ff(b))); if fkey(x) <= fkey(y) { x } else { y } }
+        op::FMAX => { let (x, y) = (fo(ff(a)), fo(ff(b))); if fkey(x) >= fkey(y) { x } else { y } }
         op::FMINABS => fo(ff(a).abs().min(ff(b).abs())),
         op::FMAXABS => fo(ff(a).abs().max(ff(b).abs())),
         op::FTOI => ff(a) as i32 as u32,
@@ -273,7 +292,7 @@ pub fn add_op(o: u8, a: u32, b: u32) -> u32 {
 
 pub fn mul_op(o: u8, a: u32, b: u32) -> u32 {
     match o {
-        op::FMUL => fo(ff(a) * ff(b)),
+        op::FMUL => fmul(a, b),
         op::MUL24 => (a & 0xff_ffff).wrapping_mul(b & 0xff_ffff),
         op::V8MULD => v8(a, b, |x, y| { let t = x * y + 128; (t + (t >> 8)) >> 8 }),
         op::V8MIN => v8(a, b, |x, y| x.min(y)),
@@ -308,7 +327,7 @@ pub fn add_vec(o: u8, a: &V, b: &V) -> V {
 pub fn mul_vec(o: u8, a: &V, b: &V) -> V {
     macro_rules! each { ($f:expr) => {{ let f = $f; let mut r = ZERO; for l in 0..16 { r[l] = f(a[l], b[l]); } r }} }
     match o {
-        op::FMUL => each!(|x: u32, y: u32| fo(ff(x) * ff(y))),
+        op::FMUL => each!(fmul),
         op::MUL24 => each!(|x: u32, y: u32| (x & 0xff_ffff).wrapping_mul(y & 0xff_ffff)),
         op::V8MIN if a == b => *a,
         _ => each!(|x, y| mul_op(o, x, y)),

@@ -209,6 +209,12 @@ impl Lower {
     fn ftz(&mut self, x: Id) -> Id {
         self.b.un(Un::Ftz, x)
     }
+    /// [`crate::qpu::fkey`]: x ^ ((x >> 31, arithmetic) & 0x7fffffff)
+    fn fkey(&mut self, x: Id) -> Id {
+        let s = self.b.sar(x, 31);
+        let m = self.b.bin_imm(Bin::And, s, 0x7fff_ffff);
+        self.b.bin(Bin::Xor, x, m)
+    }
     fn fimm(&mut self, x: f32) -> Id {
         self.b.imm(x.to_bits())
     }
@@ -329,8 +335,14 @@ impl Lower {
                 let r = f2(self, if o == op::FADD { Bin::FAdd } else { Bin::FSub });
                 self.ftz(r)
             }
-            op::FMIN => f2(self, Bin::FMin),
-            op::FMAX => f2(self, Bin::FMax),
+            // compared as sign-magnitude integers ([`crate::qpu::fkey`]): the key is its own
+            // inverse, so the smaller (larger) key maps back to the operand
+            op::FMIN | op::FMAX => {
+                let (x, y) = (self.ftz(a), self.ftz(b));
+                let (kx, ky) = (self.fkey(x), self.fkey(y));
+                let k = self.b.bin(if o == op::FMIN { Bin::IMin } else { Bin::IMax }, kx, ky);
+                self.fkey(k)
+            }
             op::FMINABS | op::FMAXABS => {
                 let (x, y) = (self.ftz(a), self.ftz(b));
                 let x = self.b.bin_imm(Bin::And, x, 0x7fff_ffff);
@@ -364,10 +376,17 @@ impl Lower {
     /// [`crate::qpu::mul_op`] (`mul_vec`).
     fn mul_op(&mut self, o: u8, a: Id, b: Id) -> Id {
         match o {
+            // a zero operand gives +0 ([`crate::qpu::fmul`])
             op::FMUL => {
                 let (x, y) = (self.ftz(a), self.ftz(b));
                 let r = self.b.bin(Bin::FMul, x, y);
-                self.ftz(r)
+                let r = self.ftz(r);
+                let ax = self.b.bin_imm(Bin::And, x, 0x7fff_ffff);
+                let ay = self.b.bin_imm(Bin::And, y, 0x7fff_ffff);
+                let m = self.b.bin(Bin::UMin, ax, ay);
+                let zero = self.b.imm(0);
+                let is0 = self.b.bin(Bin::IEq, m, zero);
+                self.b.sel(is0, zero, r)
             }
             op::MUL24 => {
                 let x = self.b.bin_imm(Bin::And, a, 0xff_ffff);

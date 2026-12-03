@@ -99,6 +99,71 @@ fn mul_ops() {
     }
 }
 
+/// The hardware's float edge cases: a zero operand makes a product +0 (0 x Inf too), and fmin
+/// and fmax order NaN above Inf instead of skipping it (VC4C's measurements).
+#[test]
+fn zero_products_and_nan_ordering() {
+    let (inf, nan) = (f32::INFINITY.to_bits(), 0x7fc0_0000u32);
+    for (a, b) in [(0, inf), (inf, 0), (0x8000_0000, fl(5.0)), (fl(-2.0), 0), (0, nan), (1, inf), (0x8000_0000, 0x8000_0000)] {
+        assert_eq!(qpu::mul_op(op::FMUL, a, b), 0, "{a:#x} * {b:#x}");
+    }
+    assert_eq!(qpu::mul_op(op::FMUL, fl(3.0), inf), inf);
+    assert_eq!(qpu::mul_op(op::FMUL, fl(-0.5), fl(4.0)), fl(-2.0));
+    let ninf = f32::NEG_INFINITY.to_bits();
+    for (o, a, b, r) in [
+        (op::FMAX, nan, inf, nan), (op::FMIN, nan, inf, inf), (op::FMAX, nan, ninf, nan), (op::FMIN, nan, ninf, ninf),
+        (op::FMAX, nan, 0, nan), (op::FMIN, nan, fl(1.0), fl(1.0)), (op::FMAX, fl(3.0), nan | 0x8000_0000, fl(3.0)),
+        (op::FMIN, ninf, inf, ninf), (op::FMAX, fl(-1.0), fl(-2.0), fl(-1.0)), (op::FMIN, fl(-1.0), fl(-2.0), fl(-2.0)),
+        (op::FMIN, 0x8000_0000, 0, 0x8000_0000), (op::FMAX, 0x8000_0000, 0, 0), (op::FMIN, 1, 0x8000_0001, 0x8000_0000),
+    ] {
+        assert_eq!(qpu::add_op(o, a, b), r, "op {o} {a:#x} {b:#x}");
+        assert_eq!(qpu::add_op(o, b, a), r, "op {o} {b:#x} {a:#x}");
+    }
+}
+
+/// Mesa's `sqrt(x)`, `rcp(rsq(x))` with a Newton-Raphson step on each (vc4_program.c), then
+/// `clamp(8.5 - sqrt(x), 0, 1)` as in Skia's analytic rounded-rect coverage (Chromium's tab
+/// strip): inside the shape x is 0, and the coverage must be 1 (it was 0, the strip black),
+/// with the JIT and without.
+#[test]
+fn sqrt_of_zero_as_mesa_computes_it() {
+    let prog = [
+        mov(waddr::SFU_RECIPSQRT, A).ra(1), nop(), nop(),
+        nop().mul(op::FMUL, waddr::R1, R4, R4),
+        nop().mul(op::FMUL, waddr::R1, A, R1).ra(1),
+        nop().mul(op::FMUL, waddr::R1, B, R1).rb(2),       // 0.5 x r1
+        nop().add(op::FSUB, waddr::R1, B, R1).rb(3),       // 1.5 - r1
+        nop().mul(op::FMUL, waddr::R2, R4, R1),            // rsq(x), refined
+        mov(waddr::SFU_RECIP, R2), nop(), nop(),
+        nop().mul(op::FMUL, waddr::R1, R2, R4),
+        nop().add(op::FSUB, waddr::R1, B, R1).rb(4),       // 2 - r1
+        nop().mul(op::FMUL, waddr::R3, R4, R1),            // r3 = sqrt(x)
+        mov(5, R3),                                        // ra5 = sqrt(x)
+        nop().add(op::FSUB, waddr::R1, B, R3).rb(6),       // 8.5 - sqrt(x)
+        nop().add(op::FMAX, waddr::R1, R1, B).small(0),    // clamped to [0, 1]
+        nop().add(op::FMIN, 7, R1, B).small(32),
+    ];
+    let xs = [0.0f32, 4.0, 100.0, 72.25, 64.0, 1.0, 0.25, 0.0, 9.0, 16.0, 0.0, 49.0, 81.0, 0.0, 2.0, 1e-30];
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    for jit in [false, true] {
+        crate::jit::set_enabled(jit);
+        let q = run(&prog, &[], |q| {
+            q.ra[1] = lanes(|i| fl(xs[i]));
+            q.rb[2] = [fl(0.5); 16];
+            q.rb[3] = [fl(1.5); 16];
+            q.rb[4] = [fl(2.0); 16];
+            q.rb[6] = [fl(8.5); 16];
+        });
+        for i in 0..16 {
+            let x = if xs[i] < 1e-20 { 0.0 } else { xs[i] };
+            let (len, cov) = (f32::from_bits(q.ra[5][i]), f32::from_bits(q.ra[7][i]));
+            assert!((len - x.sqrt()).abs() <= 1e-5 * x.sqrt().max(1.0), "jit {jit} lane {i}: sqrt({x}) = {len}");
+            assert!((cov - (8.5 - x.sqrt()).clamp(0.0, 1.0)).abs() < 1e-5, "jit {jit} lane {i}: coverage {cov}");
+        }
+    }
+    crate::jit::set_enabled(true);
+}
+
 #[test]
 fn v8muld_rounds_like_division() {
     for a in 0..=255u32 { for b in [0u32, 1, 2, 127, 128, 254, 255] {
