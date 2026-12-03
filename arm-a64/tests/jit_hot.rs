@@ -33,7 +33,7 @@ fn run(mut ram: FlatRam, hot: u32, sets: Option<usize>) -> Cpu {
     let mut cpu = Cpu::new();
     cpu.brk_to_host = true;
     cpu.ram = ram.mem.as_mut_ptr();
-    cpu.ram_len = RAM as u64;
+    cpu.ram_len = ram.mem.len() as u64;
     cpu.el = 1;
     cpu.pc = LOAD;
     cpu.jit = jit::Jit::with(64 << 20, hot);
@@ -117,7 +117,8 @@ fn colliding(n: usize) -> Vec<u64> {
 }
 
 /// Blocks that share a set of the full table (more of them than a set has entries) and run in
-/// turn all get compiled; also in a table of one set, at the browser's threshold too.
+/// turn all get compiled; also in a table of one set, at the browser's threshold too, and 16
+/// of them in one set (about the most an aging period of 16.5 newcomers on average allows).
 #[test]
 fn colliding_blocks_all_get_compiled() {
     if !available() { return; }
@@ -127,21 +128,22 @@ fn colliding_blocks_all_get_compiled() {
         // the one-off entry block is not compiled
         assert!(!jit_of(&cpu).has_block(LOAD));
     }
-    let pcs: Vec<u64> = (0..5).map(|i| 0x10_0000 + i * 0x1000).collect();
-    for (n, hot) in [(2, 8), (3, 8), (5, 8), (3, 1024)] {
-        let cpu = check_ring(&pcs[..n], 20_000, hot, Some(1), None, 90);
+    let pcs: Vec<u64> = (0..16).map(|i| 0x10_0000 + i * 0x1000).collect();
+    for (n, hot, share) in [(2, 8, 90), (3, 8, 90), (5, 8, 90), (3, 1024, 90), (16, 8, 50)] {
+        let cpu = check_ring(&pcs[..n], 20_000, hot, Some(1), None, share);
         assert!(!jit_of(&cpu).has_block(LOAD));
     }
 }
 
 /// A block that ran `c` times (fewer than `hot`) and stopped holds the entry ahead in its set;
-/// two blocks that then collide with it and run in turn still get compiled, within about
-/// `hot + 8 × c` runs (each of their runs is a newcomer to the set, and every 16th lowers the
-/// stale count by one). In the full table, at hot 8 and at the browser's 1024.
+/// two blocks that then collide with it and run in turn still get compiled, within
+/// `hot + 12 × c` runs (each of their runs is a newcomer to the set, and an aging step every 9
+/// to 24 newcomers lowers the stale count by one). In the full table, at hot 8 and at the
+/// browser's 1024.
 #[test]
 fn a_block_that_stopped_running_does_not_hold_its_set() {
     if !available() { return; }
-    for (hot, c, within) in [(8u32, 2u16, 30u16), (8, 7, 100), (1024, 100, 2_000), (1024, 1023, 10_000)] {
+    for (hot, c, within) in [(8u32, 2u16, 32u16), (8, 7, 92), (1024, 100, 2_224), (1024, 1023, 13_300)] {
         let v = colliding(3);
         check_ring(&v[1..], within, hot, None, Some((v[0], c)), 0);
     }
@@ -255,5 +257,56 @@ fn one_off_code_is_not_compiled() {
         let missing = (0..warm).filter(|i| !j.has_block(0x10_0000 + i * 16)).count();
         assert_eq!(missing, 0, "warm {warm}, cold {cold}, hot {hot}: {missing} warm blocks not compiled");
         assert!(j.compiled <= warm + 2, "warm {warm}, cold {cold}, hot {hot}: {} compiled", j.compiled);
+    }
+}
+
+/// movk xd, #(imm << 16 * hw)
+fn movk(rd: u32, imm: u16, hw: u32) -> u32 { 0xf280_0000 | hw << 21 | (imm as u32) << 5 | rd }
+
+/// Block A runs `runs` times; each run comes with three one-off blocks (U: `x7 = V; b A`,
+/// V: `b W`, W: `b` the next U), and `phase` one-off blocks come first: all in A's hot-counter
+/// set (`sets` None: the full table, with RAM enough for that many blocks in one set). Whether
+/// A was compiled.
+fn a_with_periodic_one_offs(hot: u32, sets: Option<usize>, runs: usize, phase: usize) -> bool {
+    let ram_len = if sets.is_none() { 192 << 20 } else { RAM };
+    let a = 0x10_0000u64;
+    let mut probe = jit::Jit::with(1 << 20, hot).unwrap();
+    if let Some(n) = sets { probe.set_hot_sets(n); }
+    let s = probe.hot_set_of(a);
+    let need = phase + 3 * runs;
+    let mut pos = Vec::with_capacity(need);
+    let mut pc = 0x20_0000u64;
+    while pos.len() < need {
+        assert!(pc + 16 < ram_len as u64, "RAM too small for {need} blocks in one set");
+        if probe.hot_set_of(pc) == s { pos.push(pc); pc += 16; } else { pc += 4; }
+    }
+    let mut ram = FlatRam::new(0, ram_len);
+    put(&mut ram, a, ADD_X4_1);
+    put(&mut ram, a + 4, 0xd61f_00e0); // br x7
+    put(&mut ram, LOAD, b(LOAD, pos[0]));
+    for p in 0..phase { put(&mut ram, pos[p], b(pos[p], pos[p + 1])); }
+    for r in 0..runs {
+        let (u, v, w) = (pos[phase + 3 * r], pos[phase + 3 * r + 1], pos[phase + 3 * r + 2]);
+        put(&mut ram, u, movz(7, v as u16, 0));
+        put(&mut ram, u + 4, movk(7, (v >> 16) as u16, 1));
+        put(&mut ram, u + 8, b(u + 8, a));
+        put(&mut ram, v, b(v, w));
+        put(&mut ram, w, if r + 1 < runs { b(w, pos[phase + 3 * r + 3]) } else { BRK0 });
+    }
+    let cpu = run(ram, hot, sets);
+    assert_eq!(cpu.x[4], runs as u64);
+    jit_of(&cpu).has_block(a)
+}
+
+/// A block that runs every time, with the same number of one-off blocks in its set between its
+/// runs (a periodic stream of newcomers), is compiled whatever the stream's phase. (With an
+/// aging step every 16th newcomer exactly, it never got into the entry that stays in 11 of 16
+/// phases: the step always fell just before a one-off block.)
+#[test]
+fn a_periodic_stream_of_one_off_code_does_not_keep_a_block_out() {
+    if !available() { return; }
+    for (hot, sets, runs) in [(8u32, None, 250usize), (64, None, 300), (1024, Some(1), 4_000)] {
+        let stuck: Vec<usize> = (0..16).filter(|&phase| !a_with_periodic_one_offs(hot, sets, runs, phase)).collect();
+        assert!(stuck.is_empty(), "hot {hot}, sets {sets:?}: A not compiled after {runs} runs in phases {stuck:?}");
     }
 }

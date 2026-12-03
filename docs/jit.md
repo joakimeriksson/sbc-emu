@@ -38,27 +38,41 @@ runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
 browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back ends (AArch64,
 x86-64, WebAssembly). The counts live in a fixed table of 32,768 sets of two entries, indexed by
-a multiplicative hash of the virtual PC; each entry holds one block and its own count. A block
-that is not in its set starts at 1 in a free or compiled block's entry, else in the entry with
-the lower count (the first on a tie), so code that runs once never gets a count it did not
-earn. The entry ahead stays while newcomers take turns in the other one, and every 16th
-newcomer to a set lowers the count of the entry that stays by one. A block that keeps running
-still climbs as long as fewer than 16 newcomers come between its runs; a block that stopped
-at count `c` gives its entry up after `16 × c` newcomers. So blocks that share a set and run
-in turn are compiled one after another: two of them after `hot` runs each if the other entry
-is free or holds a compiled block, and after about `hot + 8 × c` runs if a block that stopped
-at count `c` holds it (at most about 70 runs at `hot` = 8, and 9,200 at 1024). Nothing is aged
-by time, so the threshold does not depend on how much other code runs. The limit is the
-number of evenly used blocks per set: loops over up to about 400,000 evenly used blocks at
-contiguous addresses are compiled (fewer than 16 per set), at scattered addresses part of
-them from about 300,000; at 600,000 almost none are. (The direct-mapped table before it
-compiled contiguous working sets of up to 65,536 blocks, and above that only the blocks alone
-in their slot.) The old table reset a count on every collision: two busybox functions 0x40004
+a multiplicative hash of the virtual PC; each entry holds one block and its own count, which
+stops at `hot`. A block that is not in its set starts at 1 in a free or compiled block's entry,
+else in the entry with the lower count (the first on a tie), so code that runs once never gets
+a count it did not earn. The entry ahead stays while newcomers take turns in the other one. An
+aging step lowers the entry that stays by one every 9 to 24 newcomers to the set (16.5 on
+average; where each step falls is pseudo-random, so it cannot fall into step with a periodic
+stream of newcomers). What this guarantees:
+
+- a block that stopped running at count `c` gives its entry up after `c` aging steps (16.5 ×
+  `c` newcomers on average, at most 24 × `c`). Two blocks that then run in turn in that set are
+  compiled after about `hot + 8c` runs each, at most `hot + 12c`: for the largest `c`, about 64
+  runs at `hot` = 8 (at most 92) and 9,400 at 1024 (at most 13,300). If the other entry is free
+  or holds a compiled block, they are compiled after `hot` runs;
+- a block that keeps running gets the entry that stays when it is the first newcomer after an
+  aging step, and then climbs as long as fewer newcomers than an aging period (16.5 on
+  average) come between its runs. With newcomers arriving at random this takes a few times
+  `hot` runs (median 57 runs at `hot` = 8 with 14 one-off blocks per run); a stream in step
+  with the block's runs cannot keep it out for good either, because the steps fall at random
+  places in it;
+- nothing is aged by time or by other sets' traffic, so the threshold does not depend on how
+  much other code runs.
+
+The limit is the number of evenly used uncompiled blocks per set: a rotation of up to 17 blocks
+in one set is compiled (18 slowly), 20 or more are not. Loops over up to about 400,000 evenly used blocks at
+contiguous addresses are compiled (at most 15 per set); at 500,000, 60% of them. At scattered
+addresses some sets hold 17 or more blocks from about 200,000 blocks on (a simulation compiled
+199,596 of 200,000, 286,098 of 300,000 and 304,564 of 400,000). The direct-mapped table before
+it compiled contiguous working sets of up to 65,536 blocks, and above that only the blocks
+alone in their slot. It reset a count on every collision: two busybox functions 0x40004
 apart, run in turn by a shell loop, then reset each other for good and stayed in the
-interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks, a block that stopped running
-(at hot 8 and 1024, in the full table), a compiled block's entry, recompiling an invalidated
-block at once, working sets of up to 150,000 evenly used blocks and one-off code next to a
-loop.
+interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks (up to 16 in one set), a block
+that stopped running (at hot 8 and 1024, in the full table), a compiled block's entry,
+recompiling an invalidated block at once, working sets of up to 150,000 evenly used blocks,
+one-off code next to a loop, and a block with a periodic stream of one-off blocks in its set
+in every phase.
 
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
 with `--no-display`; single runs, some next to other jobs, so ±10%):
@@ -162,8 +176,9 @@ CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditio
 branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
 barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one
 instruction. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)),
-with `hot` = 1024: a block is compiled after 1,024 runs, or after up to about 9,200 when it
-and another block that runs in turn with it share their set with a block that stopped running.
+with `hot` = 1024: a block is compiled after 1,024 runs, or after about 9,400 (at most 13,300)
+when it and another block that runs in turn with it share their set with a block that stopped
+running.
 
 On by default (`pi4.html?jit=0` or `gpu.html?jit=0` turns it off). Raspberry Pi OS cold boot to `login:` in the
 browser build (`tools/wasm-smoke-sd.mjs`, Node 26, M5, runs alone):
