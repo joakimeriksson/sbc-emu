@@ -4,6 +4,30 @@
 // sha256 09ad29f5848846d5a2691356696fbde477559a43c624cc26bf9ef3347935c47d
 // Each table: the result and the flags (bit 0 Z, 1 N, 2 C) for every pair of OPERANDS, the
 // first operand in the outer loop; one-operand operations have one entry per operand.
+//
+// VC4C (https://github.com/doe300/VC4C), LICENSE at commit 60c45367:
+//
+// MIT License
+//
+// Copyright (c) 2017
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 
 pub const OPERANDS: [u32; 15] = [0x80000000, 0x7fffffff, 0x0, 0xffffffff, 0x1, 0x70000000, 0x90000000, 0x7fff, 0x8000, 0x7f, 0x80, 0x3f800000, 0xbf800000, 0x40000000, 0xf0000000];
 

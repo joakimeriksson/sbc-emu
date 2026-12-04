@@ -52,9 +52,10 @@ fn flags(f: u8) -> String {
 /// Every add-pipe operation on VC4C's measured operands: our flags are the hardware's wherever
 /// our result is. Results are the hardware's too, except where the model is known to differ
 /// (counted, so that a change shows): `fadd`, `fsub` and `itof` round to nearest (the hardware
-/// truncates: one step nearer zero), `fadd` and `fsub` keep -0 (the hardware gives +0) and
-/// follow IEEE with NaN operands (the hardware gives an infinity), and `ftoi` saturates out of
-/// range (the hardware gives 0 there, or INT_MIN).
+/// truncates: one step nearer zero) and `fadd` and `fsub` keep -0 (the hardware gives +0), with
+/// the hardware's flags all the same; `fadd` and `fsub` follow IEEE with NaN operands (the
+/// hardware gives an infinity) and `ftoi` saturates out of range (the hardware gives 0), with
+/// other flags.
 #[test]
 fn flags_match_the_hardware_table() {
     let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,46 +65,59 @@ fn flags_match_the_hardware_table() {
         let (a, b): (Vec<u32>, Vec<u32>) = if res.len() == 15 { (OPERANDS.to_vec(), vec![0; 15]) } else { pairs(&OPERANDS) };
         for jit in [false, true] {
             let got = run_op(o, &a, &b, jit);
-            // NaN operand, -0, rounding, ftoi out of range
-            let mut n = [0; 4];
+            // results that differ: with a NaN operand (and of those, how many flags differ too),
+            // -0, rounding, ftoi out of range (flags differing)
+            let mut n = [0; 6];
             for k in 0..res.len() {
                 let (r, f) = got[k];
                 let ctx = format!("jit {jit}: {:#x} {name} {:#x} = {r:#x}", a[k], b[k]);
+                let (want, same_flags) = (fl[k] - b'0', f == fl[k] - b'0');
                 if r == res[k] {
-                    assert_eq!(flags(f), flags(fl[k] - b'0'), "{ctx}: flags");
+                    assert_eq!(flags(f), flags(want), "{ctx}: flags");
                     continue;
                 }
                 let (x, y) = (f32::from_bits(a[k]), f32::from_bits(b[k]));
                 let float = o == op::FADD || o == op::FSUB;
                 if float && (x.is_nan() || y.is_nan()) {
                     n[0] += 1;
+                    n[1] += !same_flags as usize;
                 } else if float && r == 0x8000_0000 && res[k] == 0 {
-                    n[1] += 1;
-                } else if (float || o == op::ITOF) && r >> 31 == res[k] >> 31 && (r & 0x7fff_ffff) - 1 == res[k] & 0x7fff_ffff {
+                    // the hardware's +0 and our -0 set the same flags
+                    assert_eq!(flags(f), flags(want), "{ctx}, the hardware's +0: flags");
                     n[2] += 1;
-                } else if o == op::FTOI && !(x.abs() < 2147483648.0) {
+                } else if (float || o == op::ITOF) && r >> 31 == res[k] >> 31 && (r & 0x7fff_ffff).wrapping_sub(1) == res[k] & 0x7fff_ffff {
+                    // rounded the other way: the same sign and the same flags
+                    assert_eq!(flags(f), flags(want), "{ctx}, the hardware's {:#x}: flags", res[k]);
                     n[3] += 1;
+                } else if o == op::FTOI && !(x.abs() < 2147483648.0) {
+                    n[4] += 1;
+                    n[5] += !same_flags as usize;
                 } else {
                     panic!("{ctx}, the hardware's {:#x}", res[k]);
                 }
             }
-            if n != [0; 4] {
+            if n != [0; 6] {
                 differ.push((name, jit, n));
             }
         }
     }
-    // (by NaN operand, -0, rounding, ftoi out of range)
-    let known = [("fadd", [56, 1, 12, 0]), ("fsub", [56, 6, 10, 0]), ("ftoi", [0, 0, 0, 2]), ("itof", [0, 0, 1, 0])];
+    // (NaN operand, of those with other flags, -0, rounding, ftoi out of range, of those with
+    // other flags): with a NaN operand the hardware gives an infinity (C or N set), ours a NaN
+    // (no flags); out of range the hardware's ftoi gives 0 (Z), ours INT_MAX (none) or INT_MIN (N)
+    let known = [("fadd", [56, 56, 1, 12, 0, 0]), ("fsub", [56, 56, 6, 10, 0, 0]), ("ftoi", [0, 0, 0, 0, 2, 2]), ("itof", [0, 0, 0, 1, 0, 0])];
     let known: Vec<_> = known.iter().flat_map(|&(name, n)| [(name, false, n), (name, true, n)]).collect();
     assert_eq!(differ, known);
 }
 
-// ---- VC4C's emulator (OpCodes.cpp, calcLiteral), translated: (result, carry)
+// ---- VC4C's emulator, translated closely from its src/asm/OpCodes.cpp at commit 60c45367
+// (`calcLiteral`, `checkMinMaxCarry`, `setFlags`; MIT licence, the notice in vc4c_hw.rs):
+// (result, carry)
 
 fn std_min(a: u32, b: u32) -> u32 { if f32::from_bits(b) < f32::from_bits(a) { b } else { a } }
 fn std_max(a: u32, b: u32) -> u32 { if f32::from_bits(a) < f32::from_bits(b) { b } else { a } }
 fn abs(a: u32) -> u32 { f32::from_bits(a).abs().to_bits() }
 
+/// VC4C's `checkMinMaxCarry` (OpCodes.cpp), translated closely; MIT licence, notice in vc4c_hw.rs.
 fn check_min_max_carry(a: u32, b: u32) -> bool {
     let (x, y) = (f32::from_bits(a), f32::from_bits(b));
     if x.is_nan() && y.is_nan() {
@@ -118,6 +132,8 @@ fn check_min_max_carry(a: u32, b: u32) -> bool {
     x > y
 }
 
+/// VC4C's `calcLiteral` (OpCodes.cpp) for these operations, translated closely; MIT licence,
+/// notice in vc4c_hw.rs.
 fn vc4c(o: u8, a: u32, b: u32) -> (u32, bool) {
     let (x, y) = (f32::from_bits(a), f32::from_bits(b));
     let cmc = check_min_max_carry;

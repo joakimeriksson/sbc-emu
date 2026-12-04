@@ -297,9 +297,10 @@ pub fn fmaxabs(a: u32, b: u32) -> u32 {
 /// Add-pipe operations whose flags come from the result as a float (flushed: Z for either
 /// zero, N below zero, C above zero). The rest set Z when every bit is zero, N from bit 31 and
 /// C as [`add_carry`] says: so a `fmin` result of -0 sets N, not Z, and a denormal neither.
-/// Both rules match the flags of VC4C's table measured on a Pi (`test/opcode_test.h`) for every
-/// add operation there; `fadd` and `fsub` give +0 for -0 there, which the float rule gives the
-/// flags of.
+/// Both rules give the flags of VC4C's table measured on a Pi (`test/opcode_test.h`) for every
+/// entry whose result the model gives too, and where `fadd`, `fsub` and `itof` differ from it
+/// only by rounding or by -0 for the hardware's +0 (the float rule gives +0's flags); not where
+/// `fadd`/`fsub` have a NaN operand or `ftoi` is out of range (`tests/flags.rs` counts those).
 #[inline]
 pub fn add_flags_float(o: u8) -> bool { matches!(o, op::FADD | op::FSUB | op::ITOF) }
 
