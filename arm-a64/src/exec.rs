@@ -117,6 +117,12 @@ fn shift_reg(sf: bool, v: u64, ty: u32, amt: u32) -> u64 {
     )
 }
 
+/// Does a cache maintenance instruction by VA report fault status `fsc` (a Data Abort, ISS.CM
+/// = 1)? Translation, access flag and external aborts on the walk do, as on the hardware. A
+/// permission fault does not: `IC IVAU` may use any mapping (an execute-only one too), and
+/// Linux, finding the page present, would run the instruction again forever.
+pub(crate) fn cmo_fault_aborts(fsc: u32) -> bool { fsc & 0x3c != 0x0c }
+
 fn extend_reg(v: u64, option: u32, shift: u32) -> u64 {
     let e = match option {
         0 => v & 0xff,
@@ -172,12 +178,12 @@ impl Cpu {
         self.sync_exception(ec, fsc | 1 << 8 | 1 << 6, self.pc, Some(va))
     }
 
-    /// The physical address `IC IVAU` invalidates: the translation of `va` without its
-    /// permission check. Any access the page allows is enough (an execute-only alias of a JIT's
-    /// code page, which a read at EL0 would refuse), and invalidating a page the caller could
-    /// not access is harmless. In the EL1&0 regime a valid descriptor always grants EL1 reads,
-    /// so the translation runs as one at EL1 (through the main TLB; the micro-TLBs are not
-    /// involved). Err: the walk's fault (translation, access flag, external abort).
+    /// The physical address `IC IVAU` invalidates: the translation of `va` without a
+    /// permission check (`translate_any`, through the main TLB; the micro-TLBs are not
+    /// involved). Any access the page allows is enough (an execute-only alias of a JIT's code
+    /// page, which a read at EL0 would refuse), and invalidating a page the caller could not
+    /// access is harmless. Err: the walk's fault (translation, access flag, external abort),
+    /// never a permission fault, whatever a future model of PAN or the like refuses.
     ///
     /// The top byte of an EL1&0 address is ignored where TCR_EL1.TBI0/TBI1 says so, as the
     /// hardware does (Linux sets TBI0: tagged user pointers). The general walk does not model
@@ -189,10 +195,7 @@ impl Cpu {
         let va = if el <= 1 && self.sys.tcr[1] >> (37 + upper as u32) & 1 != 0 {
             if upper { va | 0xff00_0000_0000_0000 } else { va & 0x00ff_ffff_ffff_ffff }
         } else { va };
-        if el == 0 { self.el = 1; }
-        let r = self.translate(bus, va, Access::Read);
-        self.el = el;
-        r
+        self.translate_any(bus, va)
     }
 
     fn pa(&mut self, bus: &mut dyn Bus, va: u64, acc: Access) -> Result<u64, Trap> {
@@ -774,6 +777,12 @@ impl Cpu {
                 if !self.sysreg_accessible(op1) {
                     return Err(self.sync_exception(Exc::SYSREG, 0, self.pc, None));
                 }
+                // SCTLR_EL1.UCT = 0: EL0's CTR_EL0 reads trap to EL1 (Linux sets UCT, or emulates
+                // the register when it clears it)
+                if l && self.el == 0 && key == crate::sysreg::CTR_EL0 && self.sctlr[1] & (1 << 15) == 0 {
+                    let iss = op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1 | 1;
+                    return Err(self.sync_exception(Exc::SYSREG, iss, self.pc, None));
+                }
                 // Ask the board first; it alone owns the register encoding table.
                 if self.profile.gic_sysregs {
                     let handled = if l {
@@ -826,15 +835,20 @@ impl Cpu {
         }
         match crn {
             7 => {
+                // DC CVAP (CRm 12) and DC CVADP (13) need FEAT_DPB and FEAT_DPB2, which no
+                // board's core has (ID_AA64ISAR1_EL1.DPB reads 0): UNDEFINED at every EL
+                if op1 == 3 && op2 == 1 && matches!(crm, 12 | 13) {
+                    return Err(self.undefined());
+                }
                 if self.el == 0 {
                     // EL0 may use only the op1 = 3 forms (IC IVAU, DC ZVA, DC CVAU, ...); the rest
                     // (IC IALLU[IS], AT, DC by set/way) are UNDEFINED, before any side effect
                     if op1 != 3 {
                         return Err(self.undefined());
                     }
-                    // SCTLR_EL1.UCI = 0: IC IVAU and DC CVAU, CVAC, CVAP, CVADP, CIVAC trap to
-                    // EL1 (before any fault their address would give). Linux sets UCI.
-                    if op2 == 1 && matches!(crm, 5 | 10..=14) && self.sctlr[1] & (1 << 26) == 0 {
+                    // SCTLR_EL1.UCI = 0: IC IVAU and DC CVAU, CVAC, CIVAC trap to EL1 (before
+                    // any fault their address would give). Linux sets UCI.
+                    if op2 == 1 && matches!(crm, 5 | 10 | 11 | 14) && self.sctlr[1] & (1 << 26) == 0 {
                         let iss = 1 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1;
                         return Err(self.sync_exception(Exc::SYSREG, iss, self.pc, None));
                     }
@@ -877,14 +891,19 @@ impl Cpu {
                         // user-space JIT that cleans a region it has not touched yet does that
                         // one page at a time; dropping everything there cost ~9,000 JIT flushes
                         // in one JetPack 6 boot.
-                        Err(fsc) if self.el == 0 => return Err(self.cmo_abort(va, fsc)),
+                        Err(fsc) if self.el == 0 && cmo_fault_aborts(fsc) => return Err(self.cmo_abort(va, fsc)),
                         // EL1 and up (rare): drop everything. A no-op would not do: the page
                         // the address gets mapped to later may hold code compiled before it
-                        // was rewritten through another mapping.
+                        // was rewritten through another mapping. (`ic_translate` gives no
+                        // permission fault; were there one, this would be its way too.)
                         Err(_) => u64::MAX,
                     };
-                    // nothing was ever compiled from this page, on any core: nothing to drop
-                    if page != u64::MAX && !self.code_page_used(page) { return Ok(()); }
+                    // no core holds code compiled from this page: nothing to drop
+                    if page != u64::MAX && !self.code_page_used(page) {
+                        if let Some(j) = self.jit.as_mut() { j.ivau_skips += 1; }
+                        return Ok(());
+                    }
+                    if let Some(j) = self.jit.as_mut() { j.ivau_bcasts += 1; }
                     self.jit_invalidate(page);
                     self.ic_bcast = Some(match self.ic_bcast { Some(p) if p != page => u64::MAX, _ => page });
                 }
@@ -1508,4 +1527,16 @@ pub(crate) fn crc32(crc: u32, data: u64, bits: u32, poly: u32) -> u32 {
         d >>= 8;
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cmo_faults_except_permission_abort() {
+        use super::cmo_fault_aborts;
+        // translation (levels 0-3), access flag (1-3), external abort on the walk (0-3)
+        for fsc in (0x04..=0x07).chain(0x09..=0x0b).chain(0x14..=0x17) { assert!(cmo_fault_aborts(fsc), "{fsc:#x}"); }
+        // permission (levels 0-3): never a Data Abort from IC IVAU
+        for fsc in 0x0c..=0x0f { assert!(!cmo_fault_aborts(fsc), "{fsc:#x}"); }
+    }
 }

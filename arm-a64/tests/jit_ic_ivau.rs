@@ -5,6 +5,10 @@
 //! map it and run the instruction again. A tagged address (TCR_EL1.TBI0) names the same page;
 //! SCTLR_EL1.UCI = 0 traps EL0's cache maintenance before anything else; EL0's undefined forms
 //! (IC IALLU, AT) have no side effect; other cores learn of the page through `ic_bcast`.
+//! A page no core holds code from any more is not broadcast again (`code_pages` lanes), and
+//! the count of blocks compiled since the last flush, live or dropped, is what the browser's
+//! function-table bound limits (`Jit::max_blocks`). DC CVAP/CVADP are UNDEFINED (no FEAT_DPB);
+//! SCTLR_EL1.UCT = 0 traps EL0's CTR_EL0 reads.
 mod common;
 use arm_a64::{jit, Cpu};
 use common::{assemble, LOAD};
@@ -26,7 +30,7 @@ fn w64(ram: &mut FlatRam, pa: usize, v: u64) { ram.mem[pa..pa + 8].copy_from_sli
 /// user pages 0x84000..0x87fff (read-only and executable at EL0). L2[1] -> L3 0x103000: VA
 /// 0x200000 = PA 0x85000 writable at EL0, never executable; VA 0x201000 = PA 0x85000
 /// execute-only at EL0 (no EL0 read); VA 0x202000 not mapped (the fault handler maps it as
-/// execute-only to PA 0x85000).
+/// execute-only to PA 0x85000); VA 0x204000 = PA 0x85000 for EL1 only, never executable.
 fn tables(ram: &mut FlatRam) {
     w64(ram, 0x100000, 0x101000 | 3);
     w64(ram, 0x101000, 0x102000 | 3);
@@ -37,6 +41,7 @@ fn tables(ram: &mut FlatRam) {
     }
     w64(ram, 0x103000, 0x85000 | PAGE | AP_EL0_RW | PXN | UXN);
     w64(ram, 0x103008, 0x85000 | PAGE | PXN);
+    w64(ram, 0x103020, 0x85000 | PAGE | PXN | UXN);
 }
 
 /// `ic ivau` on `ivau`, with UCI set.
@@ -48,7 +53,12 @@ fn program(ivau: u64) -> String { program_with(ivau, "ic ivau, x11", true) }
 /// past the instruction. After rewriting `f` (and DC CVAU on it) the user program puts `ivau`
 /// in x11 and runs `maint`.
 fn program_with(ivau: u64, maint: &str, uci: bool) -> String {
-    let uci = if uci { "orr x0, x0, #(1 << 26)" } else { "bic x0, x0, #(1 << 26)" };
+    program_sctlr(ivau, maint, if uci { "orr x0, x0, #(1 << 26)" } else { "bic x0, x0, #(1 << 26)" })
+}
+
+/// `program_with`, with `sctlr` (instructions on x0 = SCTLR_EL1) in place of the UCI choice.
+fn program_sctlr(ivau: u64, maint: &str, sctlr: &str) -> String {
+    let uci = sctlr;
     format!("
         ldr x0, =0xff
         msr mair_el1, x0
@@ -274,4 +284,194 @@ fn ic_ivau_on_an_unmapped_address_at_el1_drops_everything() {
         assert_eq!(marks.len(), 2);
         assert_eq!(marks[1].1 - marks[0].1, 1, "one full flush: {marks:?}");
     }
+}
+
+#[test]
+fn ic_ivau_at_el0_through_an_el1_only_alias() {
+    // EL0 cannot access VA 0x204000 at all; IC IVAU names its page anyway, without a fault
+    // (the architecture leaves a Permission fault here IMPLEMENTATION DEFINED; a fault would
+    // make Linux, which finds the page present, run the instruction again forever)
+    check_rewritten(&program(0x204040), 0);
+}
+
+#[test]
+fn dc_cvap_and_cvadp_are_undefined() {
+    // no FEAT_DPB/DPB2 (ID_AA64ISAR1_EL1.DPB = 0): UNDEFINED at EL0, before the UCI trap and
+    // also with UCI set (EC 0, IL; without UCI the DC CVAU before them traps too)
+    let maint = "sys #3, c7, c12, #1, x11\n sys #3, c7, c13, #1, x11";
+    for uci in [false, true] {
+        let prog = program_with(0x200040, maint, uci);
+        for jit in [false, true] {
+            let (c, _) = run(&prog, jit);
+            assert_eq!((c.x[27], c.x[25]), (2 + !uci as u64, 1 << 25), "uci {uci} jit {jit}");
+        }
+    }
+    // and at EL1
+    let r = common::run_at("
+        ldr x0, =0x90000
+        msr vbar_el1, x0
+        mov x11, #0x1000
+        sys #3, c7, c12, #1, x11
+        sys #3, c7, c13, #1, x11
+        brk #0
+        .ltorg
+        .org 0x10000 + 0x200
+        mrs x1, esr_el1
+        add x2, x2, #1
+        mrs x0, elr_el1
+        add x0, x0, #4
+        msr elr_el1, x0
+        eret", 1);
+    assert_eq!(r.trap, Trap::Brk(0));
+    assert_eq!((r.x(1), r.x(2)), (1 << 25, 2));
+}
+
+#[test]
+fn ctr_el0_at_el0_traps_without_uct() {
+    let maint = "mrs x12, ctr_el0";
+    // UCT = 0: EC 0x18, ISS Op0 3, Op2 1, Op1 3, CRn 0, Rt 12, CRm 0, a read
+    let iss = (3 << 20) | (1 << 17) | (3 << 14) | (12 << 5) | 1;
+    let prog = program_sctlr(0x200040, maint, "orr x0, x0, #(1 << 26)\n bic x0, x0, #(1 << 15)");
+    for jit in [false, true] {
+        let (c, _) = run(&prog, jit);
+        assert_eq!((c.x[27], c.x[25], c.x[12]), (1, (0x18 << 26) | (1 << 25) | iss, 0), "jit {jit}");
+    }
+    let prog = program_sctlr(0x200040, maint, "orr x0, x0, #(1 << 26)\n orr x0, x0, #(1 << 15)");
+    for jit in [false, true] {
+        let (c, _) = run(&prog, jit);
+        assert_eq!((c.x[27], c.x[12]), (0, 0x8444_c004), "jit {jit}");
+    }
+}
+
+/// A core of a two-core machine in the tests below: EL1, MMU off, its own JIT (as when the
+/// cores run on their own threads), the machine's shared `code_pages`.
+fn core(ram: &mut FlatRam, map: &std::sync::Arc<[std::sync::atomic::AtomicU64]>, pc: u64) -> Cpu {
+    let mut cpu = Cpu::new();
+    cpu.brk_to_host = true;
+    cpu.ram = ram.mem.as_mut_ptr();
+    cpu.ram_len = RAM as u64;
+    cpu.el = 1;
+    cpu.pc = pc;
+    cpu.sp = [0x7f_0000; 4];
+    cpu.code_pages = Some(map.clone());
+    cpu.jit = jit::Jit::with(4 << 20, 1);
+    cpu.chain_until = arm_a64::UNBOUNDED;
+    cpu
+}
+
+/// Run `cpu` to its next `brk`, and past it; returns the immediate.
+fn to_brk(cpu: &mut Cpu, ram: &mut FlatRam) -> u16 {
+    for _ in 0..1_000_000 {
+        match cpu.step(ram) {
+            Ok(()) => {}
+            Err(Trap::Brk(n)) => { cpu.pc += 4; return n; }
+            Err(t) => panic!("{t:?} at pc {:#x}", cpu.pc),
+        }
+    }
+    panic!("no brk, pc {:#x}", cpu.pc)
+}
+
+#[test]
+fn ic_ivau_broadcasts_a_page_only_while_some_core_holds_code_from_it() {
+    // core 0 runs f (page 0x85) and invalidates the page line by line, then twice more; core 1
+    // ran f before. Each core clears its own lane of the page when it drops its code there.
+    let prog = "
+        mov x20, #4
+    1:  bl f
+        subs x20, x20, #1
+        b.ne 1b
+        ldr x11, =0x85000
+        mov x12, #64
+    2:  ic ivau, x11
+        add x11, x11, #64
+        subs x12, x12, #1
+        b.ne 2b
+        dsb ish
+        isb
+        brk #1
+        ldr x11, =0x85000
+        ic ivau, x11
+        dsb ish
+        isb
+        brk #2
+        ic ivau, x11
+        dsb ish
+        isb
+        brk #3
+        brk #0
+        .ltorg
+        .org 0x3000
+        bl f
+        brk #0
+        .org 0x5000
+    f:  add x5, x5, #1
+        ret";
+    let mut ram = FlatRam::new(0, RAM);
+    ram.load(LOAD, &assemble(prog)).unwrap();
+    let map = Cpu::code_page_map(RAM as u64);
+    let mut c1 = core(&mut ram, &map, LOAD + 0x3000);
+    if c1.jit.is_none() { return; } // hosts without a JIT: nothing is compiled
+    assert_eq!(to_brk(&mut c1, &mut ram), 0);
+    let mut c0 = core(&mut ram, &map, LOAD);
+    let stats = |c: &Cpu| { let j = c.jit.as_ref().unwrap(); (j.ivau_bcasts, j.ivau_skips) };
+    // the first of the 64 drops core 0's code and goes to core 1, whose lane is still set; so
+    // do the other 63 (core 1 has not applied the broadcast yet)
+    assert_eq!(to_brk(&mut c0, &mut ram), 1);
+    assert_eq!(c0.ic_bcast, Some(F_PAGE));
+    assert_eq!(stats(&c0), (64, 0));
+    assert_eq!(c0.x[5], 4);
+    assert!(!c0.jit.as_ref().unwrap().has_block(LOAD + 0x5000), "f dropped");
+    // core 1 applies it (as the boards do): its code goes, and its lane
+    c1.jit_invalidate(c0.ic_bcast.take().unwrap());
+    assert!(!c1.jit.as_ref().unwrap().has_block(LOAD + 0x5000));
+    // no core holds code from the page now: nothing to drop, nothing for the others
+    assert_eq!(to_brk(&mut c0, &mut ram), 2);
+    assert_eq!((c0.ic_bcast, stats(&c0)), (None, (64, 1)));
+    // core 1 compiles f again: the page counts again
+    c1.pc = LOAD + 0x3000;
+    assert_eq!(to_brk(&mut c1, &mut ram), 0);
+    assert_eq!(to_brk(&mut c0, &mut ram), 3);
+    assert_eq!((c0.ic_bcast, stats(&c0)), (Some(F_PAGE), (65, 1)));
+}
+
+#[test]
+fn blocks_dropped_by_ic_ivau_count_toward_the_flush_bound() {
+    // a guest that rewrites f and invalidates it 200 times compiles f 200 times while one
+    // block of it lives at a time; with a bound of 16 blocks (the browser's is 32,768 table
+    // slots) the JIT flushes every 16 compiles, so the slots in use stay bounded
+    let prog = "
+        mov x9, #0
+        mov x5, #0
+        ldr x11, =0x85000
+        mov x12, #200
+    1:  mov w10, #0xd2800000
+        orr w10, w10, w9, lsl #5
+        str w10, [x11]
+        dc cvau, x11
+        dsb ish
+        ic ivau, x11
+        dsb ish
+        isb
+        blr x11
+        add x5, x5, x0
+        add x9, x9, #1
+        cmp x9, x12
+        b.ne 1b
+        brk #0
+        .ltorg
+        .org 0x5000
+        mov x0, #0
+        ret";
+    let mut ram = FlatRam::new(0, RAM);
+    ram.load(LOAD, &assemble(prog)).unwrap();
+    let map = Cpu::code_page_map(RAM as u64);
+    let mut c = core(&mut ram, &map, LOAD);
+    let Some(j) = c.jit.as_mut() else { return };
+    j.max_blocks = 16;
+    assert_eq!(to_brk(&mut c, &mut ram), 0);
+    assert_eq!(c.x[5], (0..200).sum::<u64>(), "the new f ran every time");
+    let j = c.jit.as_ref().unwrap();
+    assert!(j.compiled >= 200, "{} compiles", j.compiled);
+    // a flush before the 17th, 33rd, ... compile
+    assert_eq!(j.full_flushes, (j.compiled - 1) / 16, "{} flushes for {} compiles", j.full_flushes, j.compiled);
 }

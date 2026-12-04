@@ -50,6 +50,13 @@ pub(crate) const UTLB_EMPTY: (u64, u64) = (u64::MAX, 0);
 /// Snapshot key (beside `SNAP_AARCH32_CPSR`, not a system register encoding) of the event
 /// register, present while it is set.
 const SNAP_EVENT: u32 = 0x1_0001;
+/// `code_pages`: lanes (cores) per page, a power of two dividing 64. The boards have up to 8
+/// cores; the rest leaves room for cores rebuilt by snapshot loads and the debugger.
+const CODE_LANES: usize = 16;
+/// the lane every core past the others shares: never cleared
+const LANE_SHARED: u8 = CODE_LANES as u8 - 1;
+/// `Cpu::code_lane` before the core claimed one
+const LANE_NONE: u8 = u8::MAX;
 
 /// Board-selected CPU identity. ISA feature registers still advertise implemented features only.
 #[derive(Clone, Copy, Debug)]
@@ -151,10 +158,13 @@ pub struct Cpu {
     pub(crate) tlb_blocks: [(u64, u64); 2],
     /// block JIT (AArch64 hosts, x86-64 Linux, WebAssembly); None = interpreter only
     pub jit: Option<Box<crate::jit::Jit>>,
-    /// Physical pages any core of this machine has compiled code from (one bit each, shared by
-    /// the cores, never cleared). IC IVAU on a page without its bit drops nothing anywhere, so it
-    /// skips the cross-core broadcast. None: every IC IVAU is broadcast.
+    /// Physical pages the cores of this machine may hold compiled code from: per page one bit
+    /// per core (`CODE_LANES` lanes, `code_lane`), shared by the cores (`code_page_map`). IC
+    /// IVAU on a page without any bit drops nothing anywhere, so it skips the cross-core
+    /// broadcast. None: every IC IVAU is broadcast.
     pub code_pages: Option<std::sync::Arc<[std::sync::atomic::AtomicU64]>>,
+    /// This core's lane in `code_pages` (claimed at its first compile; `LANE_NONE` until then)
+    pub(crate) code_lane: u8,
     pub(crate) jit_bus: Option<*mut dyn emu_core::Bus>,
     pub(crate) jit_trap: Option<Trap>,
     /// JIT verify mode: (RAM offset, previous bytes) of every store, for rollback
@@ -251,7 +261,7 @@ impl Cpu {
             brk_to_host: false,
             firmware_calls_to_host: false,
             cur_insn: 0,
-            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None,
+            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, code_lane: LANE_NONE, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None,
         }
     }
 
@@ -510,7 +520,7 @@ fn snapshot_fields(c: &Cpu) {
         // step; `aarch32` and `a32` are entered again from the saved CPSR
         cur_insn: _, tlb: _, ram: _, ram_len: _, ram_base: _, utlb: _, utlb_asid: _, utlb_unpriv: _,
         utlb_low: _, ttbr_writes: _, utlb_scans: _,
-        tlb_blocks: _, jit: _, code_pages: _, jit_bus: _, jit_trap: _, store_log: _, chain_until: _,
+        tlb_blocks: _, jit: _, code_pages: _, code_lane: _, jit_bus: _, jit_trap: _, store_log: _, chain_until: _,
         chain_stop: _, jit_disp: _, jit_exit: _, jit_interp: _, jit_refill: _, last_wfe: _, mt: _,
         wall_clock: _, excl_val: _, ic_bcast: _, crypto: _, jit_off: _, interp_run: _, watch: _,
         watch_hit: _, tlbi_bcast: _, profile: _,
@@ -557,32 +567,77 @@ impl Cpu {
     /// leave its compiled chain at the next block boundary.
     pub fn chain_until_ptr(&mut self) -> *mut u64 { &mut self.chain_until }
 
-    /// A bitmap for `code_pages` covering `ram_len` bytes of RAM.
+    /// A map for `code_pages` covering `ram_len` bytes of RAM: `CODE_LANES` bits per page,
+    /// then one word that hands out the lanes.
     pub fn code_page_map(ram_len: u64) -> std::sync::Arc<[std::sync::atomic::AtomicU64]> {
-        (0..(ram_len >> 12).div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()
+        (0..(ram_len >> 12).div_ceil(64 / CODE_LANES as u64) + 1).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()
     }
 
-    /// Record that code is about to be compiled from physical page `page` (before its bytes are
-    /// read: an IC IVAU that finds the bit clear came before that read, see `code_page_used`).
-    pub(crate) fn mark_code_page(&self, page: u64) {
-        if let Some(m) = self.code_pages.as_ref() {
-            if let Some(w) = m.get((page / 64) as usize) { w.fetch_or(1 << (page % 64), std::sync::atomic::Ordering::SeqCst); }
+    /// This core's lane in `map`, claimed on first use. Lanes are never given back (a core
+    /// rebuilt by a snapshot load or the debugger takes a new one; the old lane's bits stay
+    /// set, which only costs broadcasts); past the last one, cores share `LANE_SHARED`,
+    /// whose bits are never cleared.
+    fn claim_code_lane(&mut self) -> u8 {
+        if self.code_lane == LANE_NONE {
+            if let Some(m) = self.code_pages.as_ref().and_then(|m| m.last()) {
+                self.code_lane = m.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(LANE_SHARED as u64) as u8;
+            }
+        }
+        self.code_lane
+    }
+
+    /// The word of `code_pages` holding page `page`'s lanes, and the shift to them.
+    fn code_page_word(m: &[std::sync::atomic::AtomicU64], page: u64) -> Option<(&std::sync::atomic::AtomicU64, u32)> {
+        let i = page / (64 / CODE_LANES) as u64;
+        // (the last word is the lane counter)
+        if i >= m.len().saturating_sub(1) as u64 { return None; }
+        Some((&m[i as usize], (page % (64 / CODE_LANES) as u64) as u32 * CODE_LANES as u32))
+    }
+
+    /// Record that this core is about to compile code from physical page `page` (before its
+    /// bytes are read: an IC IVAU that finds the page's bits clear came before that read, see
+    /// `code_page_used`).
+    pub(crate) fn mark_code_page(&mut self, page: u64) {
+        let lane = self.claim_code_lane();
+        if let Some((w, sh)) = self.code_pages.as_deref().and_then(|m| Self::code_page_word(m, page)) {
+            w.fetch_or(1 << (sh + lane as u32), std::sync::atomic::Ordering::SeqCst);
         }
     }
 
     /// Could any core hold code compiled from physical page `page`?
     pub(crate) fn code_page_used(&self, page: u64) -> bool {
-        match self.code_pages.as_ref() {
-            Some(m) => m.get((page / 64) as usize).map_or(true, |w| w.load(std::sync::atomic::Ordering::SeqCst) >> (page % 64) & 1 != 0),
+        match self.code_pages.as_deref() {
+            Some(m) => Self::code_page_word(m, page).map_or(true, |(w, sh)| (w.load(std::sync::atomic::Ordering::SeqCst) >> sh) & ((1 << CODE_LANES) - 1) != 0),
             None => true,
         }
     }
 
-    /// Another core invalidated instruction cache: `page` (physical page number) or u64::MAX.
+    /// This core dropped all its code from physical page `page` (both JITs): its bit goes.
+    ///
+    /// Only the core itself sets and clears its lane, and it clears it only right after
+    /// dropping every block it had from the page, never while compiling (one thread does
+    /// both). So a set bit is all that can stand for this core's blocks, and an IC IVAU that
+    /// finds every lane clear has nothing to drop on any core: a core compiling from the page
+    /// at that moment set its bit before reading the bytes, which then come after the store
+    /// the IC IVAU is for. One bit for all cores would not do: a core clearing it after its
+    /// own drop could erase another core's mark for code that core still runs.
+    ///
+    /// When one JIT serves all cores (single-threaded), the core running IC IVAU holds it and
+    /// drops the page there, before the other cores get the broadcast and clear their lanes.
+    fn unmark_code_page(&mut self, page: u64) {
+        if self.code_lane >= LANE_SHARED { return; }
+        if let Some((w, sh)) = self.code_pages.as_deref().and_then(|m| Self::code_page_word(m, page)) {
+            w.fetch_and(!(1 << (sh + self.code_lane as u32)), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Instruction cache invalidated (here or by another core): `page` (physical page number)
+    /// or u64::MAX.
     pub fn jit_invalidate(&mut self, page: u64) {
         if let Some(j) = self.jit.as_mut() { if page == u64::MAX { j.flush() } else { j.invalidate_page(page) } }
         // both JITs are keyed by RAM offset (`ram_base`; the 32-bit core's `ram_key`)
         if let Some(a) = self.a32.as_mut() { a.code_changed((page != u64::MAX).then_some(page)); }
+        if page != u64::MAX { self.unmark_code_page(page); }
     }
 
     #[inline]
