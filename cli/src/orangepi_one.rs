@@ -42,16 +42,7 @@ impl SerialBoard for allwinner_h3::Machine {
         if self.soc.display.frames > 0 {
             eprintln!("[{tag}] HDMI: {} frames scanned out", self.soc.display.frames);
         }
-        let stats: Vec<(u64, u64, u64)> = self.cpus.iter().filter_map(|c| c.jit_stats()).collect();
-        if !stats.is_empty() {
-            let sum = |f: fn(&(u64, u64, u64)) -> u64| stats.iter().map(f).sum::<u64>();
-            eprintln!(
-                "[{tag}] JIT: {} blocks compiled, {} runs, {} dropped by code writes",
-                sum(|s| s.0),
-                sum(|s| s.1),
-                sum(|s| s.2)
-            );
-        }
+        crate::a32_jit::report(tag, &self.cpus);
         if std::env::var("SBC_JIT_PROFILE").is_ok_and(|v| v == "1") {
             for (word, slow, n) in arm_a32::jit::profile_fallbacks().into_iter().take(40) {
                 eprintln!("[{tag}]   interpreted {word:#010x}{} x{n}", if slow { " (micro-TLB miss)" } else { "" });

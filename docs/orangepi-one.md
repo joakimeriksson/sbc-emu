@@ -137,6 +137,22 @@ describes the AArch64 backend.
   the instruction in the interpreter.
 - Blocks are keyed by virtual and physical PC, privilege and instruction set, and chain
   through a dispatcher until the machine's next device deadline.
+- A block is compiled once it has started `hot` times in the interpreter (8 natively, 256 in
+  the browser); until then the interpreter runs it to its end, so only block starts count. The
+  counts are kept per core in 8,192 sets of two entries, indexed by a multiplicative hash of
+  the virtual PC, and follow the 64-bit JIT's rules ([jit.md](jit.md#the-a64-jit-on-aarch64-hosts);
+  `count_hot` in `arm-a32/src/jit.rs` is a copy of arm-a64's): a block that is not in its set
+  starts at 1 in a free or compiled block's entry, else in the entry with the lower count; an
+  aging step every 9 to 24 newcomers to the set (pseudo-random) lowers the entry that stays by
+  one; counts stop at `hot`; a compiled block that is dropped by a code write and runs again
+  is compiled again at once. Up to about 16 evenly used uncompiled blocks per set get compiled,
+  so contiguous code of up to about 100,000 such blocks. The table before it was direct-mapped
+  (16,384 counts) and reset a count on every collision: two blocks sharing a slot and running
+  in turn (0x100000 and 0x140004, for one) reset each other and were interpreted for good.
+  `arm-a32/tests/jit_hot.rs` checks colliding blocks (up to 16 in one set), a block that stopped
+  running, a compiled block's entry, recompiling a dropped block at once, one-off code next to
+  a loop, a periodic stream of one-off code in every phase, and the report's instruction split
+  after a core reset and a snapshot restore.
 - Code is invalidated by writes, not by cache maintenance: pages holding compiled code never
   enter the write micro-TLB, so every store to them (from any core) takes the slow path and
   drops their blocks on all cores; the SD controller's DMA and image loads report the RAM
@@ -149,7 +165,11 @@ condition, IT blocks, all load/store forms) once interpreted and once compiled f
 state and compares registers, flags, memory and the instruction count; `JIT_DIFF_CASES=N`
 runs more. `SBC_JIT_PROFILE=1` lists the instructions compiled code still hands to the
 interpreter, `SBC_JIT_CHAIN=0` turns chaining off and `SBC_JIT_HOT=N` sets how often a block
-starts before it is compiled (default 8).
+starts before it is compiled (default 8). The report at the end of a run (Orange Pi One and
+Tinker Board) has a `JIT:` line: blocks compiled, block runs, blocks dropped by code writes,
+and the guest instructions that ran in compiled code against those interpreted since the JIT
+was turned on or the snapshot was restored (instructions that compiled code hands to the
+interpreter count as compiled).
 
 | Workload (M5 Mac) | Interpreter | JIT |
 |---|---|---|

@@ -94,6 +94,11 @@ recompiling an invalidated block at once, working sets of up to 150,000 evenly u
 one-off code next to a loop, and a block with a periodic stream of one-off blocks in its set
 in every phase.
 
+The 32-bit core (`arm-a32`, all its back ends) counts the same way, with a copy of
+`count_hot` in its own `jit.rs`: 8,192 sets of two entries per core, `hot` = 8 natively and
+256 in the browser ([orangepi-one.md](orangepi-one.md#the-jit), tests in
+`arm-a32/tests/jit_hot.rs`). A change to one copy belongs in the other too.
+
 What makes it fast (Raspberry Pi OS cold boot to `login:`, measured step by step on an M5 host
 with `--no-display`; single runs, some next to other jobs, so ±10%):
 
