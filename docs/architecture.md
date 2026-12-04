@@ -81,11 +81,21 @@ backends that compile hot code into small modules the page instantiates.
 
 ## Time and threads
 
-Each machine has one virtual clock. By default its cores take turns on one host thread in
-fixed slices, and devices act at virtual times, so the same run gives the same result every
-time. When all cores wait for an interrupt, the clock moves on to the next device event, never
-ahead of the wall clock. The Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can
-instead run a host thread per core (`--threads multi`): faster, and no longer repeatable.
+Each machine has one virtual clock. By default its cores take turns on one host thread in fixed
+slices, and devices act at virtual times, so the same run gives the same result every time. When
+all cores wait for an interrupt, the clock moves on to the next device event, never ahead of the
+wall clock. On the Raspberry Pis, the Orange Pi 5 and the Jetson Nano each core runs its turn on
+its own clock from the round's start, so it could read the generic counter a few microseconds
+behind a value another core read in the same round; Linux's arm64 vDSO turns a counter one cycle
+behind its timekeeper into a jump ahead of (mult mod 256) x 2^32 ns before NTP adjusts mult: 365 s
+at 19.2 MHz (Pi 3, Jetson Nano), 691 s at 54 MHz (Pi 4), 734 s at 24 MHz (Orange Pi 5) ([the Pi 3's
+plymouth stall](raspberry-pi-3-gpu.md#results-in-the-guest)). The Raspberry Pi 3 sets each core's
+counter floor (`arm_a64::sysreg::set_counter_floor`) before its turn, so there the counter never
+runs backwards between cores; the Pi 4, the Orange Pi 5 and the Jetson Nano do not yet. The Jetson
+Orin Nano keeps one sequential clock that every core catches up to, and the Orange Pi One (H3), the
+Tinker Board (RK3288) and the Orange Pi RV (JH7110) one counter shared by their cores. The
+Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can instead run a host thread per core
+(`--threads multi`): faster, and no longer repeatable.
 
 ## Adding a board
 

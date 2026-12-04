@@ -65,6 +65,24 @@ pub struct SysRegs {
     /// nanosecond per retired instruction (the machine moves the base when it skips idle time)
     pub time_base_ns: u64,
     pub time_base_instret: u64,
+    /// The latest time (ns) another core has read from the counter, for machines whose cores take
+    /// turns on one host thread, each on its own clock (a core runs its turn from the round's
+    /// start, so its clock can be behind a time another core already read). This core reads the
+    /// counter as at least that: the system counter is one clock for all cores and must not run
+    /// backwards between them (Linux's arm64 vDSO has no guard against it: a counter one cycle
+    /// behind the timekeeper's makes `clock_gettime` jump (mult mod 256) x 2^32 ns ahead, 365 s
+    /// at 19.2 MHz before NTP adjusts mult). The core's own clock (its turn, its timers) is not
+    /// moved: its counter reads stand still until it passes the floor. CNTx_CTL.ISTATUS and TVAL
+    /// come from the floored counter while the timer's interrupt line follows the core's own
+    /// clock, so ISTATUS can read 1 up to about one turn before the interrupt is raised. 0: no
+    /// floor. Not saved; a machine sets it before each turn with `set_counter_floor`. A floor set
+    /// in one-thread turns (under a debugger, say) stays in effect after a switch to a thread per
+    /// core, for at most about one turn's time.
+    pub counter_floor_ns: u64,
+    /// The latest time (ns) this core accessed a counter or timer register at (any CRn 14
+    /// register: CNTFRQ and CNTKCTL too, which only makes the other cores' floors a little later
+    /// than needed). See `counter_reads_after_restore` for a restored machine.
+    pub counter_read_ns: u64,
     /// a timer register was written: the machine must re-evaluate interrupt lines
     pub timers_changed: bool,
     pub cntvoff: u64,
@@ -108,6 +126,24 @@ fn aarch32_id(k: u32) -> Option<u64> {
     })
 }
 
+/// Before core `k`'s turn on a machine whose cores take turns on one host thread, each on its own
+/// clock: its counter floor becomes the latest time any other core has read the counter at, so
+/// the counter never runs backwards between cores (see `SysRegs::counter_floor_ns`).
+pub fn set_counter_floor(cpus: &mut [Cpu], k: usize) {
+    let floor = cpus.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, c)| c.sys.counter_read_ns).max().unwrap_or(0);
+    cpus[k].sys.counter_floor_ns = floor;
+}
+
+/// After a snapshot is loaded (machine time `now`): what the cores read from the counter before
+/// it is not in it, but no core read it later than its own clock had reached, nor than `now`.
+/// That bound becomes every core's last read, so no core reads the counter behind a value read
+/// before the snapshot (a core that finished its turn before the snapshot is up to a turn ahead
+/// of `now`).
+pub fn counter_reads_after_restore(cpus: &mut [Cpu], now: u64) {
+    let latest = cpus.iter().map(|c| c.now_ns()).fold(now, u64::max);
+    for c in cpus.iter_mut() { c.sys.counter_read_ns = latest; }
+}
+
 /// Counter ticks at `ns` nanoseconds for frequency `frq` (exact; 54 MHz avoids 128-bit math).
 pub fn count_at(ns: u64, frq: u64) -> u64 {
     if frq == 54_000_000 { ns / 500 * 27 + ns % 500 * 27 / 500 } else { (ns as u128 * frq as u128 / 1_000_000_000) as u64 }
@@ -123,8 +159,16 @@ impl Cpu {
     /// Bring `sys.cnt` up to the current virtual time.
     pub fn refresh_counter(&mut self) { self.sys.cnt = count_at(self.now_ns(), self.sys.cntfrq); }
 
+    /// The guest reads or writes a counter or timer register: the counter as of now, or as of
+    /// `counter_floor_ns` if that is later (see there).
+    fn counter_access(&mut self) {
+        let now = self.now_ns().max(self.sys.counter_floor_ns);
+        self.sys.cnt = count_at(now, self.sys.cntfrq);
+        self.sys.counter_read_ns = self.sys.counter_read_ns.max(now);
+    }
+
     pub(crate) fn read_sysreg(&mut self, k: u32) -> u64 {
-        if (k >> 7) & 15 == 14 { self.refresh_counter(); }
+        if (k >> 7) & 15 == 14 { self.counter_access(); }
         let s = &self.sys;
         match k {
             MIDR_EL1 => self.profile.midr,
@@ -208,7 +252,7 @@ impl Cpu {
     }
 
     pub(crate) fn write_sysreg(&mut self, k: u32, v: u64) {
-        if (k >> 7) & 15 == 14 { self.refresh_counter(); self.sys.timers_changed = true; }
+        if (k >> 7) & 15 == 14 { self.counter_access(); self.sys.timers_changed = true; }
         let flush = matches!(
             k,
             SCTLR_EL1
