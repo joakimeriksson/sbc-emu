@@ -7,7 +7,9 @@ hardware"; VC4C is MIT-licensed, github.com/doe300/VC4C).
     python3 tools/vc4c-opcode-table.py opcode_test.h > vc4-3d/src/tests/vc4c_hw.rs
 
 The multiply-pipe tables (fmul, mul24, v8*) are left out: their flags were taken from the add
-pipe, as the file's own TODO says.
+pipe, as the file's own TODO says. Each entry also has the result through the 32-bit saturating
+pack (`resultSaturated`); it differs from the plain result only for `add` and `sub`, whose
+column is copied too (SATURATED).
 """
 import hashlib
 import re
@@ -54,9 +56,11 @@ if digest != SHA256:
 src = data.decode()
 entry = re.compile(r'TestEntry\{(-?\d+), (-?\d+), (-?\d+), (-?\d+), "(\w*)"\}')
 tables = {}
+saturated = {}
 for m in re.finditer(r"TEST_OP_(\w+) = \{(.*?)\};", src, re.S):
     tables[m.group(1)] = [(int(a) & 0xFFFFFFFF, int(b) & 0xFFFFFFFF, int(r) & 0xFFFFFFFF, f)
                           for a, b, r, _, f in entry.findall(m.group(2))]
+    saturated[m.group(1)] = [int(s) & 0xFFFFFFFF for _, _, _, s, _ in entry.findall(m.group(2))]
 
 operands = []
 for a, _, _, _ in tables["ADD"]:
@@ -93,4 +97,18 @@ for name, o in OPS.items():
     for k in range(0, len(res), 8):
         out.write("        " + " ".join(f"{x:#010x}," for x in res[k:k + 8]) + "\n")
     out.write("    ], \"" + "".join(code(f) for _, _, _, f in t) + "\"),\n")
+out.write("];\n")
+SAT = ["ADD", "SUB"]
+for name in OPS:
+    if name not in SAT:
+        assert saturated[name] == [r for _, _, r, _ in tables[name]], name
+out.write("\n/// (opcode, name, results through the 32-bit saturating pack) for every pair of OPERANDS, as\n")
+out.write("/// in TABLES; the other operations' saturated results are their plain results\n")
+out.write("pub const SATURATED: &[(u8, &str, &[u32])] = &[\n")
+for name in SAT:
+    out.write(f"    ({OPS[name]}, \"{name.lower()}\", &[\n")
+    res = saturated[name]
+    for k in range(0, len(res), 8):
+        out.write("        " + " ".join(f"{x:#010x}," for x in res[k:k + 8]) + "\n")
+    out.write("    ]),\n")
 out.write("];\n")

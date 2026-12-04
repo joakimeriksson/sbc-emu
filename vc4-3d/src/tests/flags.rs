@@ -2,7 +2,7 @@
 //! of results and flags measured on a Pi (`vc4c_hw.rs`), and against VC4C's emulator
 //! (`src/asm/OpCodes.cpp`, translated below) over edge values.
 
-use super::vc4c_hw::{OPERANDS, TABLES};
+use super::vc4c_hw::{OPERANDS, SATURATED, TABLES};
 use crate::asm::*;
 use crate::mem::Mem;
 use crate::qpu::{self, op, Code, Env, Qpu, Stop};
@@ -15,8 +15,14 @@ impl Env for NoEnv {}
 /// `o` with `sf` on every pair `(a[k], b[k])`, sixteen lanes a run: each pair's result and
 /// flags (bit 0 Z, 1 N, 2 C).
 fn run_op(o: u8, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
+    run_insn(nop().add(o, 5, A, B).ra(1).rb(2).sf(), a, b, jit)
+}
+
+/// Instruction `i`, which reads ra1 and rb2 and writes ra5, on every pair `(a[k], b[k])` as
+/// `run_op`.
+fn run_insn(i: I, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
     crate::jit::set_enabled(jit);
-    let mut p = vec![nop().add(o, 5, A, B).ra(1).rb(2).sf()];
+    let mut p = vec![i];
     p.extend_from_slice(&end());
     let code_bytes = bytes(&p);
     let mut ram = vec![0u8; 0x1_0000];
@@ -39,7 +45,7 @@ fn run_op(o: u8, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
         }
     }
     if jit && crate::jit::enabled() {
-        assert!(crate::jit::runs() > runs, "op {o}: the JIT did not run");
+        assert!(crate::jit::runs() > runs, "{:#018x}: the JIT did not run", i.0);
     }
     crate::jit::set_enabled(true);
     out
@@ -107,6 +113,41 @@ fn flags_match_the_hardware_table() {
     let known = [("fadd", [56, 56, 1, 12, 0, 0]), ("fsub", [56, 56, 6, 10, 0, 0]), ("ftoi", [0, 0, 0, 0, 2, 2]), ("itof", [0, 0, 0, 1, 0, 0])];
     let known: Vec<_> = known.iter().flat_map(|&(name, n)| [(name, false, n), (name, true, n)]).collect();
     assert_eq!(differ, known);
+}
+
+/// `add` and `sub` through the regfile-A 32-bit saturating pack (pack 8) on VC4C's measured
+/// operands (its `resultSaturated` column), with the JIT and without: the results are the
+/// hardware's, except where the model is known to differ (counted, so that a change shows). The
+/// model saturates the exact result; the hardware's `sub` saturates every overflow to the other
+/// end (`0x80000000 - 1` gives `0x80000000` on the model and `0x7fffffff` on the hardware,
+/// `0 - 0x80000000` the reverse), its `add` as the model does. The model is not changed yet.
+#[test]
+fn sat32_matches_the_hardware_table() {
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (a, b) = pairs(&OPERANDS);
+    let mut differ = Vec::new();
+    for &(o, name, res) in SATURATED {
+        for jit in [false, true] {
+            let got = run_insn(nop().add(o, 5, A, B).ra(1).rb(2).pack(8), &a, &b, jit);
+            let mut n = 0;
+            for k in 0..res.len() {
+                let r = got[k].0;
+                if r == res[k] {
+                    continue;
+                }
+                let (x, y) = (a[k] as i32 as i64, b[k] as i32 as i64);
+                let exact = if o == op::ADD { x + y } else { x - y };
+                let ctx = format!("jit {jit}: {:#x} {name} {:#x} = {r:#x}, the hardware's {:#x}", a[k], b[k], res[k]);
+                // an overflow saturated to the other end: the only known difference
+                let ours = exact.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let other = if ours < 0 { i32::MAX } else { i32::MIN };
+                assert!(exact != ours as i64 && r == ours as u32 && res[k] == other as u32, "{ctx}");
+                n += 1;
+            }
+            differ.push((name, jit, n));
+        }
+    }
+    assert_eq!(differ, [("add", false, 0), ("add", true, 0), ("sub", false, 38), ("sub", true, 38)]);
 }
 
 // ---- VC4C's emulator, translated closely from its src/asm/OpCodes.cpp at commit 60c45367
