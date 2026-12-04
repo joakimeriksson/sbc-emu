@@ -104,6 +104,12 @@ else
     find "$1" -name '*.ko.gz' -exec gzip -d {} +
     sed 's/\.ko\.gz/.ko/g' "$1/modules.dep" > "$work/modules.dep"
     mv "$work/modules.dep" "$1/modules.dep"
+    # (tests/gpu/orin/wasm-check.sh accepts only this: cdc_ether.ko and no .ko.gz)
+    test -f "$1/kernel/drivers/net/usb/cdc_ether.ko"
+    if find "$1" -name '*.ko.gz' | grep -q .; then
+        echo "compressed modules left in $1" >&2
+        exit 1
+    fi
     cat > "$work/rootfs/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev

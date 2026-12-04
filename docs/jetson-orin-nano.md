@@ -70,8 +70,10 @@ Limits in the browser:
 
 - RAM: wasm32 allocations stop below 2 GiB, so the guest gets at most 2047 MiB
   (`sbc_boot_orin_with` refuses more). A reboot frees the old machine's RAM before it builds
-  the new one, so it works at that size too. The GL suites (`tests/gpu/run-orin-gl.sh`) do not fit: Mesa and LLVM, the reference
-  renderer they compare against, make the initramfs 1.3 GB unpacked. TensorRT is not tried
+  the new one, so it works at that size too. The GL suites (`tests/gpu/run-orin-gl.sh`) are not
+  tried: Mesa and LLVM, the reference renderer they compare against, make the initramfs 265 MB
+  uncompressed, held twice in guest RAM while the kernel unpacks it, and the script has no
+  WebAssembly mode. TensorRT is not tried
   (its initramfs is 400 MB uncompressed and the build runs for hours).
 - One thread: `--threads multi` has no browser equivalent.
 - Devices with a host side are not offered: NAT, the USB serial port, the device-mode port, the
@@ -877,7 +879,7 @@ when it is rung). The fixture's initramfs loads `governor_pod_scaling.ko` before
 JetPack does: nvgpu's devfreq setup fails without its governor, and with `--gpu on` the
 power-on (`echo 1 > /dev/nvgpu/igpu0/power`) then hangs with no console output. A fixture
 built before the silicon path lacks the module: rebuild it with
-`scripts/jetson-orin-nano-gpu-fixture.sh` (and delete a stale `egl-initramfs.cpio.gz`). The
+`scripts/jetson-orin-nano-gpu-fixture.sh` (and delete a stale `egl-initramfs.cpio`). The
 `tests/gpu/run-orin-*.sh` scripts check for the module and stop with that advice. To run an
 old fixture anyway, use `--gpu qt`, or `SBC_ORIN_GPU=qt` for the test scripts (it also selects
 the QT platform in the WebAssembly runs, `sbc_boot_orin_qt`); the probe and power scripts skip
@@ -925,7 +927,7 @@ does not match GA10B, so the Orin fixture uses [NVIDIA's Jetson Linux R36.4.4 dr
 | Memory and submission | A Linux guest submits a copy across GPU page boundaries and verifies the result, completion semaphore and Host1x-backed Linux sync-file fence. GPU fault interrupts and recovery remain pending. |
 | Compute | The Linux fixture checks a known-answer Ampere shader. JetPack CUDA creates a context, transfers data and launches a JIT-compiled SM87 kernel. TensorRT 10.3 builds YOLOv8n (FP32) and its detections match ONNX Runtime's (`sh tests/gpu/run-orin-trt.sh`, `TRT_YOLO MATCH`). NVIDIA's cuda-samples run (`sh tests/gpu/run-orin-samples.sh`), the tensor-core GEMMs among them (HMMA F16, BF16 and TF32, IMMA), checked against the CPU. TensorRT's FP16 engines are untested. |
 | Graphics | The stock driver submits clipped, masked and layered C797 color clears and masked block-linear depth/stencil clears. NVIDIA's stock EGL and OpenGL ES stack creates a context, clears a pbuffer and reads it back, with its MME macros executed. Draw calls run Ampere vertex and fragment shaders: the GLES 2 suite passes 23 of 25 scenes and the GLES 3 suite 31 of 49 (`tests/gpu/run-orin-gl.sh gles2test gltest`); the GLES 3.2 suite hangs after `compute_ssbo`. |
-| Browser | The site worker runs the standalone rover copy demo and an Alpine shell (six cores, USB Ethernet and webcam). The stock-driver copy, compute, clear and Host1x fence tests, the full CUDA fixture (probe and vector add) and the EGL/GLES probe and triangle also pass in the WebAssembly build (`tests/gpu/orin/wasm-check.sh`). The GL suites do not fit in a wasm32 guest's RAM. |
+| Browser | The site worker runs the standalone rover copy demo and an Alpine shell (six cores, USB Ethernet and webcam). The stock-driver copy, compute, clear and Host1x fence tests, the full CUDA fixture (probe and vector add) and the EGL/GLES probe and triangle also pass in the WebAssembly build (`tests/gpu/orin/wasm-check.sh`). The GL suites are not tried there. |
 
 ### Known not to work
 

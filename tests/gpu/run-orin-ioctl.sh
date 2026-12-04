@@ -20,8 +20,8 @@ DYLD_LIBRARY_PATH="$rustlib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
 LD_LIBRARY_PATH="$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$lld" -flavor gnu -m aarch64elf -e _start "$work/ioctl.o" -o "$work/gpu-ioctl"
 (cd "$work" && printf '%s\n' gpu-ioctl | cpio -o -H newc >ioctl.cpio)
-gzip -n "$work/ioctl.cpio"
-cat "$fixture/probe-initramfs.cpio.gz" "$work/ioctl.cpio.gz" >"$work/initramfs.cpio.gz"
+# uncompressed (tests/gpu/orin/fixture.sh)
+{ gzip -dc "$fixture/probe-initramfs.cpio.gz"; cat "$work/ioctl.cpio"; } >"$work/initramfs.cpio"
 
 sed '$d' scripts/jetson-orin-nano-gpu-power.txt >"$work/ioctl.txt"
 cat >>"$work/ioctl.txt" <<'SCRIPT'
@@ -33,12 +33,12 @@ quit
 SCRIPT
 
 if [ "${SBC_ORIN_WASM:-0}" = 1 ]; then
-    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio.gz" "$work/ioctl.txt"
+    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio" "$work/ioctl.txt"
     exit
 fi
 
 "$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
-    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio.gz" \
+    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio" \
     --script "$work/ioctl.txt" --timeout 60 >"$work/boot.log" 2>&1 || {
         cat "$work/boot.log"
         exit 1
