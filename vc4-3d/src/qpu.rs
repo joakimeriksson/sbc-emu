@@ -294,6 +294,53 @@ pub fn fmaxabs(a: u32, b: u32) -> u32 {
     if is_nan(a) { a & ABS } else if is_nan(b) { b & ABS } else { (a & ABS).max(b & ABS) }
 }
 
+/// Add-pipe operations whose flags come from the result as a float (flushed: Z for either
+/// zero, N below zero, C above zero). The rest set Z when every bit is zero, N from bit 31 and
+/// C as [`add_carry`] says: so a `fmin` result of -0 sets N, not Z, and a denormal neither.
+/// Both rules give the flags of VC4C's table measured on a Pi (`test/opcode_test.h`) for every
+/// entry whose result the model gives too, and where `fadd`, `fsub` and `itof` differ from it
+/// only by rounding or by -0 for the hardware's +0 (the float rule gives +0's flags); not where
+/// `fadd`/`fsub` have a NaN operand or `ftoi` is out of range (`tests/flags.rs` counts those).
+#[inline]
+pub fn add_flags_float(o: u8) -> bool { matches!(o, op::FADD | op::FSUB | op::ITOF) }
+
+/// The C flag an add-pipe operation sets (for those of [`add_flags_float`], C is the result
+/// above zero). Measured by VC4C (its table, `test/opcode_test.h`; the rules are its emulator's,
+/// `OpCodes.cpp`): add and subtract carry and borrow; shifts the last bit shifted out (`shl`
+/// bit 32); integer `min` and `max` the first operand greater (signed); `fmin` and `fmax` the
+/// first operand greater in their own order ([`fminmax_carry`]); `fminabs` and `fmaxabs` the
+/// first absolute value greater, NaN above Inf. The rest leave it clear.
+#[inline]
+pub fn add_carry(o: u8, a: u32, b: u32) -> bool {
+    match o {
+        op::ADD => a.overflowing_add(b).1,
+        op::SUB => a < b,
+        op::SHR | op::ASR => { let n = b & 31; n != 0 && a >> (n - 1) & 1 != 0 }
+        op::SHL => { let n = b & 31; n != 0 && a >> (32 - n) & 1 != 0 }
+        op::MIN | op::MAX => (a as i32) > (b as i32),
+        op::FMIN | op::FMAX => fminmax_carry(a, b),
+        op::FMINABS | op::FMAXABS => a & ABS > b & ABS,
+        _ => false,
+    }
+}
+
+/// The C flag of `fmin` and `fmax` (the same for both): the first operand greater, as VC4C's
+/// `checkMinMaxCarry` and its two-tiny-operands rule order them. A NaN is above everything if
+/// positive and below if negative; two NaNs compare as signed integers (VC4C's choice: so
+/// -NaN 0xffc00000 counts as greater than -NaN 0xff800001); two zeros or denormals by absolute
+/// value (-2 ulp above +1 ulp; ±0 equal); the rest as floats, unflushed, -0 equal to +0.
+#[inline]
+pub fn fminmax_carry(a: u32, b: u32) -> bool {
+    match (is_nan(a), is_nan(b)) {
+        (true, true) => (a as i32) > (b as i32),
+        (true, false) => a >> 31 == 0,
+        (false, true) => b >> 31 != 0,
+        // (not both zero below: fkey orders -0 under +0)
+        _ if tiny(a) && tiny(b) => a & ABS > b & ABS,
+        _ => fkey(a) > fkey(b),
+    }
+}
+
 /// The float multiply: a zero (or denormal, flushed) operand gives +0, whatever the other is, so
 /// 0 x Inf is 0, not NaN (VC4C's emulator, `OpCodes.cpp`: "multiplication with zero beats any
 /// NaN/Inf considerations"). Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a
@@ -1010,12 +1057,8 @@ impl Qpu {
         let add_res = if i.op_add != op::A_NOP {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
             let r = add_vec(i.op_add, &a, &b);
-            let carry: Option<V> = if !i.sf { None } else {
-                match i.op_add {
-                    op::ADD => Some(std::array::from_fn(|l| (a[l] as u64 + b[l] as u64 > u32::MAX as u64) as u32)),
-                    op::SUB => Some(std::array::from_fn(|l| (a[l] < b[l]) as u32)),
-                    _ => None,
-                }
+            let carry: Option<V> = if !i.sf || add_flags_float(i.op_add) { None } else {
+                Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
             };
             let wide: Option<[i64; 16]> = if !sat32 { None } else {
                 Some(match i.op_add {
@@ -1045,7 +1088,7 @@ impl Qpu {
         }
         if let Some(c) = r5_vary { self.acc[5] = c; }
         if i.sf {
-            if let Some((r, carry, _)) = &add_res { self.set_flags(r, add_float_out(i.op_add), carry.as_ref(), self.cond_mask(i.cond_add)); }
+            if let Some((r, carry, _)) = &add_res { self.set_flags(r, add_flags_float(i.op_add), carry.as_ref(), self.cond_mask(i.cond_add)); }
             else if let Some(r) = &mul_res { self.set_flags(r, i.op_mul == op::FMUL, None, self.cond_mask(i.cond_mul)); }
         }
     }
@@ -1080,9 +1123,9 @@ impl Qpu {
         };
         let (has_add, has_mul) = (i.op_add != op::A_NOP, i.op_mul != op::M_NOP);
         let add = if has_add { add_vec(i.op_add, self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb)) } else { ZERO };
-        let carry: Option<V> = if i.sf && has_add && (i.op_add == op::ADD || i.op_add == op::SUB) {
+        let carry: Option<V> = if i.sf && has_add && !add_flags_float(i.op_add) {
             let (a, b) = (self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb));
-            Some(if i.op_add == op::ADD { std::array::from_fn(|l| a[l].overflowing_add(b[l]).1 as u32) } else { std::array::from_fn(|l| (a[l] < b[l]) as u32) })
+            Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
         } else { None };
         let mul = if has_mul { mul_vec(i.op_mul, self.mux(i.mul_a, &va, &vb), self.mux(i.mul_b, &va, &vb)) } else { ZERO };
         let (ma, mm) = (self.cond_mask(i.cond_add), self.cond_mask(i.cond_mul));
@@ -1090,7 +1133,7 @@ impl Qpu {
         if has_mul { self.put(i.waddr_mul, i.ws, &mul, mm, mem, env); }
         if let Some(c) = r5_vary { self.acc[5] = c; }
         if i.sf {
-            if has_add { self.set_flags(&add, add_float_out(i.op_add), carry.as_ref(), ma); }
+            if has_add { self.set_flags(&add, add_flags_float(i.op_add), carry.as_ref(), ma); }
             else if has_mul { self.set_flags(&mul, i.op_mul == op::FMUL, None, mm); }
         }
     }
