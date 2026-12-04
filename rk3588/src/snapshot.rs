@@ -132,6 +132,9 @@ impl Machine {
         self.exceptions.load(&mut r)?;
         snap::load_each(&mut r, &mut self.state, "cores")?;
         for c in self.cpus.iter_mut() { c.load_state(&mut r)?; }
+        // what the cores read from the counter before the snapshot is not in it (nor are the
+        // reads and floors these cores had before the load)
+        arm_a64::sysreg::counter_reads_after_restore(&mut self.cpus, self.now);
         self.soc.load(&mut r)?;
         if r.p != state.len() { return Err(SnapError(format!("{} bytes too many", state.len() - r.p))); }
         for c in self.cpus.iter_mut() { c.jit_invalidate(u64::MAX); }

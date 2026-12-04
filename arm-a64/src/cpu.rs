@@ -51,7 +51,8 @@ pub(crate) const UTLB_EMPTY: (u64, u64) = (u64::MAX, 0);
 /// register, present while it is set.
 const SNAP_EVENT: u32 = 0x1_0001;
 /// `code_pages`: lanes (cores) per page, a power of two dividing 64. The boards have up to 8
-/// cores; the rest leaves room for cores rebuilt by snapshot loads and the debugger.
+/// cores; the rest leaves room for cores that claim a new lane (a core rebuilt by PSCI CPU_ON
+/// or a snapshot load keeps the old core's).
 const CODE_LANES: usize = 16;
 /// the lane every core past the others shares: never cleared
 const LANE_SHARED: u8 = CODE_LANES as u8 - 1;
@@ -565,21 +566,23 @@ impl Cpu {
 
     /// PSCI CPU_ON (the boards' `reset_core`): core `self`, just built, replaces `old` and
     /// keeps its JIT (`hand_jit_to`), so it also takes `old`'s `code_pages` and its lane, whose
-    /// bits stand for that code. `old` must not run again.
+    /// bits stand for that code. A snapshot load (the Raspberry Pis' loaders) does the same for
+    /// each rebuilt core, whose old code is gone: the lane's bits are then only too high, and
+    /// loads do not use up the lanes. `old` must not run again.
     pub fn take_code_pages_from(&mut self, old: &Cpu) {
         self.code_pages = old.code_pages.clone();
         self.code_lane = old.code_lane;
     }
 
     /// The cores go onto their own threads (each board's `run_threaded`), each with its own JIT
-    /// from now on. The core that keeps the JIT one thread passed from core to core holds code
-    /// the other cores compiled under their lanes: its own lane takes all of that code's
-    /// pages, so that it clears them only when it drops that code. Then `mt` is set.
+    /// from now on. Code compiled on one thread is dropped: the backends leave out the host
+    /// barriers of DSB/DMB and the acquire/release of LDAR/STLR unless `mt` is set when they
+    /// compile, and the JIT one thread passed from core to core holds code the other cores
+    /// compiled under their lanes. So the core that keeps that JIT flushes it (the bits of those
+    /// lanes are then only too high, and clear on the next IC IVAU of each page), and every core
+    /// flushes its 32-bit JIT. Then `mt` is set.
     pub fn enter_threaded(&mut self) {
-        if !self.mt {
-            let pages = self.jit.as_ref().map(|j| j.code_pages_held()).unwrap_or_default();
-            for p in pages { self.mark_code_page(p); }
-        }
+        if !self.mt { self.jit_invalidate(u64::MAX); }
         self.mt = true;
     }
 
@@ -593,11 +596,11 @@ impl Cpu {
         (0..(ram_len >> 12).div_ceil(64 / CODE_LANES as u64) + 1).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()
     }
 
-    /// This core's lane in `map`, claimed on first use. Lanes are never given back (PSCI
-    /// CPU_ON keeps the lane with the JIT, `take_code_pages_from`; a core rebuilt by a
-    /// snapshot load or the debugger takes a new one, and the old lane's bits stay set, which
-    /// only costs broadcasts); past the last one, cores share `LANE_SHARED`, whose bits are
-    /// never cleared.
+    /// This core's lane in `map`, claimed on first use. Lanes are never given back: a core
+    /// rebuilt by PSCI CPU_ON or a snapshot load takes the old core's lane
+    /// (`take_code_pages_from`; after a load the old lane's bits are only too high, which only
+    /// costs broadcasts); past the last one, cores share `LANE_SHARED`, whose bits are never
+    /// cleared.
     fn claim_code_lane(&mut self) -> u8 {
         if self.code_lane == LANE_NONE {
             if let Some(m) = self.code_pages.as_ref().and_then(|m| m.last()) {
@@ -606,6 +609,10 @@ impl Cpu {
         }
         self.code_lane
     }
+
+    /// This core's lane in `code_pages`, once it has claimed one (tests).
+    #[doc(hidden)]
+    pub fn code_lane(&self) -> Option<u8> { (self.code_lane != LANE_NONE).then_some(self.code_lane) }
 
     /// Lanes of `code_pages` the cores have claimed (statistics: CPU_ON keeps a core's lane).
     pub fn code_lanes_claimed(&self) -> u64 {
@@ -657,9 +664,9 @@ impl Cpu {
     /// Where the JIT changes hands the lane follows the code: single-threaded, one JIT serves
     /// all cores, each compiling under its own lane, and the core running IC IVAU holds it
     /// and drops the page there before the other cores get the broadcast and clear their
-    /// lanes; going onto threads, the core that keeps that JIT marks all its pages under its
-    /// own lane (`enter_threaded`); after PSCI CPU_ON the new core takes the old one's lane
-    /// with its JIT (`take_code_pages_from`).
+    /// lanes; going onto threads, the core that keeps that JIT flushes it (`enter_threaded`),
+    /// leaving the other lanes' bits too high; after PSCI CPU_ON the new core takes the old
+    /// one's lane with its JIT (`take_code_pages_from`).
     fn unmark_code_page(&mut self, page: u64) {
         if self.code_lane >= LANE_SHARED { return; }
         if let Some((w, sh)) = self.code_pages.as_deref().and_then(|m| Self::code_page_word(m, page)) {

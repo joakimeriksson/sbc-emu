@@ -136,13 +136,35 @@ pub fn set_counter_floor(cpus: &mut [Cpu], k: usize) {
 
 /// After a snapshot is loaded (machine time `now`): what the cores read from the counter before
 /// it is not in it, but no core read it later than its own clock had reached, nor than `now`.
-/// That bound becomes every core's last read, so no core reads the counter behind a value read
-/// before the snapshot (a core that finished its turn before the snapshot is up to a turn ahead
-/// of `now`).
+/// That bound becomes every core's last read and its floor, so no core reads the counter behind a
+/// value read before the snapshot (a core that finished its turn before the snapshot is up to a
+/// turn ahead of `now`), and no floor from before the load (a machine that restores into its
+/// existing cores) is left behind.
 pub fn counter_reads_after_restore(cpus: &mut [Cpu], now: u64) {
     let latest = cpus.iter().map(|c| c.now_ns()).fold(now, u64::max);
-    for c in cpus.iter_mut() { c.sys.counter_read_ns = latest; }
+    for c in cpus.iter_mut() { (c.sys.counter_read_ns, c.sys.counter_floor_ns) = (latest, latest); }
 }
+
+/// Tests of the boards' counter floor: a loop for two cores, entered with x0 = this core's
+/// 8-byte slot, 16-byte aligned for core 0 and 8 past that for core 1 (the other's slot is
+/// `x0 ^ 8`, and the count is at the pair's base + 16). Each pass loads the other core's last
+/// counter read from its slot, reads CNTVCT_EL0, counts a read below that at base + 16, and
+/// stores its own read in its slot.
+#[doc(hidden)]
+pub const COUNTER_TEST_LOOP: [u32; 12] = [
+    0xaa00_03e6, // mov x6, x0: this core's slot
+    0xd27d_0007, // eor x7, x0, #8: the other's
+    0x927c_ec02, // and x2, x0, #~0xf: the pair's base
+    0xf940_00e3, // loop: ldr x3, [x7]
+    0xd53b_e041, // mrs x1, cntvct_el0
+    0xeb03_003f, // cmp x1, x3
+    0x5400_0082, // b.hs ok
+    0xf940_0844, // ldr x4, [x2, #16]
+    0x9100_0484, // add x4, x4, #1
+    0xf900_0844, // str x4, [x2, #16]
+    0xf900_00c1, // ok: str x1, [x6]
+    0x17ff_fff8, // b loop
+];
 
 /// Counter ticks at `ns` nanoseconds for frequency `frq` (exact; 54 MHz avoids 128-bit math).
 pub fn count_at(ns: u64, frq: u64) -> u64 {

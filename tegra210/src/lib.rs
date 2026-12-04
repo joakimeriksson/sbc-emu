@@ -694,6 +694,9 @@ impl Machine {
         }
         self.soc.gic.current = k;
         self.next_check = 0;
+        // its turn starts at the round's start, maybe before times the others have already read
+        // from the counter: it must not read the counter behind them
+        arm_a64::sysreg::set_counter_floor(&mut self.cpus, k);
     }
 
     fn timer_deadlines(cpu: &Cpu) -> impl Iterator<Item = u64> + '_ {
@@ -1125,6 +1128,31 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cores take turns on one thread, each on its own clock, every turn from the round's
+    /// start: a core must still never read the counter behind a value another core already read
+    /// (it is one system counter; Linux's vDSO turns a counter one cycle behind into a time
+    /// (mult mod 256) x 2^32 ns ahead, 365 s at 19.2 MHz). Two cores run
+    /// `arm_a64::sysreg::COUNTER_TEST_LOOP` with their slots at RAM + 0x20000.
+    #[test]
+    fn the_counter_never_runs_backwards_between_cores() {
+        let word = |m: &Machine, a: usize| u64::from_le_bytes(m.soc.ram[a..a + 8].try_into().unwrap());
+        // interpreted, and with the block JIT where the host has one
+        for jit in [false, true] {
+            let mut m = Machine::with_cpus(64 << 20, 2).unwrap();
+            if jit && !m.enable_jit() { continue; }
+            for (k, w) in arm_a64::sysreg::COUNTER_TEST_LOOP.iter().enumerate() { m.soc.ram[0x10000 + 4 * k..][..4].copy_from_slice(&w.to_le_bytes()); }
+            let c = &mut m.cpus[0];
+            (c.el, c.pc, c.x[0]) = (1, RAM_BASE + 0x10000, RAM_BASE + 0x20000);
+            m.cpu_on(0, 1, RAM_BASE + 0x10000, RAM_BASE + 0x20008);
+            for _ in 0..4 { assert!(matches!(m.run(1_000_000), Stop::Budget)); }
+            assert!(m.cpus.iter().all(|c| c.instret > 1_900_000), "both cores ran their share");
+            // two cores sharing 4 M instructions: 2 ms each, 38 400 ticks of 19.2 MHz
+            let last = word(&m, 0x20000).max(word(&m, 0x20008));
+            assert!((38_000..=38_800).contains(&last), "counter {last}");
+            assert_eq!(word(&m, 0x20010), 0, "reads of the counter behind another core's (JIT {jit})");
+        }
+    }
 
     #[test]
     fn ram_at_its_base_and_devices_below() {

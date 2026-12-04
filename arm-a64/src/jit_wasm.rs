@@ -22,8 +22,8 @@ extern "C" {
 }
 
 static RESETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// table slots blocks took since the last `reset`, whichever JIT compiled them (one dropped
-/// without a flush included)
+/// table slots A64 blocks took since the last `reset` (those of a JIT dropped without a flush
+/// included; the GPU shader JITs that share the table are not counted)
 static SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Function-table slots compiled blocks hold (see `SLOTS`).

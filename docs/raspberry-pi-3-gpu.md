@@ -464,7 +464,10 @@ missed it. Now every core reads the counter as at least the latest value any oth
 were), so the counter never runs backwards between cores, also across a snapshot
 (`counter_reads_after_restore`; the tests `the_counter_never_runs_backwards_between_cores` and
 `a_restore_does_not_take_the_counter_back` in `bcm2837`). With a thread per core the clock
-is the host's, the same for all cores, and the stall never happened.
+is the host's, the same for all cores, and the stall never happened. The floor is not quite
+gone there: one set during one-thread turns (under a debugger, say) stays in effect after a
+switch to a thread per core, so a core's counter reads can stand still for at most about one
+turn (20 µs) after the switch.
 
 **Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
 desktop, before the plymouth fix): a third of it was the script's own `wait-pixel`, which composed
@@ -494,6 +497,12 @@ after. The rest is the CPU JIT's code and its dispatch.
   operand of `fadd`/`fsub` the flags differ too (the hardware's ±Inf sets C or N, our NaN
   none), and for `ftoi` out of range (the hardware's 0 sets Z; our INT_MAX none, INT_MIN N).
   `vc4-3d/src/tests/flags.rs` counts all of these.
+- The regfile-A 32-bit saturating pack (pack 8) after `sub`: VC4C's table (its saturated
+  column) has the hardware saturate every signed overflow of a subtraction to the other end
+  (0x80000000 - 1 gives 0x7fffffff, 0 - 0x80000000 gives 0x80000000), where the model clamps
+  the exact difference; 38 of the table's 225 `sub` pairs differ. After `add` the model gives
+  the table's results. `sat32_matches_the_hardware_table` in `vc4-3d/src/tests/flags.rs` counts
+  them, with the JIT and without.
 - The multiply pipe's flags (`sf` with the add pipe idle) are not verified: VC4C's table took
   them from the add pipe. `fmul` sets them from the result as a float (C above zero) and `mul24`
   and the 8-bit operations Z and N from the bits with C clear; VC4C's emulator has C never set

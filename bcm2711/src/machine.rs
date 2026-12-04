@@ -519,6 +519,9 @@ impl Machine {
         }
         self.soc.cur = k;
         self.next_check = 0;
+        // its turn starts at the round's start, maybe before times the others have already read
+        // from the counter: it must not read the counter behind them
+        arm_a64::sysreg::set_counter_floor(&mut self.cpus, k);
     }
 
     fn update_irqs(&mut self) {
@@ -1021,6 +1024,10 @@ impl Machine {
             let old = &mut self.cpus[k];
             (c.jit_off, c.crypto) = (old.jit_off, old.crypto);
             c.watch = std::mem::take(&mut old.watch);
+            // the old core's JIT goes with it: the new one takes its lane of the compiled-pages
+            // map (its bits are only too high, and clear on the next IC IVAU of each page), so
+            // loads do not use up the lanes
+            c.take_code_pages_from(old);
             self.cpus[k] = c;
             self.state[k] = CoreState::Off;
         }
@@ -1033,6 +1040,8 @@ impl Machine {
             self.cpus[0].load_state(&mut r).map_err(e)?;
             self.state[0] = CoreState::Run;
         }
+        // what the cores read from the counter before the snapshot is not in it
+        arm_a64::sysreg::counter_reads_after_restore(&mut self.cpus, now);
         self.soc.gic.load_state(&mut r).map_err(e)?;
         self.soc.uart.load_state(&mut r).map_err(e)?;
         self.soc.mbox.load_state(&mut r).map_err(e)?;
@@ -1094,5 +1103,79 @@ impl Machine {
         self.next_check = 0;
         self.soc.dirty = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two cores' counter slots, then the count of reads behind the other core's
+    /// (`arm_a64::sysreg::COUNTER_TEST_LOOP`)
+    const SLOTS: u64 = 0x20000;
+
+    /// Two cores running `COUNTER_TEST_LOOP` (with the block JIT if `jit`; None: the host has none).
+    fn counter_loop_machine(jit: bool) -> Option<Machine> {
+        let mut m = Machine::with_cpus(64 << 20, 2);
+        if jit && !m.enable_jit() { return None; }
+        m.load(0x10000, &arm_a64::sysreg::COUNTER_TEST_LOOP.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        m.boot_linux(0x10000, SLOTS);
+        m.cpu_on(0, 1, 0x10000, SLOTS + 8);
+        Some(m)
+    }
+
+    fn word(m: &Machine, a: u64) -> u64 { u64::from_le_bytes(m.soc.ram[a as usize..a as usize + 8].try_into().unwrap()) }
+
+    /// The cores take turns on one thread, each on its own clock, every turn from the round's
+    /// start: a core must still never read the counter behind a value another core already read
+    /// (it is one system counter; Linux's vDSO turns a counter one cycle behind into a time
+    /// (mult mod 256) x 2^32 ns ahead, 691 s at 54 MHz).
+    #[test]
+    fn the_counter_never_runs_backwards_between_cores() {
+        // interpreted, and with the block JIT where the host has one
+        for jit in [false, true] {
+            let Some(mut m) = counter_loop_machine(jit) else { continue };
+            for _ in 0..4 { assert!(matches!(m.run(1_000_000), Stop::Budget)); }
+            assert!(m.cpus.iter().all(|c| c.instret > 1_900_000), "both cores ran their share");
+            // two cores sharing 4 M instructions: 2 ms each, 108 000 ticks of 54 MHz
+            let last = word(&m, SLOTS).max(word(&m, SLOTS + 8));
+            assert!((107_000..=109_000).contains(&last), "counter {last}");
+            assert_eq!(word(&m, SLOTS + 16), 0, "reads of the counter behind another core's (JIT {jit})");
+        }
+    }
+
+    /// A snapshot taken in the middle of a round: core 0 has finished its turn, up to a turn ahead
+    /// of the machine's time, and read the counter there. After the restore core 1 (stepped as a
+    /// debugger would after loading it) must not read the counter behind that.
+    #[test]
+    fn a_restore_does_not_take_the_counter_back() {
+        let mut m = counter_loop_machine(false).unwrap();
+        assert!(matches!(m.run(1_031_000), Stop::Budget));
+        assert!(m.cpus[0].now_ns() > m.now, "core 0 is ahead of the machine's time at the snapshot");
+        let snap = m.save();
+        let mut n = Machine::with_cpus(64 << 20, 2);
+        n.restore(&snap).unwrap();
+        // a few passes of core 1's loop: each loads core 0's last read before reading the counter
+        for _ in 0..40 { n.debug_step(1); }
+        assert!(n.cpus[1].instret >= m.cpus[1].instret + 40, "core 1 stepped");
+        assert_eq!(word(&n, SLOTS + 16), word(&m, SLOTS + 16), "reads of the counter behind core 0's after the restore");
+    }
+
+    /// A snapshot load rebuilds the cores: each takes the old core's lane of the compiled-pages
+    /// map, so loads do not use up the lanes (before, every load of a four-core Pi took four new
+    /// ones, and from the fourth load on new cores shared the lane that is never cleared).
+    #[test]
+    fn snapshot_loads_keep_the_cores_lanes() {
+        let Some(mut m) = counter_loop_machine(true) else { return };
+        assert!(matches!(m.run(1_000_000), Stop::Budget));
+        let claimed = m.cpus[0].code_lanes_claimed();
+        assert!(claimed >= 1, "a core compiled");
+        let snap = m.save();
+        for k in 0..5 {
+            m.restore(&snap).unwrap();
+            // the JIT starts empty: the cores compile again
+            assert!(matches!(m.run(1_000_000), Stop::Budget));
+            assert_eq!(m.cpus[0].code_lanes_claimed(), claimed, "lanes claimed after load {k}");
+        }
     }
 }

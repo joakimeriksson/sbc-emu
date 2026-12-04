@@ -523,10 +523,12 @@ fn psci_cpu_on_keeps_the_lane_with_the_jit() {
 }
 
 #[test]
-fn going_onto_threads_the_jit_keeper_owns_the_shared_code() {
+fn going_onto_threads_the_jit_keeper_drops_the_shared_code() {
     // single-threaded, one JIT passes between the cores: core 1 compiles f into it under its
-    // lane, then core 0 keeps it as the cores go onto their own threads. Core 1 dropping its
-    // lane (a broadcast it applies) must not make the page look free while core 0 runs f.
+    // lane (without the host barriers a thread per core needs), then core 0 keeps it as the
+    // cores go onto their own threads. That code is dropped, and what core 0 compiles from then
+    // on is under its own lane: core 1 dropping its lane (a broadcast it applies) must not make
+    // the page look free while core 0 runs f.
     let mut ram = FlatRam::new(0, RAM);
     ram.load(LOAD, &assemble(&format!("nop\n{LANE_PROG}"))).unwrap();
     let map = Cpu::code_page_map(RAM as u64);
@@ -542,6 +544,9 @@ fn going_onto_threads_the_jit_keeper_owns_the_shared_code() {
         c.enter_threaded();
         if c.jit.is_none() { c.enable_jit(); }
     }
+    assert!(!c0.jit.as_ref().unwrap().has_block(LOAD + 0x5000), "the code compiled on one thread is gone");
+    assert!(!run_at_brk(&mut c0, &mut ram, 0x3000));
+    assert!(c0.jit.as_ref().unwrap().has_block(LOAD + 0x5000), "core 0 compiled f again");
     c1.jit_invalidate(F_PAGE);
     assert!(run_at_brk(&mut c2, &mut ram, 0x3800), "core 0 holds f");
     c0.jit_invalidate(F_PAGE);

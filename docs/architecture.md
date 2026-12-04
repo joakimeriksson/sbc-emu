@@ -89,11 +89,15 @@ its own clock from the round's start, so it could read the generic counter a few
 behind a value another core read in the same round; Linux's arm64 vDSO turns a counter one cycle
 behind its timekeeper into a jump ahead of (mult mod 256) x 2^32 ns before NTP adjusts mult: 365 s
 at 19.2 MHz (Pi 3, Jetson Nano), 691 s at 54 MHz (Pi 4), 734 s at 24 MHz (Orange Pi 5) ([the Pi 3's
-plymouth stall](raspberry-pi-3-gpu.md#results-in-the-guest)). The Raspberry Pi 3 sets each core's
-counter floor (`arm_a64::sysreg::set_counter_floor`) before its turn, so there the counter never
-runs backwards between cores; the Pi 4, the Orange Pi 5 and the Jetson Nano do not yet. The Jetson
-Orin Nano keeps one sequential clock that every core catches up to, and the Orange Pi One (H3), the
-Tinker Board (RK3288) and the Orange Pi RV (JH7110) one counter shared by their cores. The
+plymouth stall](raspberry-pi-3-gpu.md#results-in-the-guest)). So these boards set each core's
+counter floor (`arm_a64::sysreg::set_counter_floor`, the latest time another core has read the
+counter at) before its turn, and after a snapshot load make every core's last read the latest time
+any core's clock had reached (`counter_reads_after_restore`; the Jetson Nano has no snapshots):
+the counter never runs backwards between cores (the tests
+`the_counter_never_runs_backwards_between_cores` in each of these boards, and
+`a_restore_does_not_take_the_counter_back`). The Jetson Orin Nano keeps one sequential clock that
+every core catches up to, and the Orange Pi One (H3), the Tinker Board (RK3288) and the Orange Pi
+RV (JH7110) one counter shared by their cores. The
 Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can instead run a host thread per core
 (`--threads multi`): faster, and no longer repeatable.
 

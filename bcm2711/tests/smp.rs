@@ -129,3 +129,83 @@ fn cpu_on_keeps_the_compiled_pages_map() {
         }
     }
 }
+
+/// Core 0 starts core 1 at `first`, which runs a loop, counts itself done and powers off; then
+/// at `second`, other code, the same way. Each life compiles its own loop.
+fn two_lives() -> Vec<u8> {
+    assemble(r#"
+.text
+_start:
+    adr x9, done
+    adr x10, first
+    bl start1
+1:  ldar x7, [x9]
+    cbz x7, 1b
+    adr x10, second
+    bl start1
+2:  ldar x7, [x9]
+    cmp x7, #2
+    b.ne 2b
+    hlt #1
+// CPU_ON(core 1, x10), again while core 1 is not off yet (ALREADY_ON)
+start1:
+    movz x0, #0x0003
+    movk x0, #0xc400, lsl #16
+    mov x1, #1
+    mov x2, x10
+    mov x3, #0
+    smc #0
+    cbnz x0, start1
+    ret
+first:
+    mov x6, #1000
+3:  add x5, x5, #1
+    subs x6, x6, #1
+    b.ne 3b
+    b off
+second:
+    mov x6, #1000
+4:  add x5, x5, #2
+    sub x6, x6, #1
+    cbnz x6, 4b
+off:
+    adr x9, done
+5:  ldaxr x7, [x9]
+    add x7, x7, #1
+    stlxr w8, x7, [x9]
+    cbnz w8, 5b
+    movz x0, #0x0002
+    movk x0, #0x8400, lsl #16
+    smc #0
+    b off
+.balign 64
+done: .quad 0
+"#)
+}
+
+/// A core started again by PSCI CPU_ON keeps its lane of the compiled-pages map: its second life
+/// compiles new code under the first life's lane, so only two lanes are claimed (core 0's and
+/// core 1's), not a new one per CPU_ON.
+#[test]
+fn cpu_on_keeps_the_cores_lane() {
+    for multi in [false, true] {
+        let mut m = Machine::with_cpus(64 << 20, 2);
+        m.load(0x8_0000, &two_lives());
+        m.boot_linux(0x8_0000, 0);
+        m.multi = multi;
+        if !m.enable_jit() { return; }
+        let mut done = false;
+        for _ in 0..20_000 {
+            match m.run(2_000_000) {
+                Stop::Budget => {}
+                Stop::Idle(t) => m.idle_until(t),
+                Stop::Hlt(1) => { done = true; break; }
+                s => panic!("stopped: {s:?}"),
+            }
+        }
+        assert!(done, "core 1 lived twice (multi {multi})");
+        let (l0, l1) = (m.cpus[0].code_lane(), m.cpus[1].code_lane());
+        assert!(l0.is_some() && l1.is_some() && l0 != l1, "lanes {l0:?} {l1:?} (multi {multi})");
+        assert_eq!(m.cpus[0].code_lanes_claimed(), 2, "lanes claimed (multi {multi})");
+    }
+}
