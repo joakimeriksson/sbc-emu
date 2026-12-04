@@ -42,16 +42,7 @@ impl SerialBoard for allwinner_h3::Machine {
         if self.soc.display.frames > 0 {
             eprintln!("[{tag}] HDMI: {} frames scanned out", self.soc.display.frames);
         }
-        let stats: Vec<(u64, u64, u64)> = self.cpus.iter().filter_map(|c| c.jit_stats()).collect();
-        if !stats.is_empty() {
-            let sum = |f: fn(&(u64, u64, u64)) -> u64| stats.iter().map(f).sum::<u64>();
-            eprintln!(
-                "[{tag}] JIT: {} blocks compiled, {} runs, {} dropped by code writes",
-                sum(|s| s.0),
-                sum(|s| s.1),
-                sum(|s| s.2)
-            );
-        }
+        a32_jit_report(tag, &self.cpus);
         if std::env::var("SBC_JIT_PROFILE").is_ok_and(|v| v == "1") {
             for (word, slow, n) in arm_a32::jit::profile_fallbacks().into_iter().take(40) {
                 eprintln!("[{tag}]   interpreted {word:#010x}{} x{n}", if slow { " (micro-TLB miss)" } else { "" });
@@ -64,6 +55,24 @@ impl SerialBoard for allwinner_h3::Machine {
     }
     fn screen(&mut self) -> Option<&mut dyn Screen> {
         Some(self)
+    }
+}
+
+/// The 32-bit cores' JIT counters, summed: blocks compiled, block runs, blocks dropped by code
+/// writes, and the guest instructions that ran in compiled code against those interpreted
+/// (the instructions compiled code hands to the interpreter count as compiled).
+pub(crate) fn a32_jit_report(tag: &str, cpus: &[arm_a32::Cpu]) {
+    let (mut blocks, mut runs, mut dropped, mut compiled, mut all) = (0, 0, 0, 0, 0);
+    for c in cpus {
+        let (Some((b, r, d)), Some(i)) = (c.jit_stats(), c.jit_insns()) else { continue };
+        (blocks, runs, dropped, compiled, all) = (blocks + b, runs + r, dropped + d, compiled + i, all + c.instret);
+    }
+    if all > 0 {
+        eprintln!(
+            "[{tag}] JIT: {blocks} blocks compiled, {runs} runs, {dropped} dropped by code writes; {compiled} instructions compiled, {} interpreted ({:.2}%)",
+            all.saturating_sub(compiled),
+            all.saturating_sub(compiled) as f64 * 100.0 / all as f64
+        );
     }
 }
 
