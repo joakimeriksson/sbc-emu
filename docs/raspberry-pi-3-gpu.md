@@ -464,7 +464,10 @@ missed it. Now every core reads the counter as at least the latest value any oth
 were), so the counter never runs backwards between cores, also across a snapshot
 (`counter_reads_after_restore`; the tests `the_counter_never_runs_backwards_between_cores` and
 `a_restore_does_not_take_the_counter_back` in `bcm2837`). With a thread per core the clock
-is the host's, the same for all cores, and the stall never happened.
+is the host's, the same for all cores, and the stall never happened. The floor is not quite
+gone there: one set during one-thread turns (under a debugger, say) stays in effect after a
+switch to a thread per core, so a core's counter reads can stand still for at most about one
+turn (20 µs) after the switch.
 
 **Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
 desktop, before the plymouth fix): a third of it was the script's own `wait-pixel`, which composed

@@ -343,9 +343,6 @@ impl Jit {
     #[doc(hidden)]
     pub fn hot_set_of(&self, pc: u64) -> usize { hot_set(pc, self.hot_mask) }
 
-    /// The physical pages this JIT holds compiled code from.
-    pub(crate) fn code_pages_held(&self) -> Vec<u64> { self.pages.keys().copied().collect() }
-
     /// Tests: whether a block starting at virtual `pc` is compiled.
     #[doc(hidden)]
     pub fn has_block(&self, pc: u64) -> bool { self.blocks.keys().any(|k| k.0 == pc) }

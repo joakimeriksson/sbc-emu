@@ -1196,6 +1196,10 @@ impl Machine {
             let mut c = self.fresh_cpu(k);
             c.jit_off = self.cpus[k].jit_off;
             c.watch = std::mem::take(&mut self.cpus[k].watch);
+            // the old core's code is gone (the one JIT was flushed above): the new one takes its
+            // lane of the compiled-pages map (its bits are only too high, and clear on the next
+            // IC IVAU of each page), so loads do not use up the lanes
+            c.take_code_pages_from(&self.cpus[k]);
             self.cpus[k] = c;
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;
@@ -1384,5 +1388,23 @@ mod tests {
         for _ in 0..40 { n.debug_step(1); }
         assert!(n.cpus[1].instret >= m.cpus[1].instret + 40, "core 1 stepped");
         assert_eq!(word(&n, 0x20010), word(&m, 0x20010), "reads of the counter behind core 0's after the restore");
+    }
+
+    /// A snapshot load rebuilds the cores: each takes the old core's lane of the compiled-pages
+    /// map, so loads do not use up the lanes (before, every load of a four-core Pi took four new
+    /// ones, and from the fourth load on new cores shared the lane that is never cleared).
+    #[test]
+    fn snapshot_loads_keep_the_cores_lanes() {
+        let Some(mut m) = counter_loop_machine(true) else { return };
+        assert!(matches!(m.run(1_000_000), Stop::Budget));
+        let claimed = m.cpus[0].code_lanes_claimed();
+        assert!(claimed >= 1, "a core compiled");
+        let snap = m.save().unwrap();
+        for k in 0..5 {
+            m.restore(&snap).unwrap();
+            // the JIT starts empty: the cores compile again
+            assert!(matches!(m.run(1_000_000), Stop::Budget));
+            assert_eq!(m.cpus[0].code_lanes_claimed(), claimed, "lanes claimed after load {k}");
+        }
     }
 }

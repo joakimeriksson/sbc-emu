@@ -43,8 +43,10 @@ an `IC IVAU` only while one of them may hold code from the page: `code_pages` ha
 for each core, covering the code of the JIT it holds and of its 32-bit JIT. The core sets it
 before either JIT reads bytes from the page and clears it when it drops its code there (only
 the core itself writes its bit, so no core can erase another's mark); where a JIT changes
-hands, the lane follows the code (PSCI CPU_ON keeps the core's lane with its JIT, and going
-onto threads the core that keeps the shared JIT marks all its pages). A
+hands, the lane follows the code (PSCI CPU_ON keeps the core's lane with its JIT, as does each
+core a snapshot load rebuilds). Going onto threads, every core drops the code it compiled on one
+thread: the core that keeps the shared JIT flushes it, and each core its 32-bit JIT (code compiled
+on one thread has no host barriers for DSB/DMB and no acquire/release for LDAR/STLR). A
 loop that cleans a page line by line passes it on once, not 64 times (with a thread per core:
 until the other cores have applied the first). With SCTLR_EL1.UCT = 0, EL0's CTR_EL0 reads
 trap. Not modelled: SCTLR_EL1.DZE = 0 (DC ZVA at EL0 always zeroes, and DCZID_EL0.DZP reads 0:
