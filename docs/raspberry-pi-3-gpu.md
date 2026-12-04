@@ -402,7 +402,8 @@ turn starts at the round's start, so a core could read CNTVCT a few µs behind a
 had read in the same round. On hardware the counter is one clock for every core, and Linux's vDSO
 relies on that: `clock_gettime` computes `(cycles - cycle_last) & mask` with the 56-bit mask, so a
 counter one cycle behind the timekeeper's `cycle_last` gives a delta of 2^56 - 1, and with the
-19.2 MHz clocksource's `mult` (873813333, shift 24) that wraps in 64 bits to 365.07 s ahead.
+19.2 MHz clocksource's `mult` before NTP adjusts it (873813333, shift 24) that wraps in 64 bits to
+365.07 s ahead ((mult mod 256) x 2^32 ns; arm64's vDSO has no overflow guard, x86's has).
 plymouthd's event loop takes "now" once and then runs every timer due by then; its frame timer
 re-arms itself 20 ms after the real now, still before that "now", so the loop ran frame after
 frame (each one tty and VT ioctls: `flush_head` sets the graphics mode and the terminal's input
@@ -413,9 +414,11 @@ blocked tasks' kernel stacks from their saved context): the initramfs's `plymout
 Whether it happened depended on where the tick landed against a vDSO read on another core: other
 quanta (`SBC_QUANTUM`), `--smp 1`, an extra word on the command line or `plymouth.debug` all
 missed it. Now every core reads the counter as at least the latest value any other core has read
-(`counter_floor_ns` in `arm-a64`, set by the machine before each turn; the core's own clock, its
-turn and its timers stay as they were), so the counter never runs backwards between cores
-(`the_counter_never_runs_backwards_between_cores` in `bcm2837`). With a thread per core the clock
+(`counter_floor_ns` in `arm-a64`, set by the machine before each turn with
+`arm_a64::sysreg::set_counter_floor`; the core's own clock, its turn and its timers stay as they
+were), so the counter never runs backwards between cores, also across a snapshot
+(`counter_reads_after_restore`; the tests `the_counter_never_runs_backwards_between_cores` and
+`a_restore_does_not_take_the_counter_back` in `bcm2837`). With a thread per core the clock
 is the host's, the same for all cores, and the stall never happened.
 
 **Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
