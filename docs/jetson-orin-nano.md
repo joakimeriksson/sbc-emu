@@ -130,6 +130,19 @@ differing scenes, `-trt` with YOLOv8n's detections matching) and the JetPack str
 (`tests/gpu/run-orin-samples.sh`) runs in `single` by default; `SBC_EMU` set to a wrapper that adds `--threads multi`
 runs it in `multi` ([below](#nvidias-cuda-samples)).
 
+In `single`, `--fast-time` (or `SBC_IDLE=fast-time`) keeps the time the guest got ahead of the
+wall clock while it computed from being slept off at its next idle moment
+([architecture.md](architecture.md#time-and-threads)). The `tests/gpu/run-orin-*.sh` runners
+turn it on (`SBC_IDLE=paced` turns it off). Host seconds, A/B pairs back to back on an
+Apple M5 Max shared with other builds (load 10-19), main d526925 against `--fast-time`:
+
+| Run (`single`) | Paced (default) | `--fast-time` |
+|---|---|---|
+| `scripts/jetson-orin-nano-shell.txt` (Alpine boot) | 1.62 / 1.62 / 1.63 | 1.26 / 1.26 / 1.31 |
+| CPU-bound jobs in the Alpine fixture (dd, six dd, sh loop, six sh loops, 3,000 fork+exec; 98.4 s of guest time) | 102.1 / 101.5 | 50.7 / 48.0 |
+| `tests/gpu/run-orin-cuda.sh`, the emulator's part | 3.5 / 3.6 | 2.6 / 2.3 |
+| `tests/gpu/run-orin-gl.sh` (one run each; same scenes differ in both) | 127.0 | 108.5 |
+
 ## USB
 
 `--usb-drive IMAGE` plugs a USB stick into the board, `--camera` plugs in a webcam

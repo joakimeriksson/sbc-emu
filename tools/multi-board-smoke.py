@@ -37,6 +37,8 @@ def main():
             "--ram-mb", "256", "--smp", "4", "--net", "none", "--no-display",
             "--display", "fb", "--no-bluetooth", "--threads", mode, "--seed", "42",
             "--script", str(script), "--timeout", "30",
+            # results, not timing: computation is not paid back as sleep
+            "--fast-time",
         ]
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=40)

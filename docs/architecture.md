@@ -97,6 +97,27 @@ Tinker Board (RK3288) and the Orange Pi RV (JH7110) one counter shared by their 
 Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can instead run a host thread per core
 (`--threads multi`): faster, and no longer repeatable.
 
+On one thread the clock counts 1 ns per instruction, over all cores. A host that runs more
+than 1 G guest instructions per second (the AArch64 JIT runs about 2 G) puts the guest ahead
+of the wall clock while it computes, and by default the next idle wait lasts until the wall
+clock has caught up: the computation is paid back as sleep. `--fast-time` (on every board's
+`run`, or `SBC_IDLE=fast-time`) drops that lead when an idle wait starts, so only the idle time
+itself is waited out: a guest `sleep 1` still takes one second, but a shell loop that computes
+for 3 s of guest time in 1 s of host time no longer sleeps the other 2 s at the next prompt.
+The tradeoff: the guest's clock ends up ahead of the host's by all the lead it built up (its
+date runs fast, and timers that count guest time, such as the virtual network's TCP
+retransmit and idle timeouts, pass sooner in host time while it computes, as they already did
+between idle moments). Guest time stays monotonic; `--timeout` and `wait-idle` still count
+host time, and a script's `sleep` guest time, as before. In the
+script log `t=` is the guest's time and `wall=` the host's, so with `--fast-time` `t=` can be
+the larger. It is meant for runs that check results rather than timing: the Orin test
+runners in `tests/gpu/run-orin-*.sh` and `tools/multi-board-smoke.py` turn it on
+(`SBC_IDLE=paced` turns it off there). Interactive runs keep the default.
+`SBC_IDLE=skip` goes further: an idle guest's clock jumps to its next timer at once, so a guest
+`sleep 1` takes no time at all. With `--threads multi` guest time follows the host's clock and
+`--fast-time` changes nothing. The browser keeps the default pacing: its WebAssembly JIT runs
+under 1 G instructions per second, so the guest is seldom ahead.
+
 ## Adding a board
 
 1. A SoC crate with a `Machine` on an existing core, its devices (from `peripherals` where
