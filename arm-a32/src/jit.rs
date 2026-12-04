@@ -368,7 +368,8 @@ const FRONT: usize = 1 << 14;
 const HOT_SETS: usize = 1 << 13;
 const HOT_WAYS: usize = 2;
 /// The count of a block that was compiled: it compiles again at once if it is dropped and
-/// runs again, and it is the first entry of its set to make room for another block.
+/// runs again, and after a free entry it is the first of its set to make room for another
+/// block.
 const HOT_DONE: u32 = u32::MAX;
 /// A set's aging step: when its newcomer count reaches `HOT_AGE`, the entry that stays loses
 /// one, and the count starts again at a pseudo-random 0..=15 (so a step comes every 9 to 24
@@ -499,8 +500,8 @@ impl Jit {
     /// Count one execution of block `k` (not compiled); true once it is hot.
     ///
     /// A set holds `HOT_WAYS` (2) blocks with their own counts. A block that is not in its set
-    /// starts at 1 in a free or compiled block's entry, else in the entry with the lower count
-    /// (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
+    /// starts at 1 in a free entry (or one aged to 0), else in a compiled block's entry, else in
+    /// the entry with the lower count (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
     /// and a block that runs once never gets a count it did not earn. Aging steps, every 9 to
     /// 24 newcomers to the set (16.5 on average, pseudo-random: see `HOT_AGE`), lower the entry
     /// that stays by one. What holds:
@@ -526,7 +527,8 @@ impl Jit {
             }
             None => {
                 let eff = |c: u32| if c == HOT_DONE { 0 } else { c };
-                let i = (0..HOT_WAYS).min_by_key(|&i| eff(set[i].2)).unwrap_or(0);
+                // a free entry (or one aged to 0) before a compiled block's: its marker stays
+                let i = (0..HOT_WAYS).min_by_key(|&i| (eff(set[i].2), set[i].2 == HOT_DONE)).unwrap_or(0);
                 set[i] = (k.0, k.1, 1);
                 let m = &mut self.hot_miss[si];
                 *m += 1;

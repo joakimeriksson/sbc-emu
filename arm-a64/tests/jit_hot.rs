@@ -310,3 +310,48 @@ fn a_periodic_stream_of_one_off_code_does_not_keep_a_block_out() {
         assert!(stuck.is_empty(), "hot {hot}, sets {sets:?}: A not compiled after {runs} runs in phases {stuck:?}");
     }
 }
+
+/// A compiled block's entry outlives a newcomer while the other entry of its set is free: the
+/// newcomer takes the free one, so the compiled block, invalidated and run again, is compiled
+/// again at once. (Both used to count as 0 with the tie to way 0, so the newcomer took the
+/// compiled block's entry and the block had to earn `hot` runs again.)
+#[test]
+fn a_newcomer_takes_a_free_entry_before_a_compiled_blocks() {
+    if !available() { return; }
+    // one set: x (a loop of its own) and y after it (add x4; brk), where x's block exits
+    let (x, y) = (0x10_0000u64, 0x10_000cu64);
+    let mut ram = FlatRam::new(0, RAM);
+    put(&mut ram, x, ADD_X0_1);
+    put(&mut ram, x + 4, SUBS_X1_1);
+    put(&mut ram, x + 8, b_ne(x + 8, x));
+    put(&mut ram, y, ADD_X4_1);
+    put(&mut ram, y + 4, BRK0);
+    let mut cpu = Cpu::new();
+    cpu.brk_to_host = true;
+    cpu.ram = ram.mem.as_mut_ptr();
+    cpu.ram_len = ram.mem.len() as u64;
+    cpu.el = 1;
+    cpu.jit = jit::Jit::with(64 << 20, 8);
+    cpu.jit.as_deref_mut().unwrap().set_hot_sets(1);
+    cpu.chain_until = arm_a64::UNBOUNDED;
+    let mut go = |cpu: &mut Cpu, ram: &mut FlatRam, iters: u64| {
+        cpu.pc = x;
+        cpu.x[1] = iters;
+        loop {
+            match cpu.step(ram) {
+                Ok(()) => {}
+                Err(Trap::Brk(0)) => return,
+                Err(t) => panic!("{t:?} at pc {:#x}", cpu.pc),
+            }
+        }
+    };
+    // x runs 10 times: compiled at its 8th run, into way 0 of the empty set; y is a newcomer
+    go(&mut cpu, &mut ram, 10);
+    assert!(jit_of(&cpu).has_block(x) && !jit_of(&cpu).has_block(y));
+    cpu.jit.as_deref_mut().unwrap().invalidate_page(x >> 12);
+    assert!(!jit_of(&cpu).has_block(x));
+    // x runs once more: compiled at once if its entry is still there
+    go(&mut cpu, &mut ram, 1);
+    assert_eq!((cpu.x[0], cpu.x[4]), (11, 2));
+    assert!(jit_of(&cpu).has_block(x), "the newcomer took the compiled block's entry while the other was free");
+}
