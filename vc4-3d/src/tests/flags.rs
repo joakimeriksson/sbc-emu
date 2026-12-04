@@ -1,8 +1,9 @@
-//! The flags of the add pipe's operations (`sf`), with the JIT and without: against VC4C's table
-//! of results and flags measured on a Pi (`vc4c_hw.rs`), and against VC4C's emulator
-//! (`src/asm/OpCodes.cpp`, translated below) over edge values.
+//! The add pipe's results and flags (`sf`), with the JIT and without: against VC4C's table of
+//! results and flags measured on a Pi (`vc4c_hw.rs`), against VC4C's emulator
+//! (`src/asm/OpCodes.cpp`, translated below) over edge values, and the float adder's and
+//! conversions' rules over edge and random values against references made another way.
 
-use super::vc4c_hw::{OPERANDS, SATURATED, TABLES};
+use super::vc4c_hw::{MUL_RESULTS, OPERANDS, SATURATED, TABLES};
 use crate::asm::*;
 use crate::mem::Mem;
 use crate::qpu::{self, op, Code, Env, Qpu, Stop};
@@ -20,7 +21,10 @@ fn run_op(o: u8, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
 
 /// Instruction `i`, which reads ra1 and rb2 and writes ra5, on every pair `(a[k], b[k])` as
 /// `run_op`.
-fn run_insn(i: I, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
+fn run_insn(i: I, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> { run_insn_to(i, a, b, jit, false) }
+
+/// `run_insn`, the result read from rb5 if `file_b` (a multiply-pipe instruction's destination).
+fn run_insn_to(i: I, a: &[u32], b: &[u32], jit: bool, file_b: bool) -> Vec<(u32, u8)> {
     crate::jit::set_enabled(jit);
     let mut p = vec![i];
     p.extend_from_slice(&end());
@@ -41,7 +45,7 @@ fn run_insn(i: I, a: &[u32], b: &[u32], jit: bool) -> Vec<(u32, u8)> {
         let mut code = Code::default();
         assert_eq!(q.run(&mut code, &mut Mem::new(&mut ram), &mut NoEnv, 100), Stop::End);
         for l in 0..ca.len() {
-            out.push((q.ra[5][l], (q.z >> l & 1 | (q.n >> l & 1) << 1 | (q.c >> l & 1) << 2) as u8));
+            out.push((if file_b { q.rb[5][l] } else { q.ra[5][l] }, (q.z >> l & 1 | (q.n >> l & 1) << 1 | (q.c >> l & 1) << 2) as u8));
         }
     }
     if jit && crate::jit::enabled() {
@@ -55,99 +59,294 @@ fn flags(f: u8) -> String {
     format!("{}{}{}", if f & 2 != 0 { "n" } else { "" }, if f & 4 != 0 { "c" } else { "" }, if f & 1 != 0 { "z" } else { "" })
 }
 
-/// Every add-pipe operation on VC4C's measured operands: our flags are the hardware's wherever
-/// our result is. Results are the hardware's too, except where the model is known to differ
-/// (counted, so that a change shows): `fadd`, `fsub` and `itof` round to nearest (the hardware
-/// truncates: one step nearer zero) and `fadd` and `fsub` keep -0 (the hardware gives +0), with
-/// the hardware's flags all the same; `fadd` and `fsub` follow IEEE with NaN operands (the
-/// hardware gives an infinity) and `ftoi` saturates out of range (the hardware gives 0), with
-/// other flags.
+/// Every add-pipe operation on VC4C's measured operands, with the JIT and without: the
+/// hardware's results and flags, every one of them (`fadd`, `fsub` and `itof` truncating, a NaN
+/// operand of `fadd`/`fsub` giving an infinity, their zero sums +0, `ftoi` out of range 0: see
+/// `qpu::fadd`).
 #[test]
 fn flags_match_the_hardware_table() {
     let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let mut differ = Vec::new();
     for &(o, name, res, fl) in TABLES {
         let fl = fl.as_bytes();
         let (a, b): (Vec<u32>, Vec<u32>) = if res.len() == 15 { (OPERANDS.to_vec(), vec![0; 15]) } else { pairs(&OPERANDS) };
         for jit in [false, true] {
             let got = run_op(o, &a, &b, jit);
-            // results that differ: with a NaN operand (and of those, how many flags differ too),
-            // -0, rounding, ftoi out of range (flags differing)
-            let mut n = [0; 6];
             for k in 0..res.len() {
                 let (r, f) = got[k];
                 let ctx = format!("jit {jit}: {:#x} {name} {:#x} = {r:#x}", a[k], b[k]);
-                let (want, same_flags) = (fl[k] - b'0', f == fl[k] - b'0');
-                if r == res[k] {
-                    assert_eq!(flags(f), flags(want), "{ctx}: flags");
-                    continue;
-                }
-                let (x, y) = (f32::from_bits(a[k]), f32::from_bits(b[k]));
-                let float = o == op::FADD || o == op::FSUB;
-                if float && (x.is_nan() || y.is_nan()) {
-                    n[0] += 1;
-                    n[1] += !same_flags as usize;
-                } else if float && r == 0x8000_0000 && res[k] == 0 {
-                    // the hardware's +0 and our -0 set the same flags
-                    assert_eq!(flags(f), flags(want), "{ctx}, the hardware's +0: flags");
-                    n[2] += 1;
-                } else if (float || o == op::ITOF) && r >> 31 == res[k] >> 31 && (r & 0x7fff_ffff).wrapping_sub(1) == res[k] & 0x7fff_ffff {
-                    // rounded the other way: the same sign and the same flags
-                    assert_eq!(flags(f), flags(want), "{ctx}, the hardware's {:#x}: flags", res[k]);
-                    n[3] += 1;
-                } else if o == op::FTOI && !(x.abs() < 2147483648.0) {
-                    n[4] += 1;
-                    n[5] += !same_flags as usize;
-                } else {
-                    panic!("{ctx}, the hardware's {:#x}", res[k]);
-                }
-            }
-            if n != [0; 6] {
-                differ.push((name, jit, n));
+                assert_eq!(r, res[k], "{ctx}: the hardware's {:#x}", res[k]);
+                assert_eq!(flags(f), flags(fl[k] - b'0'), "{ctx}: flags");
             }
         }
     }
-    // (NaN operand, of those with other flags, -0, rounding, ftoi out of range, of those with
-    // other flags): with a NaN operand the hardware gives an infinity (C or N set), ours a NaN
-    // (no flags); out of range the hardware's ftoi gives 0 (Z), ours INT_MAX (none) or INT_MIN (N)
-    let known = [("fadd", [56, 56, 1, 12, 0, 0]), ("fsub", [56, 56, 6, 10, 0, 0]), ("ftoi", [0, 0, 0, 0, 2, 2]), ("itof", [0, 0, 0, 1, 0, 0])];
-    let known: Vec<_> = known.iter().flat_map(|&(name, n)| [(name, false, n), (name, true, n)]).collect();
-    assert_eq!(differ, known);
 }
 
 /// `add` and `sub` through the regfile-A 32-bit saturating pack (pack 8) on VC4C's measured
-/// operands (its `resultSaturated` column), with the JIT and without: the results are the
-/// hardware's, except where the model is known to differ (counted, so that a change shows). The
-/// model saturates the exact result; the hardware's `sub` saturates every overflow to the other
-/// end (`0x80000000 - 1` gives `0x80000000` on the model and `0x7fffffff` on the hardware,
-/// `0 - 0x80000000` the reverse), its `add` as the model does. The model is not changed yet.
+/// operands (its `resultSaturated` column), with the JIT and without: the hardware's results, an
+/// overflow saturated by C (`qpu::sat32`: `0x80000000 - 1` gives `0x7fffffff`, `0 - 0x80000000`
+/// gives `0x80000000`); then overflows at the ends beyond the table.
 #[test]
 fn sat32_matches_the_hardware_table() {
     let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let (a, b) = pairs(&OPERANDS);
-    let mut differ = Vec::new();
     for &(o, name, res) in SATURATED {
         for jit in [false, true] {
             let got = run_insn(nop().add(o, 5, A, B).ra(1).rb(2).pack(8), &a, &b, jit);
-            let mut n = 0;
             for k in 0..res.len() {
-                let r = got[k].0;
-                if r == res[k] {
-                    continue;
-                }
-                let (x, y) = (a[k] as i32 as i64, b[k] as i32 as i64);
-                let exact = if o == op::ADD { x + y } else { x - y };
-                let ctx = format!("jit {jit}: {:#x} {name} {:#x} = {r:#x}, the hardware's {:#x}", a[k], b[k], res[k]);
-                // an overflow saturated to the other end: the only known difference
-                let ours = exact.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                let other = if ours < 0 { i32::MAX } else { i32::MIN };
-                assert!(exact != ours as i64 && r == ours as u32 && res[k] == other as u32, "{ctx}");
-                n += 1;
+                assert_eq!(got[k].0, res[k], "jit {jit}: {:#x} {name} {:#x}", a[k], b[k]);
             }
-            differ.push((name, jit, n));
         }
     }
-    assert_eq!(differ, [("add", false, 0), ("add", true, 0), ("sub", false, 38), ("sub", true, 38)]);
+    let cases = [(op::SUB, 0x7fff_ffff, 0xffff_ffff, 0x8000_0000), (op::SUB, 0x8000_0000, 0x7fff_ffff, 0x7fff_ffff),
+                 (op::SUB, 0x7fff_fffe, 0xffff_ffff, 0x7fff_ffff), (op::SUB, 0x8000_0001, 1, 0x8000_0000),
+                 (op::SUB, 0xffff_ffff, 0x7fff_ffff, 0x8000_0000), (op::SUB, 0, 0x8000_0001, 0x7fff_ffff),
+                 (op::SUB, 0xffff_fffe, 0x7fff_ffff, 0x7fff_ffff), (op::ADD, 0x7fff_ffff, 1, 0x7fff_ffff),
+                 (op::ADD, 0x8000_0000, 0xffff_ffff, 0x8000_0000), (op::ADD, 0x4000_0000, 0x3fff_ffff, 0x7fff_ffff),
+                 (op::ADD, 0xc000_0000, 0xc000_0000, 0x8000_0000), (op::ADD, 0xc000_0000, 0xbfff_ffff, 0x8000_0000)];
+    let (a, b): (Vec<u32>, Vec<u32>) = cases.iter().map(|&(_, x, y, _)| (x, y)).unzip();
+    for o in [op::ADD, op::SUB] {
+        for jit in [false, true] {
+            let got = run_insn(nop().add(o, 5, A, B).ra(1).rb(2).pack(8), &a, &b, jit);
+            for (k, &(co, x, y, want)) in cases.iter().enumerate() {
+                if co == o {
+                    assert_eq!(got[k].0, want, "jit {jit}: op {o} {x:#x} {y:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// The multiply pipe's results on VC4C's measured operands (`fmul`, `mul24`, `v8muld`, `v8min`,
+/// `v8max`; the table's flags for these came from the add pipe), with the JIT and without: among
+/// them `fmul` of a NaN and a non-zero operand, an infinity of the product's sign.
+#[test]
+fn mul_pipe_matches_the_hardware_table() {
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (a, b) = pairs(&OPERANDS);
+    for &(o, name, res) in MUL_RESULTS {
+        for jit in [false, true] {
+            let got = run_insn_to(nop().mul(o, 5, A, B).ra(1).rb(2), &a, &b, jit, true);
+            for k in 0..res.len() {
+                assert_eq!(got[k].0, res[k], "jit {jit}: {:#x} {name} {:#x} = {:#x}", a[k], b[k], got[k].0);
+            }
+        }
+    }
+}
+
+// ---- the add pipe's float rules beyond the table: references made another way (integer
+// arithmetic on the significands, f64), over edge values and random ones
+
+/// What `ref_fadd` gives for Inf + -Inf: some NaN.
+const SOME_NAN: u32 = 0x7fc0_0000;
+
+/// `fadd` by `qpu::fadd`'s rules, from the significands: a NaN operand an infinity of its sign
+/// (the second's if both are), denormal operands zeros, the exact sum truncated to 24 bits, a
+/// zero sum +0, a negative sum below FLT_MIN -0; an overflow (where IEEE's rounded sum is
+/// infinite) infinite; Inf + -Inf a NaN (SOME_NAN).
+fn ref_fadd(a: u32, b: u32) -> u32 {
+    let nan = |x: u32| x & 0x7fff_ffff > 0x7f80_0000;
+    let inf = |x: u32| x & 0x7fff_ffff == 0x7f80_0000;
+    if nan(b) {
+        return b & 0xff80_0000;
+    }
+    if nan(a) {
+        return a & 0xff80_0000;
+    }
+    let z = |x: u32| if x & 0x7f80_0000 == 0 { 0 } else { x };
+    let (a, b) = (z(a), z(b));
+    if inf(a) || inf(b) {
+        return if inf(a) && inf(b) && a != b { SOME_NAN } else if inf(a) { a } else { b };
+    }
+    let ieee = f32::from_bits(a) + f32::from_bits(b);
+    if ieee.is_infinite() {
+        return ieee.to_bits();
+    }
+    // a value: sign * m * 2^(e - 150), m of 24 bits
+    let parts = |x: u32| -> (i128, i32) {
+        if x == 0 {
+            return (0, 0);
+        }
+        let m = (x & 0x7f_ffff | 0x80_0000) as i128;
+        (if x >> 31 != 0 { -m } else { m }, (x >> 23 & 0xff) as i32)
+    };
+    let (pa, pb) = (parts(a), parts(b));
+    let (hi, lo) = if (pa.1, pa.0.abs()) >= (pb.1, pb.0.abs()) { (pa, pb) } else { (pb, pa) };
+    // far below: only its sign matters to the truncated sum (as one unit 100 places down)
+    let (d, m_lo) = if lo.0 == 0 { (0, 0) } else if hi.1 - lo.1 > 100 { (100, lo.0.signum()) } else { (hi.1 - lo.1, lo.0) };
+    let exact = (hi.0 << d) + m_lo;
+    if exact == 0 {
+        return 0;
+    }
+    let mag = exact.unsigned_abs();
+    let shift = 128 - mag.leading_zeros() as i32 - 24;
+    let m = if shift >= 0 { mag >> shift } else { mag << -shift } as u32;
+    // the unit of `exact` is 2^(hi.1 - d - 150): the result's exponent field
+    let e = hi.1 - d + shift;
+    let sign = if exact < 0 { 0x8000_0000 } else { 0 };
+    if e <= 0 {
+        return sign;
+    }
+    assert!(e < 255, "{a:#x} + {b:#x}");
+    sign | (e as u32) << 23 | m & 0x7f_ffff
+}
+
+/// `itof` truncated, through f64 (exact for every i32) with the bits below single's cut off.
+fn ref_itof(a: u32) -> u32 {
+    let d = (a as i32 as f64).to_bits() & !((1u64 << 29) - 1);
+    (f64::from_bits(d) as f32).to_bits()
+}
+
+/// `ftoi`: toward zero; |x| from 2^31, NaN and Inf 0; -2^31 and ±FLT_MAX 0x80000000.
+fn ref_ftoi(a: u32) -> u32 {
+    let x = f32::from_bits(a);
+    if a & 0x7fff_ffff == 0x7f7f_ffff || x == -2147483648.0 {
+        0x8000_0000
+    } else if !(x.abs() < 2147483648.0) || a & 0x7f80_0000 == 0 {
+        0
+    } else {
+        x.trunc() as i32 as u32
+    }
+}
+
+/// The float rule's flags of an `fadd`/`fsub`/`itof` result: Z zero, N below zero, C above.
+fn float_flags(r: u32) -> u8 {
+    let x = f32::from_bits(if r & 0x7f80_0000 == 0 { r & 0x8000_0000 } else { r });
+    (x == 0.0) as u8 | ((x < 0.0) as u8) << 1 | ((x > 0.0) as u8) << 2
+}
+
+/// Edge values of single, both signs: zeros, denormals, FLT_MIN and above it, 2^-24 and 2^-25
+/// (half an ulp of 1), 1 and its neighbours, 1.5, 2, 2^24 - 1 and 2^24, 2^31, FLT_MAX and below
+/// it, Inf, NaNs with payloads.
+fn float_edges() -> Vec<u32> {
+    let pos = [0, 1, 0x40_0000, 0x7f_ffff, 0x80_0000, 0x80_0001, 0x100_0000, 0x3380_0000, 0x3300_0001, 0x3f7f_ffff, 0x3f80_0000,
+               0x3f80_0001, 0x3fc0_0000, 0x4000_0000, 0x4b7f_ffff, 0x4b80_0000, 0x4f00_0000, 0x7f7f_fffe, 0x7f7f_ffff, 0x7f80_0000,
+               0x7f80_0001, 0x7fc0_0000, 0x7fff_ffff];
+    pos.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect()
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as u32
+    }
+    /// A float: random bits; `near` of the other sign with low bits changed (sums that cancel);
+    /// up to 40 binades below `near` (sums that lose bits); an edge value.
+    fn float(&mut self, near: u32, edges: &[u32]) -> u32 {
+        match self.next() % 4 {
+            0 => self.next(),
+            1 => near ^ 0x8000_0000 ^ (self.next() & 0x3f) << (self.next() % 24),
+            2 => (near & 0xff80_0000).wrapping_sub((self.next() % 40) << 23) | self.next() & 0x7f_ffff,
+            _ => edges[self.next() as usize % edges.len()],
+        }
+    }
+}
+
+/// `fadd` and `fsub` beyond the table, with the JIT and without, against `ref_fadd`: every pair
+/// of edge values (Inf, FLT_MAX, denormals, NaNs of both signs, zeros of both signs) and random
+/// pairs (sums that cancel, that lose bits, that land on a power of two), results and flags.
+#[test]
+fn fadd_fsub_edges_truncate() {
+    let edges = float_edges();
+    let (mut a, mut b) = pairs(&edges);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..20000 {
+        let x = rng.float(0x3f80_0000, &edges);
+        let y = rng.float(x, &edges);
+        a.push(x);
+        b.push(y);
+    }
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    for o in [op::FADD, op::FSUB] {
+        let want: Vec<u32> = a.iter().zip(&b).map(|(&x, &y)| ref_fadd(x, if o == op::FADD { y } else { y ^ 0x8000_0000 })).collect();
+        for jit in [false, true] {
+            for (k, (r, f)) in run_op(o, &a, &b, jit).into_iter().enumerate() {
+                let ctx = format!("jit {jit}: op {o} {:#x} {:#x} = {r:#x}, want {:#x}", a[k], b[k], want[k]);
+                assert!(r == want[k] || (want[k] == SOME_NAN && f32::from_bits(r).is_nan()), "{ctx}");
+                if want[k] != SOME_NAN {
+                    assert_eq!(r, qpu::add_op(o, a[k], b[k]), "{ctx}: add_op");
+                }
+                assert_eq!(flags(f), flags(float_flags(r)), "{ctx}: flags");
+            }
+        }
+    }
+    // the rules, as examples
+    let f = |x: f32| x.to_bits();
+    for (x, y, r) in [(f(1.0), 0x9000_0000, 0x3f7f_ffff), (f(-1.0), 0x1000_0000, 0xbf7f_ffff), (f(2.0), 0x9000_0000, 0x3fff_ffff),
+                      (f(16777216.0), f(1.0), f(16777216.0)), (f(16777216.0), f(3.0), f(16777218.0)), (f(1.0), f(-1.0), 0),
+                      (0x8000_0000, 0x8000_0000, 0), (0x8000_0001, 0x8000_0000, 0), (0x7fc0_0000, f(1.0), 0x7f80_0000),
+                      (f(1.0), 0xffc0_0000, 0xff80_0000), (0x7fff_ffff, 0xffff_ffff, 0xff80_0000), (0xffff_ffff, 0x7fff_ffff, 0x7f80_0000),
+                      (0x7fc0_0000, 0xff80_0000, 0x7f80_0000), (0xff80_0000, 0x7fc0_0000, 0x7f80_0000), (f(f32::MAX), f(f32::MAX), 0x7f80_0000),
+                      (0x0080_0001, 0x8080_0000, 0), (0x8080_0001, 0x0080_0000, 0x8000_0000)] {
+        assert_eq!(qpu::add_op(op::FADD, x, y), r, "{x:#x} + {y:#x}");
+        assert_eq!(qpu::add_op(op::FSUB, x, y ^ 0x8000_0000), r, "{x:#x} - -{y:#x}");
+    }
+    assert!(f32::from_bits(qpu::add_op(op::FADD, 0x7f80_0000, 0xff80_0000)).is_nan(), "Inf + -Inf: IEEE's NaN (not measured)");
+}
+
+/// `itof` and `ftoi` beyond the table, with the JIT and without: `itof` truncates (from 2^24 + 1
+/// on, bits are lost toward zero, both signs), `ftoi` gives 0 out of range and for NaNs and
+/// infinities, 0x80000000 for -2^31 and ±FLT_MAX.
+#[test]
+fn itof_ftoi_edges() {
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ints: Vec<u32> = vec![0, 1, 2, 0x7f_ffff, 0xff_ffff, 0x100_0000, 0x100_0001, 0x100_0003, 0x1ff_ffff, 0x7fff_ff80, 0x7fff_ffc0,
+                                  0x7fff_ffff, 0x4000_0001];
+    ints.extend(ints.clone().iter().map(|&x| x.wrapping_neg()));
+    ints.push(0x8000_0000);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for _ in 0..4000 {
+        let x = rng.next();
+        ints.push(x >> (rng.next() % 32));
+        ints.push(x);
+    }
+    let mut floats = float_edges();
+    floats.extend([0x3f00_0000, 0xbf00_0000, 0xbfc0_0000, 0x4eff_ffff, 0xceff_ffff, 0xcf00_0001, 0x4f00_0001, 0x5f00_0000, 0xdf00_0000]);
+    for _ in 0..4000 {
+        floats.push(rng.next());
+        floats.push((0x3f80_0000 + rng.next() % (40 << 23)) | rng.next() & 0x8000_0000);
+    }
+    for jit in [false, true] {
+        for (k, (r, f)) in run_op(op::ITOF, &ints, &ints, jit).into_iter().enumerate() {
+            let ctx = format!("jit {jit}: itof {:#x} = {r:#x}", ints[k]);
+            assert_eq!(r, ref_itof(ints[k]), "{ctx}");
+            assert_eq!(flags(f), flags(float_flags(r)), "{ctx}: flags");
+        }
+        for (k, (r, f)) in run_op(op::FTOI, &floats, &floats, jit).into_iter().enumerate() {
+            let ctx = format!("jit {jit}: ftoi {:#x} = {r:#x}", floats[k]);
+            assert_eq!(r, ref_ftoi(floats[k]), "{ctx}");
+            assert_eq!(flags(f), flags((r == 0) as u8 | ((r >> 31) as u8) << 1), "{ctx}: flags");
+        }
+    }
+    for (x, r) in [(0x7fff_ffff, 0x4eff_ffff), (0x8000_0001, 0xceff_ffff), (0x100_0001, 0x4b80_0000), (0x8000_0000, 0xcf00_0000)] {
+        assert_eq!(qpu::add_op(op::ITOF, x, 0), r, "itof {x:#x}");
+    }
+    for (x, r) in [(0x4f00_0000, 0), (0xcf00_0000, 0x8000_0000), (0x7f7f_ffff, 0x8000_0000), (0xff7f_ffff, 0x8000_0000), (0x7f7f_fffe, 0),
+                   (0x7f80_0000, 0), (0xff80_0000, 0), (0x7fc0_0000, 0), (0xffc0_0000, 0), (0x4eff_ffff, 0x7fff_ff80), (0xbfc0_0000, 0xffff_ffff)] {
+        assert_eq!(qpu::add_op(op::FTOI, x, 0), r, "ftoi {x:#x}");
+    }
+}
+
+/// `fmul` with NaN and infinite operands, with the JIT and without: a NaN counts as an infinity
+/// (the product's sign), a zero or denormal operand still gives +0, an overflow infinity.
+#[test]
+fn fmul_nan_edges() {
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (nan, nnan, inf, ninf, one, none) = (0x7fc0_0000u32, 0xffc0_0001u32, 0x7f80_0000u32, 0xff80_0000u32, 0x3f80_0000u32, 0xbf80_0000u32);
+    let cases = [(nan, one, inf), (nan, none, ninf), (nnan, none, inf), (nnan, one, ninf), (one, nan, inf), (none, nnan, inf),
+                 (nan, nnan, ninf), (nnan, nnan, inf), (nan, inf, inf), (nan, ninf, ninf), (ninf, nnan, inf), (nan, 0, 0),
+                 (nnan, 0x8000_0000, 0), (0x8000_0001, nan, 0), (inf, 0, 0), (inf, none, ninf), (0x7f7f_ffff, 0x4000_0000, inf),
+                 (0x7f7f_ffff, 0xc000_0000, ninf), (0x0080_0000, 0x3f00_0000, 0), (0x8080_0000, 0x3f00_0000, 0x8000_0000)];
+    let (a, b): (Vec<u32>, Vec<u32>) = cases.iter().map(|&(x, y, _)| (x, y)).unzip();
+    for jit in [false, true] {
+        let got = run_insn_to(nop().mul(op::FMUL, 5, A, B).ra(1).rb(2), &a, &b, jit, true);
+        for (k, &(x, y, want)) in cases.iter().enumerate() {
+            assert_eq!(got[k].0, want, "jit {jit}: {x:#x} * {y:#x} = {:#x}", got[k].0);
+            assert_eq!(qpu::mul_op(op::FMUL, x, y), want, "{x:#x} * {y:#x}");
+        }
+    }
 }
 
 // ---- VC4C's emulator, translated closely from its src/asm/OpCodes.cpp at commit 60c45367

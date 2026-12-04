@@ -214,6 +214,54 @@ impl Lower {
         let inf = self.b.imm(0x7f80_0000);
         self.b.bin(Bin::ULt, inf, aa)
     }
+    /// [`crate::qpu::fadd`] (and `fsub`: the second operand's sign flipped first). The IEEE
+    /// sum (rounded to nearest) and its rounding error, exactly (TwoSum); where it rounded away
+    /// from zero, one step back; a -0 to +0, denormals flushed; then the NaN operands.
+    fn fadd(&mut self, a: Id, b: Id, sub: bool) -> Id {
+        let b = if sub { self.b.bin_imm(Bin::Xor, b, 0x8000_0000) } else { b };
+        let (x, y) = (self.ftz(a), self.ftz(b));
+        let s = self.b.bin(Bin::FAdd, x, y);
+        let bb = self.b.bin(Bin::FSub, s, x);
+        let ab = self.b.bin(Bin::FSub, s, bb);
+        let da = self.b.bin(Bin::FSub, x, ab);
+        let db = self.b.bin(Bin::FSub, y, bb);
+        let e = self.b.bin(Bin::FAdd, da, db);
+        // the error with s's sign taken out: below zero where s is farther from zero than the
+        // sum (a NaN error, of an infinite s, is not)
+        let sign = self.b.bin_imm(Bin::And, s, 0x8000_0000);
+        let e = self.b.bin(Bin::Xor, e, sign);
+        let zero = self.b.imm(0);
+        let away = self.b.bin(Bin::FLt, e, zero);
+        let r = self.b.bin(Bin::Add, s, away);
+        let r = self.b.bin(Bin::FAdd, r, zero);
+        let fix_nan = |l: &mut Lower, v: Id, r: Id| {
+            let m = l.b.bin_imm(Bin::And, v, 0x7fff_ffff);
+            let n = l.is_nan(m);
+            let inf = l.b.bin_imm(Bin::And, v, 0xff80_0000);
+            l.b.sel(n, inf, r)
+        };
+        let r = fix_nan(self, a, r);
+        let r = fix_nan(self, b, r);
+        // the flush last (an infinity passes it): so the IR sees the result flushed, and the
+        // operations that read it flush it no more
+        self.ftz(r)
+    }
+    /// [`crate::qpu::sat32`] of an add (a subtract: `sub`) of `a` and `b` with result `r`: on a
+    /// signed overflow 0x80000000 where C is set, else 0x7fffffff.
+    fn sat32(&mut self, sub: bool, a: Id, b: Id, r: Id) -> Id {
+        let (over, c) = if sub {
+            let ab = self.b.bin(Bin::Xor, a, b);
+            let ar = self.b.bin(Bin::Xor, a, r);
+            (self.b.bin(Bin::And, ab, ar), self.b.bin(Bin::ULt, a, b))
+        } else {
+            let ar = self.b.bin(Bin::Xor, a, r);
+            let br = self.b.bin(Bin::Xor, b, r);
+            (self.b.bin(Bin::And, ar, br), self.b.bin(Bin::ULt, r, a))
+        };
+        let over = self.b.sar(over, 31);
+        let lim = self.b.bin_imm(Bin::Xor, c, 0x7fff_ffff);
+        self.b.sel(over, lim, r)
+    }
     /// [`crate::qpu::fmin`] / [`crate::qpu::fmax`] on the raw operands, with selects.
     fn fminmax(&mut self, max: bool, a: Id, b: Id) -> Id {
         let (aa, ab) = (self.b.bin_imm(Bin::And, a, 0x7fff_ffff), self.b.bin_imm(Bin::And, b, 0x7fff_ffff));
@@ -367,15 +415,8 @@ impl Lower {
 
     /// [`crate::qpu::add_op`] (`add_vec`).
     fn add_op(&mut self, o: u8, a: Id, b: Id) -> Id {
-        let f2 = |l: &mut Lower, op: Bin| {
-            let (x, y) = (l.ftz(a), l.ftz(b));
-            l.b.bin(op, x, y)
-        };
         match o {
-            op::FADD | op::FSUB => {
-                let r = f2(self, if o == op::FADD { Bin::FAdd } else { Bin::FSub });
-                self.ftz(r)
-            }
+            op::FADD | op::FSUB => self.fadd(a, b, o == op::FSUB),
             op::FMIN | op::FMAX => self.fminmax(o == op::FMAX, a, b),
             op::FMINABS | op::FMAXABS => {
                 // [`crate::qpu::fminabs`], [`crate::qpu::fmaxabs`]: unsigned on the absolute bits
@@ -387,10 +428,32 @@ impl Lower {
                 self.b.sel(na, if max { aa } else { ab }, r)
             }
             op::FTOI => {
-                let x = self.ftz(a);
-                self.b.un(Un::FToI, x)
+                // [`crate::qpu::ftoi`]: |x| from 2^31 (NaN, Inf) 0; -2^31 and ±FLT_MAX 0x80000000
+                let i = self.b.un(Un::FToI, a);
+                let m = self.b.bin_imm(Bin::And, a, 0x7fff_ffff);
+                let lim = self.b.imm(0x4eff_ffff);
+                let big = self.b.bin(Bin::ULt, lim, m);
+                let zero = self.b.imm(0);
+                let r = self.b.sel(big, zero, i);
+                let fmax = self.b.bin_imm(Bin::IEq, m, 0x7f7f_ffff);
+                let m31 = self.b.bin_imm(Bin::IEq, a, 0xcf00_0000);
+                let special = self.b.bin(Bin::Or, fmax, m31);
+                let min = self.b.imm(0x8000_0000);
+                self.b.sel(special, min, r)
             }
-            op::ITOF => self.b.un(Un::IToF, a),
+            op::ITOF => {
+                // [`crate::qpu::itof`]: |a| to float, one step back toward zero where that
+                // rounded up (converted back it is larger), then a's sign
+                let s = self.b.sar(a, 31);
+                let t = self.b.bin(Bin::Xor, a, s);
+                let m = self.b.bin(Bin::Sub, t, s);
+                let f = self.b.un(Un::UToF, m);
+                let back = self.b.un(Un::FToU, f);
+                let up = self.b.bin(Bin::ULt, m, back);
+                let f = self.b.bin(Bin::Add, f, up);
+                let sign = self.b.bin_imm(Bin::And, a, 0x8000_0000);
+                self.b.bin(Bin::Or, f, sign)
+            }
             op::ADD => self.b.bin(Bin::Add, a, b),
             op::SUB => self.b.bin(Bin::Sub, a, b),
             op::SHR => self.b.bin(Bin::ShrU, a, b),
@@ -466,6 +529,14 @@ impl Lower {
             op::FMUL => {
                 let (x, y) = (self.ftz(a), self.ftz(b));
                 let r = self.b.bin(Bin::FMul, x, y);
+                // a NaN operand: an infinity of the product's sign (a NaN product otherwise
+                // comes only of Inf x 0, which the zero below decides)
+                let ok = self.b.bin(Bin::FEq, r, r);
+                let sx = self.b.bin(Bin::Xor, a, b);
+                let sx = self.b.bin_imm(Bin::And, sx, 0x8000_0000);
+                let inf = self.b.bin_imm(Bin::Or, sx, 0x7f80_0000);
+                let r = self.b.sel(ok, r, inf);
+                // (flushed after the select: the IR then sees the result flushed)
                 let r = self.ftz(r);
                 let ax = self.b.bin_imm(Bin::And, x, 0x7fff_ffff);
                 let ay = self.b.bin_imm(Bin::And, y, 0x7fff_ffff);
@@ -674,15 +745,7 @@ impl Lower {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
             let r = self.add_op(i.op_add, a, b);
             let carry = if !i.sf || add_flags_float(i.op_add) { None } else { Some(self.add_carry(i.op_add, a, b, r)) };
-            let sat = if !sat32 {
-                None
-            } else {
-                match i.op_add {
-                    op::ADD => Some(self.b.add_sat(a, b)),
-                    op::SUB => Some(self.b.sub_sat(a, b)),
-                    _ => None,
-                }
-            };
+            let sat = if sat32 && (i.op_add == op::ADD || i.op_add == op::SUB) { Some(self.sat32(i.op_add == op::SUB, a, b, r)) } else { None };
             Some((r, carry, sat))
         } else {
             None
