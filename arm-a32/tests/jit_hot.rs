@@ -72,7 +72,9 @@ fn run(mut ram: FlatRam, hot: u32, sets: Option<usize>) -> Cpu {
 
 /// The share of guest instructions that ran in compiled code, in percent.
 fn compiled_share(cpu: &Cpu) -> u64 {
-    cpu.jit_insns().unwrap() * 100 / cpu.instret
+    let (all, compiled) = cpu.jit_insns().unwrap();
+    assert_eq!(all, cpu.instret);
+    compiled * 100 / all
 }
 fn available() -> bool {
     core(&mut FlatRam::new(0, 1 << 16), 1, None).is_some()
@@ -214,7 +216,9 @@ fn an_invalidated_block_is_compiled_again_at_once() {
     if !available() {
         return;
     }
-    let (a, t, v) = (0x10_0000u32, 0x11_0000u32, 0x12_0000u32);
+    // (in three different slots of the old direct-mapped table too, which recompiled such a
+    // block at once as well: its slot still held a count of `hot`)
+    let (a, t, v) = (0x10_0000u32, 0x11_0100u32, 0x12_0200u32);
     let mut ram = FlatRam::new(0, RAM);
     put(&mut ram, LOAD, movw(1, 20));
     put(&mut ram, LOAD + 4, movw(5, (a + 0x800) & 0xffff));
@@ -353,4 +357,49 @@ fn a_periodic_stream_of_one_off_code_does_not_keep_a_block_out() {
         let stuck: Vec<usize> = (0..16).filter(|&phase| !a_with_periodic_one_offs(hot, sets, runs, phase)).collect();
         assert!(stuck.is_empty(), "hot {hot}, sets {sets:?}: A not compiled after {runs} runs in phases {stuck:?}");
     }
+}
+
+/// The JIT's instruction split (`jit_insns`) counts from when the JIT was turned on or a
+/// snapshot was restored, although `instret` carries over core resets and comes back with
+/// snapshots (the report used to call everything before that "interpreted").
+#[test]
+fn the_instruction_split_starts_with_the_jit_and_at_a_restore() {
+    use emu_core::snap::{Snap, R, W};
+    if !available() {
+        return;
+    }
+    let pcs = [0x10_0000, 0x10_1000];
+    let mut ram = ring(&pcs, 1000, None);
+    // a core reset keeps instret, then turns the JIT on again
+    let mut cpu = Cpu::new();
+    cpu.instret = 1_000_000_000;
+    cpu.cpsr = 0x1d3;
+    cpu.r[15] = LOAD;
+    // SAFETY: ram outlives the core's use of it in this test
+    unsafe { cpu.set_ram(ram.mem.as_mut_ptr(), 0, RAM as u32) };
+    assert!(cpu.enable_jit(CodeWatch::new(0, RAM as u32)));
+    cpu.chain_until = u64::MAX;
+    let to_bkpt = |cpu: &mut Cpu, ram: &mut FlatRam| loop {
+        match cpu.step(ram) {
+            Ok(()) => {}
+            Err(Trap::Brk(_)) => break,
+            Err(t) => panic!("{t:?} at pc {:#x}", cpu.r[15]),
+        }
+    };
+    to_bkpt(&mut cpu, &mut ram);
+    let (all, compiled) = cpu.jit_insns().unwrap();
+    assert_eq!(all, cpu.instret - 1_000_000_000);
+    assert!(compiled * 100 / all >= 90, "{compiled} of {all} compiled");
+    // a snapshot restored: nothing has run since
+    let mut w = W(Vec::new());
+    cpu.save(&mut w);
+    cpu.load(&mut R::new(&w.0)).unwrap();
+    let at = cpu.instret;
+    assert_eq!(cpu.jit_insns(), Some((0, 0)));
+    cpu.r[15] = LOAD;
+    cpu.r[0] = 0;
+    to_bkpt(&mut cpu, &mut ram);
+    let (all, compiled) = cpu.jit_insns().unwrap();
+    assert_eq!(all, cpu.instret - at);
+    assert!(compiled <= all && compiled * 100 / all >= 90, "{compiled} of {all} compiled");
 }

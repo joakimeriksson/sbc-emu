@@ -151,7 +151,8 @@ describes the AArch64 backend.
   in turn (0x100000 and 0x140004, for one) reset each other and were interpreted for good.
   `arm-a32/tests/jit_hot.rs` checks colliding blocks (up to 16 in one set), a block that stopped
   running, a compiled block's entry, recompiling a dropped block at once, one-off code next to
-  a loop, and a periodic stream of one-off code in every phase.
+  a loop, a periodic stream of one-off code in every phase, and the report's instruction split
+  after a core reset and a snapshot restore.
 - Code is invalidated by writes, not by cache maintenance: pages holding compiled code never
   enter the write micro-TLB, so every store to them (from any core) takes the slow path and
   drops their blocks on all cores; the SD controller's DMA and image loads report the RAM
@@ -166,8 +167,9 @@ runs more. `SBC_JIT_PROFILE=1` lists the instructions compiled code still hands 
 interpreter, `SBC_JIT_CHAIN=0` turns chaining off and `SBC_JIT_HOT=N` sets how often a block
 starts before it is compiled (default 8). The report at the end of a run (Orange Pi One and
 Tinker Board) has a `JIT:` line: blocks compiled, block runs, blocks dropped by code writes,
-and the guest instructions that ran in compiled code against those interpreted (instructions
-that compiled code hands to the interpreter count as compiled).
+and the guest instructions that ran in compiled code against those interpreted since the JIT
+was turned on or the snapshot was restored (instructions that compiled code hands to the
+interpreter count as compiled).
 
 | Workload (M5 Mac) | Interpreter | JIT |
 |---|---|---|

@@ -18,6 +18,7 @@ mod pi4;
 mod pi3;
 mod terminal;
 mod orangepi;
+mod a32_jit;
 mod orangepi_one;
 mod tinkerboard;
 mod orangepi_rv;

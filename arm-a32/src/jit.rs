@@ -408,6 +408,9 @@ pub struct Jit {
     pub execs: u64,
     /// guest instructions retired in compiled code (the interpreter's fallbacks included)
     pub exec_insns: u64,
+    /// the core's `instret` when this JIT started counting (made, or a snapshot restored):
+    /// `instret` carries over core resets and comes back with snapshots, `exec_insns` does not
+    base_instret: u64,
     pub invalidated: u64,
     /// wasm: blocks dropped since the last flush (their table slots stay used until then)
     dead: usize,
@@ -444,6 +447,7 @@ impl Jit {
             compiled: 0,
             execs: 0,
             exec_insns: 0,
+            base_instret: 0,
             invalidated: 0,
             dead: 0,
         });
@@ -596,6 +600,7 @@ impl Cpu {
             return false;
         }
         self.jit = Jit::new(watch);
+        self.jit_restart_insns();
         self.utlb_flush();
         self.jit.is_some()
     }
@@ -637,10 +642,22 @@ impl Cpu {
             .map(|j| (j.compiled, j.execs, j.invalidated))
     }
 
-    /// Guest instructions retired in compiled code (the instructions it hands to the
-    /// interpreter included); the rest of `instret` ran in the interpreter.
-    pub fn jit_insns(&self) -> Option<u64> {
-        self.jit.as_ref().map(|j| j.exec_insns)
+    /// (guest instructions retired, those of them retired in compiled code) since the JIT was
+    /// turned on or a snapshot was restored; the instructions compiled code hands to the
+    /// interpreter count as compiled, the rest ran in the interpreter.
+    pub fn jit_insns(&self) -> Option<(u64, u64)> {
+        self.jit
+            .as_ref()
+            .map(|j| (self.instret.wrapping_sub(j.base_instret), j.exec_insns))
+    }
+
+    /// Start `jit_insns` again from the current `instret` (a snapshot was restored).
+    pub(crate) fn jit_restart_insns(&mut self) {
+        let instret = self.instret;
+        if let Some(j) = self.jit.as_mut() {
+            j.base_instret = instret;
+            j.exec_insns = 0;
+        }
     }
 
     /// Tests: use `sets` hot-counter sets (a power of two; 1 puts every block in one set).
