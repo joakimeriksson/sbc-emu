@@ -1252,7 +1252,12 @@ pub extern "C" fn sbc_set_adc(ch: u32, volts: f64) { with_pi(|m| { if ch < 8 { m
 /// as a data pointer) until `brk`, with the JIT compiling on first use (`jit` = 1) or not.
 /// Returns a pointer to 32 u64: x0..x30 and NZCV.
 #[no_mangle]
-pub unsafe extern "C" fn sbc_selftest(code: *const u8, len: usize, jit: u32) -> *const u64 {
+pub unsafe extern "C" fn sbc_selftest(code: *const u8, len: usize, jit: u32) -> *const u64 { sbc_selftest_steps(code, len, jit, 100_000) }
+
+/// `sbc_selftest` for up to `steps` steps (`tools/wasm-jit-selftest.mjs` runs code that it
+/// rewrites and invalidates many times).
+#[no_mangle]
+pub unsafe extern "C" fn sbc_selftest_steps(code: *const u8, len: usize, jit: u32, steps: u32) -> *const u64 {
     use emu_core::{Core, FlatRam, Trap};
     static mut OUT: [u64; 32] = [0; 32];
     let mut ram = FlatRam::new(0, 1 << 20);
@@ -1269,7 +1274,7 @@ pub unsafe extern "C" fn sbc_selftest(code: *const u8, len: usize, jit: u32) -> 
     cpu.ram = ram.mem.as_mut_ptr();
     cpu.ram_len = ram.mem.len() as u64;
     if jit != 0 { cpu.jit = arm_a64::jit::Jit::with(1 << 16, 1); cpu.chain_until = u64::MAX; }
-    for _ in 0..100_000 {
+    for _ in 0..steps {
         match cpu.step(&mut ram) { Err(Trap::Brk(_)) => break, Err(Trap::Unimplemented(..)) => break, _ => {} }
     }
     let out = &mut *std::ptr::addr_of_mut!(OUT);

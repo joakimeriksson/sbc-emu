@@ -41,8 +41,8 @@ pub trait El1Host {
     /// An MRC/MCR (or MRRC/MCRR) to coprocessor 15: `insn` in its A32 encoding (condition
     /// passed); `value` is what a write stores (Rt2:Rt for MCRR).
     fn cp15(&mut self, insn: u32, value: u64) -> Cp15;
-    /// The JIT compiled code from RAM offset `pa` (the kernel's instruction-cache maintenance
-    /// of that page must reach `Cpu::code_changed`).
+    /// The JIT is about to compile code from RAM offset `pa`, before it reads the bytes (the
+    /// kernel's instruction-cache maintenance of that page must reach `Cpu::code_changed`).
     fn compiled(&mut self, _pa: u32) {}
 }
 
@@ -548,5 +548,46 @@ mod tests {
             assert!(cpu.jit_stats().unwrap().0 > 0, "the code is compiled");
         }
         assert!(cpu.jit_stats().unwrap().2 > 0, "the rewritten block is dropped");
+    }
+
+    /// `El1Host::compiled` comes before the JIT reads the code: another core's store that lands
+    /// right after the page was marked (and so before its IC IVAU, which then finds the mark)
+    /// is in the compiled block. The host here stores the new instruction from that hook.
+    #[test]
+    fn page_marked_before_the_code_is_read() {
+        const BASE: u64 = 0x8000_0000;
+        struct Rewriter { mem: *mut u8, marked: Vec<u32> }
+        impl El1Host for Rewriter {
+            fn translate(&mut self, _bus: &mut dyn Bus, va: u32, _access: El0Access) -> Result<u64, u32> {
+                Ok(BASE + va as u64)
+            }
+            fn cp15(&mut self, _insn: u32, _value: u64) -> Cp15 {
+                Cp15::Undefined
+            }
+            fn compiled(&mut self, pa: u32) {
+                self.marked.push(pa);
+                // SAFETY: offset 0x1000 of the test's RAM
+                unsafe { (self.mem.add(0x1000) as *mut u32).write_unaligned(0xe3a0_0002) }; // mov r0, #2
+            }
+        }
+        let mut mem = vec![0u8; 0x10000];
+        mem[0x1000..0x1004].copy_from_slice(&0xe3a0_0001u32.to_le_bytes()); // mov r0, #1
+        mem[0x1004..0x1008].copy_from_slice(&0xef00_0000u32.to_le_bytes()); // svc #0
+        let mut bus = HighBus { base: BASE, mem, accesses: 0 };
+        let mut cpu = Cpu::new_el0();
+        let len = bus.mem.len() as u32;
+        // SAFETY: `bus.mem` outlives `cpu`
+        unsafe { cpu.el0_setup(bus.mem.as_mut_ptr(), BASE, len as u64, false) };
+        if !cpu.enable_jit(crate::jit::CodeWatch::new(0, len)) {
+            return; // no JIT on this host
+        }
+        cpu.jit_set_hot(1);
+        cpu.r[15] = 0x1000;
+        let mut host = Rewriter { mem: bus.mem.as_mut_ptr(), marked: Vec::new() };
+        let ended = (0..100).any(|_| cpu.step_el0(&mut bus, &mut host).is_err());
+        assert!(ended, "the program reaches its SVC");
+        assert_eq!(host.marked.first(), Some(&0x1000));
+        assert!(cpu.jit_stats().unwrap().0 > 0, "the code is compiled");
+        assert_eq!(cpu.r[0], 2, "the block holds the bytes stored after the mark");
     }
 }

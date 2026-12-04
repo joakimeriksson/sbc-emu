@@ -788,6 +788,9 @@ impl Machine {
         }
         self.soc.cur = k;
         self.next_check = 0;
+        // its turn starts at the round's start, maybe before times the others have already read
+        // from the counter: it must not read the counter behind them
+        arm_a64::sysreg::set_counter_floor(&mut self.cpus, k);
     }
 
     fn update_irqs(&mut self) {
@@ -1016,7 +1019,7 @@ impl Machine {
         f.firmware_calls_to_host = true;
         f.ram = c.ram;
         f.ram_len = c.ram_len;
-        f.code_pages = c.code_pages.clone();
+        f.take_code_pages_from(c);
         f.instret = c.instret;
         f.sys.time_base_ns = now;
         f.sys.time_base_instret = c.instret;
@@ -1197,6 +1200,8 @@ impl Machine {
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;
         }
+        // what the cores read from the counter before the snapshot is not in it
+        arm_a64::sysreg::counter_reads_after_restore(&mut self.cpus, now);
         self.cpus[0].jit = jit;
         self.soc.local.load_state(&mut r).map_err(e)?;
         self.soc.armctrl.load_state(&mut r).map_err(e)?;
@@ -1311,5 +1316,73 @@ mod tests {
         let mut s = [0u8; 512];
         m2.soc.sd.disk.as_mut().unwrap().read(7, &mut s);
         assert_eq!(s, [1; 512]);
+    }
+
+    /// Each core: load the other core's last counter read (its slot at 0x20000 + 8 x core), then
+    /// read CNTVCT_EL0 and count reads below that at 0x20010; store its own; for ever.
+    const COUNTER_LOOP: [u32; 15] = [
+        0xd2a0_0042, // movz x2, #0x2, lsl #16
+        0xd538_00a5, // mrs x5, mpidr_el1
+        0x9240_00a5, // and x5, x5, #1
+        0x8b05_0c46, // add x6, x2, x5, lsl #3: this core's slot
+        0xd240_00a7, // eor x7, x5, #1
+        0x8b07_0c47, // add x7, x2, x7, lsl #3: the other's
+        0xf940_00e3, // loop: ldr x3, [x7]
+        0xd53b_e041, // mrs x1, cntvct_el0
+        0xeb03_003f, // cmp x1, x3
+        0x5400_0082, // b.hs ok
+        0xf940_0844, // ldr x4, [x2, #16]
+        0x9100_0484, // add x4, x4, #1
+        0xf900_0844, // str x4, [x2, #16]
+        0xf900_00c1, // ok: str x1, [x6]
+        0x17ff_fff8, // b loop
+    ];
+
+    /// Two cores running `COUNTER_LOOP` (with the block JIT if `jit`; None: the host has none).
+    fn counter_loop_machine(jit: bool) -> Option<Machine> {
+        let mut m = Machine::new(Model::B3Plus, 64 << 20, 2);
+        if jit && !m.enable_jit() { return None; }
+        m.load(0x10000, &COUNTER_LOOP.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        m.boot_linux(0x10000, 0);
+        m.cpu_on(0, 1, 0x10000, 0);
+        Some(m)
+    }
+
+    fn word(m: &Machine, a: usize) -> u64 { u64::from_le_bytes(m.soc.ram[a..a + 8].try_into().unwrap()) }
+
+    /// The cores take turns on one thread, each on its own clock, every turn from the round's
+    /// start: a core must still never read the counter behind a value another core already read
+    /// (it is one system counter). Linux's vDSO turns a counter one cycle behind the timekeeper's
+    /// `cycle_last` into a time 365 s ahead: plymouthd then drew frames without a break for 365 s
+    /// of guest time and the desktop image's initramfs waited for it.
+    #[test]
+    fn the_counter_never_runs_backwards_between_cores() {
+        // interpreted, and with the block JIT where the host has one
+        for jit in [false, true] {
+            let Some(mut m) = counter_loop_machine(jit) else { continue };
+            for _ in 0..4 { assert!(matches!(m.run(1_000_000), Stop::Budget)); }
+            assert!(m.cpus.iter().all(|c| c.instret > 1_900_000), "both cores ran their share");
+            // two cores sharing 4 M instructions: 2 ms each, 38 400 ticks of 19.2 MHz
+            let last = word(&m, 0x20000).max(word(&m, 0x20008));
+            assert!((38_000..=38_800).contains(&last), "counter {last}");
+            assert_eq!(word(&m, 0x20010), 0, "reads of the counter behind another core's (JIT {jit})");
+        }
+    }
+
+    /// A snapshot taken in the middle of a round: core 0 has finished its turn, up to a turn ahead
+    /// of the machine's time, and read the counter there. After the restore core 1 (stepped as a
+    /// debugger would after loading it) must not read the counter behind that.
+    #[test]
+    fn a_restore_does_not_take_the_counter_back() {
+        let mut m = counter_loop_machine(false).unwrap();
+        assert!(matches!(m.run(1_031_000), Stop::Budget));
+        assert!(m.cpus[0].now_ns() > m.now, "core 0 is ahead of the machine's time at the snapshot");
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(Model::B3Plus, 64 << 20, 2);
+        n.restore(&snap).unwrap();
+        // a few passes of core 1's loop: each loads core 0's last read before reading the counter
+        for _ in 0..40 { n.debug_step(1); }
+        assert!(n.cpus[1].instret >= m.cpus[1].instret + 40, "core 1 stepped");
+        assert_eq!(word(&n, 0x20010), word(&m, 0x20010), "reads of the counter behind core 0's after the restore");
     }
 }

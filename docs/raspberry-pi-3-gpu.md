@@ -19,7 +19,7 @@ OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among t
 | Rendering thread (CT1) | `TILE_RENDERING_MODE_CONFIG`, `CLEAR_COLORS`, tile coordinates (loads happen there, as on the hardware), branches and sub-lists, the semaphore with the binner, `STORE_TILE_BUFFER_GENERAL`/`LOAD_TILE_BUFFER_GENERAL` (colour RGBA8888 or BGR565, Z+stencil, Z, VG mask; raster, T or LT; sample 0 or resolved), `STORE_MS_TILE_BUFFER(_AND_EOF)`, full-resolution loads and stores (the raw per-sample layout Mesa's `txf_ms` lowering reads), clears on store unless disabled |
 | Setup and rasterizer | 12.4 screen positions plus the viewport offset, top-left fill rule at pixel centres (four rotated-grid samples in 4x mode), the clip window, depth offset (factor and units), Zs to 24 bits, 1/Wc for perspective; lines and points as quads with their line and sprite coordinates as the hardware varyings Mesa expects |
 | Fragment shading and the tile buffer (TLB) | four 2x2 quads per program run; the W and Z payload in ra15/rb15; varyings as the varying unit gives them (the shader multiplies by W and adds C from r5); flat shading flags; TLB Z writes with the depth test and Z updates from the configuration bits; stencil setup words (front, back, both, write masks) with all eight ops and functions; colour writes to all samples or sample by sample; colour, coverage and VG-mask loads into r4; the multisample mask; the reverse-facing flag; conditional writes for discards |
-| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals |
+| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals; the add pipe's flags as VC4C's [table measured on a Pi](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/test/opcode_test.h) has them wherever the model's result is the table's (see [flags](#flags)) |
 | TMU | requests by coordinate writes with the configuration words taken from the uniform stream (P0, P1, P2/P3), direct memory reads (S only); RGBA8888, RGBX8888, RGBA4444, RGBA5551, RGB565, luminance, alpha, luminance-alpha, ETC1, S8/S16, RGBA32R; T, LT and raster layouts; mip levels below the base with power-of-two sizes; repeat, clamp, mirror, border (colour from R); nearest, bilinear and the four mipmap filters with the LOD from each quad, bias or explicit LOD; cube maps (face from the major axis, face stride from P2) |
 | VPM | generic reads and writes (32-bit, 16/8-bit laned, horizontal and vertical); for vertex batches the vertex cache DMA loads the attributes one vertex per column and the shaders' outputs are read back from their own rows; VPM DMA loads and stores (32-bit) for user programs |
 | User QPU programs | the queue (16 deep), twelve QPUs in turns, semaphores and the mutex between programs, completion counts |
@@ -27,6 +27,49 @@ OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among t
 Vertices are shaded once per job and cached (the hardware shades again for each tile; the
 results are the same). The tile lists' primitive records are this model's own encoding (`bin.rs`
 describes it): only the rendering thread reads them, and nothing in Linux or Mesa looks inside.
+
+### Flags
+
+The reference guide says only that `sf` sets Z, N and C from the add pipe's result (from the
+multiply pipe's when the add pipe does nothing), not what they mean for each operation. VC4C's
+[`test/opcode_test.h`](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/test/opcode_test.h) is a table
+of results and flags measured on a Pi for every add operation, all pairs of 15 operands (±0, a
+NaN of each sign, denormals, ±1, 2 and large values). The model (`qpu::add_flags_float` and
+`qpu::add_carry`, the JIT the same) gives the table's flags for every entry whose result it gives
+too, and for the entries where `fadd`, `fsub` and `itof` differ only by rounding or by -0 for the
+hardware's +0; not where the results differ more (`fadd`/`fsub` with a NaN operand, `ftoi` out
+of range: see [Not modelled](#not-modelled-or-not-verified-yet)). `vc4-3d/src/tests/flags.rs`
+checks that with the JIT and without, from the table copied into `vc4-3d/src/tests/vc4c_hw.rs`
+(`tools/vc4c-opcode-table.py`; VC4C's MIT notice is in that file):
+
+- `fadd`, `fsub`, `itof`: from the result as a float: Z for zero, N below zero, C above zero
+  (measured). The hardware gives +0 where these give -0, so Z for -0 matches it too.
+- Every other add operation: Z when all 32 bits are zero, N from bit 31 (measured: `fmin` of -0
+  and -0 sets N, not Z). A `fmin`/`fmax` result can be a denormal, which sets neither Z nor N.
+- C: add carry and subtract borrow; shifts, the last bit shifted out (`shl` bit 32); integer
+  `min` and `max`, the first operand greater (signed); `fminabs` and `fmaxabs`, the first absolute
+  value greater with NaN above Inf; `fmin` and `fmax`, the first operand greater: a positive NaN
+  above everything and a negative one below, two zeros or denormals by absolute value, otherwise
+  as floats with -0 equal to +0. The table has these for its operands; for what it lacks the
+  rules are VC4C's emulator's (`checkMinMaxCarry`, the denormal rule and the shifts in
+  `OpCodes.cpp`): shift amounts other than 0, 1 and 31; Inf and FLT_MAX (so "NaN above Inf" is
+  VC4C's); negative denormals; NaNs with other payloads (two NaNs compare as signed integers, so
+  of two negative NaNs the one with the larger payload counts as the greater).
+  `vc4-3d/src/tests/flags.rs` also checks the four float and the integer min and max and the
+  shifts against a translation of VC4C's emulator, results and flags, over every pair of edge
+  values (zeros, denormals, FLT_MIN, 1, 2, FLT_MAX, Inf, NaNs with payloads, both signs).
+- The rest (`ror`, the bitwise operations, `clz`, `ftoi`, `v8adds`, `v8subs`) leave C clear.
+
+What this changes in Mesa's vc4 code (`src/gallium/drivers/vc4`): it reads C only after `add`
+and `sub` (`uadd_with_carry`), so none of the C rules matter to it. Z and N do, and not only for
+`sign()` or `fcsel` on a `fmin`, `fmax` or `fabs` (`fmaxabs x, x`) result: a float compare is
+`fsub.sf a, b` (`ntq_emit_comparison`), and `qir_opt_algebraic` turns `fsub x, 0`, `fadd x, 0`
+and `fadd 0, x` into an `fmov` that keeps its `sf` (`replace_with_mov`), which is emitted as
+`fmax x, x` (`vc4_qpu_emit.c`; the 8- and 16-bit float unpacks are `fmov`s too). So every compare
+of a float with a constant 0.0 now sets its flags by `fmax`'s bit rule: `x < 0.0` is true for
+x = -0 and -NaN, `x == 0.0` false for -0 and for a denormal, `sign(min(-0.0, 0.0))` is -1. That
+is what the table measured (`fmax(-0, -0)` gives -0 with N, not Z). The model makes -0 in more
+places than the hardware (`fadd`/`fsub` of zeros, see below), which such a compare now sees.
 
 ## Jobs, time and threads
 
@@ -164,7 +207,9 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 (`v3d_on_the_bus`, `v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
-  (integer carry and borrow, float sign), packs and unpacks (16-bit float and integer halves,
+  (integer carry and borrow, float sign), every add operation's results and flags against VC4C's
+  table measured on a Pi and the min/max and shift flags against VC4C's emulator, with the JIT
+  and without ([flags](#flags)), packs and unpacks (16-bit float and integer halves,
   bytes, saturation, colour packs), small immediates and rotations, load immediates, the uniform
   stream and its reset, the SFU, r5 replication, branches (delay slots, link, all/any), program end,
   the TMU (direct reads and a texture, a bounded result FIFO), VPM generic access, two user programs that hand data over
@@ -372,7 +417,7 @@ Chromium found a QPU bug: its tab strip was black. Skia clips the strip with an 
 rectangle whose coverage is `clamp(r - length(d), 0, 1)` with `d = 0` inside the shape; Mesa's
 `sqrt` is `rcp(rsq(x))` with a Newton-Raphson step on each, which multiplies `rsq(0) = Inf` by 0,
 and the model's IEEE `0 x Inf = NaN` then lost the NaN in `fmax(NaN, 0) = 0`: coverage 0. The
-model now follows [VC4C](https://github.com/doe300/VC4C/blob/master/src/asm/OpCodes.cpp)'s emulator of the QPU: a product with a zero operand is +0
+model now follows [VC4C](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/src/asm/OpCodes.cpp)'s emulator of the QPU: a product with a zero operand is +0
 whatever the other operand is ("multiplication with zero beats any NaN/Inf considerations"), so
 `sqrt(0)` comes out 0 and the strip is drawn; and `fmin`, `fmax`, `fminabs` and `fmaxabs` order NaN
 above Inf instead of skipping it (its hardware measurements in `OpCodes.h`; Mesa's CI lists piglit's
@@ -383,25 +428,49 @@ Chromium's start (`SBC_VC4_CAPTURE`): 880 jobs; replaying the one that rasterize
 pixel by pixel, pointed at the fragment shader.
 
 Time to the desktop (the panel and the wallpaper on HDMI, from power-on; Apple M5 Max, 18 cores,
-shared: load 6–9): `--threads multi` 26 s of guest time, 52 s of host time; the whole script
-(Chromium, the compositor restart included) 148 s of guest time, 179 s of host time, 104 G
-instructions, 2.1 GB of host memory. One thread (`--threads single`, the four cores in turns,
-load 5–6): the desktop at 381 s of guest time, 407 s of host time; the whole script 499 s of guest
-time, 553 s of host time, 465 G instructions. Almost all of that is one stall: the initramfs's
-plymouthd (the splash, `splash` in the image's `cmdline.txt`) keeps one core busy in tty and VT
-ioctls and console output (sampled over the gdb stub) from 2.5 s until 367 s of guest time, while
-the other three idle; with `plymouth.enable=0` the same boot reaches the serial login prompt at
-14.8 s of guest time (33 s of host time), as Pi OS Lite does. With `--threads multi` plymouth is
-done before 2.7 s. Why plymouth spins on one thread is not found yet. From a fresh working image
-(the fixture, then `rpi3-desktop-setup.txt`: the first boot's serial login at 41 s of guest time,
-the packages installed by 69 s) the check passes too: the desktop at 22 s of guest time (32 s of
-host time), the whole script in 143 s (150 s of host time).
+shared): one thread (`--threads single`, the default: the four cores in turns) 17.6 s of guest
+time, 62 s of host time; the whole script (Chromium, the compositor restart included) 135 s of
+guest time, 272 s of host time, 99.6 G instructions, 1.5 GB of host memory (load 20–29).
+`--threads multi`: the desktop at 32 s of guest time, 48 s of host time; the whole script 166 s of
+guest time, 186 s of host time, 100 G instructions, 2.1 GB (load 20–25). From a fresh
+working image (the fixture, then `rpi3-desktop-setup.txt`, now on one thread: the first boot's
+serial login at 35 s of guest time, the packages installed by 69 s) the check passes too: the
+desktop at 17.4 s of guest time (50 s of host time), the whole script in 135 s (234 s of host
+time, load 25–55).
+
+**The plymouth stall** (fixed): on one thread the desktop used to come at 381 s of guest time
+(407 s of host time). The initramfs's plymouthd (the splash: `splash` in the image's
+`cmdline.txt`) drew its animation without a break from 2.5 s to 367 s of guest time while the
+other three cores idled and the initramfs waited in `plymouth --newroot` for an answer. The cause
+was the counter: the cores take turns of 20 µs on one host thread, each on its own clock, and each
+turn starts at the round's start, so a core could read CNTVCT a few µs behind a value another core
+had read in the same round. On hardware the counter is one clock for every core, and Linux's vDSO
+relies on that: `clock_gettime` computes `(cycles - cycle_last) & mask` with the 56-bit mask, so a
+counter one cycle behind the timekeeper's `cycle_last` gives a delta of 2^56 - 1, and with the
+19.2 MHz clocksource's `mult` before NTP adjusts it (873813333, shift 24) that wraps in 64 bits to
+365.07 s ahead ((mult mod 256) x 2^32 ns; arm64's vDSO has no overflow guard, x86's has).
+plymouthd's event loop takes "now" once and then runs every timer due by then; its frame timer
+re-arms itself 20 ms after the real now, still before that "now", so the loop ran frame after
+frame (each one tty and VT ioctls: `flush_head` sets the graphics mode and the terminal's input
+mode) for 365 s without going back to `epoll_wait`, where the `--newroot` request waited. Found
+by sampling the cores over the gdb stub (the task on each core from the run queue's `curr`, the
+blocked tasks' kernel stacks from their saved context): the initramfs's `plymouth --newroot` in
+`epoll_wait`, `/init` waiting for it, plymouthd in its frame loop; 365.07 s is the stall's length.
+Whether it happened depended on where the tick landed against a vDSO read on another core: other
+quanta (`SBC_QUANTUM`), `--smp 1`, an extra word on the command line or `plymouth.debug` all
+missed it. Now every core reads the counter as at least the latest value any other core has read
+(`counter_floor_ns` in `arm-a64`, set by the machine before each turn with
+`arm_a64::sysreg::set_counter_floor`; the core's own clock, its turn and its timers stay as they
+were), so the counter never runs backwards between cores, also across a snapshot
+(`counter_reads_after_restore`; the tests `the_counter_never_runs_backwards_between_cores` and
+`a_restore_does_not_take_the_counter_back` in `bcm2837`). With a thread per core the clock
+is the host's, the same for all cores, and the stall never happened.
 
 **Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
-desktop): a third of it was the script's own `wait-pixel`, which composed the whole 1920x1080
-screen after every slice to look at one pixel. It now looks every 20 ms of guest time: the same
-381 s of guest time to the desktop took 640 s of host time before and 407 s after. The rest is the
-CPU JIT's code and its dispatch.
+desktop, before the plymouth fix): a third of it was the script's own `wait-pixel`, which composed
+the whole 1920x1080 screen after every slice to look at one pixel. It now looks every 20 ms of
+guest time: the same 381 s of guest time to the desktop took 640 s of host time before and 407 s
+after. The rest is the CPU JIT's code and its dispatch.
 
 ## Not modelled or not verified yet
 
@@ -415,18 +484,26 @@ CPU JIT's code and its dispatch.
 - Float edge cases beyond those above: `fadd`/`fsub`/`fmul` with Inf or NaN operands follow IEEE
   (VC4C measured the hardware treating NaN as Inf there: NaN + NaN = Inf); the SFU's results for
   0 and negative inputs are IEEE's (1/0 = Inf, rsqrt of a negative number NaN).
-- The flags of `fmin`, `fmax`, `fminabs` and `fmaxabs` are those of any float result (Z and N
-  from the result, flushed; C set when it is above 0); VC4C has C set when the first operand is
-  the greater.
+- Rounding and signed zeros, from VC4C's measured table: `fadd`, `fsub` and `itof` round to
+  nearest where the hardware truncates (1 + -2^-95 is 0x3f7fffff there); `fadd` and `fsub` give
+  -0 for -0 + -0 and -0 - 0 where the hardware gives +0 (and flush a negative denormal result
+  to -0, VC4C's emulator to +0); `ftoi` saturates out of range, the hardware gives 0 (or
+  INT_MIN). For the rounding and -0 cases the instruction's own flags are the hardware's (the
+  float rule gives -0 the flags of +0), but a -0 that a later `fmax`/`fmov` passes on (Mesa's
+  compare with 0.0, see [flags](#flags)) sets N there, where the hardware's +0 sets Z. With a NaN
+  operand of `fadd`/`fsub` the flags differ too (the hardware's ±Inf sets C or N, our NaN
+  none), and for `ftoi` out of range (the hardware's 0 sets Z; our INT_MAX none, INT_MIN N).
+  `vc4-3d/src/tests/flags.rs` counts all of these.
+- The multiply pipe's flags (`sf` with the add pipe idle) are not verified: VC4C's table took
+  them from the add pipe. `fmul` sets them from the result as a float (C above zero) and `mul24`
+  and the 8-bit operations Z and N from the bits with C clear; VC4C's emulator has C never set
+  for `fmul` (but set for its NaN case) and set on a 32-bit overflow for `mul24`.
 
 ## Remaining
 
 - The desktop with labwc's GLES2 renderer is checked for a static desktop and a GL client, not
   for long use: vc4 keeps every buffer in CMA (256 MiB), which is why Pi OS composes in software
   on a Pi 3. Firefox was not tried.
-- On one host thread the desktop image's boot stalls for about 6 minutes of guest time in the
-  initramfs's plymouth splash (see [the desktop](#results-in-the-guest)); `--threads multi` does
-  not.
 - Faster TMU paths (texel addressing, format decoding and filtering per lane: now the largest
   part of a frame in the textured scenes).
 - The QPU JIT: blocks across branches (loops stay in the interpreter), and an x86-64 backend

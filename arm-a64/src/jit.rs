@@ -226,11 +226,23 @@ pub struct Jit {
     xlinks: Map<(u64, u64), Vec<(usize, u32)>>,
     pub linked: u64,
     pub exec_insns: u64,
-    /// flushes because the code cache was full (the rest come from IC IALLU or an IC broadcast)
+    /// flushes because the code cache was full, in the browser because `max_blocks` were
+    /// compiled (the rest come from IC IALLU or an IC broadcast)
     pub full_flushes: u64,
     /// pages invalidated (IC IVAU) and the compiled blocks they dropped
     pub inval_pages: u64,
     pub inval_blocks: u64,
+    /// IC IVAUs run here that dropped a page's code and told the other cores, and those that
+    /// found that no core had code from the page (see `Cpu::code_page_used`)
+    pub ivau_bcasts: u64,
+    pub ivau_skips: u64,
+    /// blocks compiled since the last flush, live or dropped: natively each keeps its space in
+    /// the code buffer, in the browser its function-table slot and its module, until the flush
+    since_flush: usize,
+    /// the flush comes before the block that would make `since_flush` exceed this: in the
+    /// browser `WASM_MAX_BLOCKS` (bounds the table), natively unbounded (the buffer's size is
+    /// the bound)
+    pub max_blocks: usize,
 }
 
 /// front cache slots: large enough for a desktop's working set (Ubuntu's GNOME runs ~10^5 hot
@@ -246,8 +258,8 @@ const HOT_DONE: u32 = u32::MAX;
 /// one, and the count starts again at a pseudo-random 0..=15 (so a step comes every 9 to 24
 /// newcomers, 16.5 on average, never in step with a periodic stream of newcomers)
 const HOT_AGE: u8 = 24;
-/// wasm32: live compiled blocks before the cache is flushed (each is a module in the engine)
-#[cfg(target_arch = "wasm32")]
+/// wasm32: blocks compiled before the cache is flushed (each takes a function-table slot and
+/// keeps its module alive until the flush frees them all, also when IC IVAU dropped it before)
 const WASM_MAX_BLOCKS: usize = 32768;
 
 impl Jit {
@@ -261,7 +273,8 @@ impl Jit {
     pub fn with(code_bytes: usize, hot: u32) -> Option<Box<Jit>> {
         if !available() { return None; }
         Some(Box::new(Jit { code: host::CodeCache::new(code_bytes)?, blocks: Map::default(), front: vec![(u64::MAX, u64::MAX, 0); FRONT].into_boxed_slice(),
-                            hotc: vec![(u64::MAX, u64::MAX, 0); HOT_SETS * HOT_WAYS].into_boxed_slice(), hot_mask: HOT_SETS - 1, hot_miss: vec![0; HOT_SETS].into_boxed_slice(), hot_rng: 0x2545_f491, probe: Map::default(), scratch: None, pages: Map::default(), compiled: 0, flushes: 0, native: 0, hot, verify: false, report: None, code_hash: Map::default(), stale_skips: 0, execs: 0, exec_insns: 0, disp: None, exit: 0, enter: 0, interp: 0, refill: 0, links: Map::default(), new_sites: Vec::new(), xlinks: Map::default(), linked: 0, full_flushes: 0, inval_pages: 0, inval_blocks: 0 }))
+                            hotc: vec![(u64::MAX, u64::MAX, 0); HOT_SETS * HOT_WAYS].into_boxed_slice(), hot_mask: HOT_SETS - 1, hot_miss: vec![0; HOT_SETS].into_boxed_slice(), hot_rng: 0x2545_f491, probe: Map::default(), scratch: None, pages: Map::default(), compiled: 0, flushes: 0, native: 0, hot, verify: false, report: None, code_hash: Map::default(), stale_skips: 0, execs: 0, exec_insns: 0, disp: None, exit: 0, enter: 0, interp: 0, refill: 0, links: Map::default(), new_sites: Vec::new(), xlinks: Map::default(), linked: 0, full_flushes: 0, inval_pages: 0, inval_blocks: 0, ivau_bcasts: 0, ivau_skips: 0, since_flush: 0,
+                            max_blocks: if cfg!(target_arch = "wasm32") { WASM_MAX_BLOCKS } else { usize::MAX } }))
     }
 
     /// Count one execution of block `k` (not compiled); true once it is hot.
@@ -330,6 +343,9 @@ impl Jit {
     #[doc(hidden)]
     pub fn hot_set_of(&self, pc: u64) -> usize { hot_set(pc, self.hot_mask) }
 
+    /// The physical pages this JIT holds compiled code from.
+    pub(crate) fn code_pages_held(&self) -> Vec<u64> { self.pages.keys().copied().collect() }
+
     /// Tests: whether a block starting at virtual `pc` is compiled.
     #[doc(hidden)]
     pub fn has_block(&self, pc: u64) -> bool { self.blocks.keys().any(|k| k.0 == pc) }
@@ -346,6 +362,7 @@ impl Jit {
         self.links.clear();
         self.new_sites.clear();
         self.xlinks.clear();
+        self.since_flush = 0;
         self.flushes += 1;
         #[cfg(target_arch = "wasm32")]
         crate::jit_wasm::reset();
@@ -1010,6 +1027,15 @@ impl Emit<'_> {
     fn set_pc_const(&mut self, pc: u64) { mov64(&mut self.out, X_SCRATCH, pc); self.out.push(str_x(X_SCRATCH, X_CPU, self.c.off_pc)); }
 }
 
+/// Function-table slots the A64 JITs took since the page last freed them (the browser), 0
+/// elsewhere.
+fn table_slots() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    return crate::jit_wasm::slots();
+    #[cfg(not(target_arch = "wasm32"))]
+    0
+}
+
 /// The hot-counter set of virtual `pc` (multiplicative hashing: nearby and evenly spaced
 /// pcs spread over the sets).
 #[inline(always)]
@@ -1061,6 +1087,7 @@ impl Cpu {
             if watch_page() == Some(pa >> 12) { eprintln!("[jit-watch] compiled pc {:#x} pa {pa:#x} instret {}", self.pc, self.instret); }
             jit.front[slot] = (k.0, k.1, f as usize);
             jit.compiled += 1;
+            jit.since_flush += 1;
             jit.hot_compiled(k);
             jit.link(k, f as usize);
             if jit.verify { let h = code_hash(self, pa); if let Some(j) = self.jit.as_mut() { j.code_hash.insert(k, h); } }
@@ -1222,11 +1249,22 @@ impl Cpu {
     /// their taken side leaving through a side exit after the block; sets `retry` (and returns
     /// None) when a side exit ends up out of a branch's reach.
     fn compile_with(&mut self, pa: u64, sb: bool, retry: &mut bool) -> Option<BlockFn> {
+        // browser: each block compiled holds a table slot and its module until the next flush,
+        // also after IC IVAU dropped it, so the count since the flush is what is bounded (not
+        // the live blocks: a guest that keeps rewriting and invalidating code would grow the
+        // table without limit). A slot is only ever freed by the flush, which also empties the
+        // front cache, so nothing can still point at a slot that is handed out again. The
+        // page's own count of slots also covers a JIT that was dropped without a flush (the
+        // JIT turned off and on, a machine restarted): its slots stay taken until a flush.
+        if self.jit.as_ref().is_some_and(|j| j.since_flush.max(table_slots()) >= j.max_blocks) {
+            let j = self.jit.as_mut()?;
+            j.full_flushes += 1;
+            j.flush();
+        }
         self.mark_code_page(pa >> 12);
         #[cfg(target_arch = "wasm32")]
         {
-            // browser: one small wasm module per block; keep the live set bounded
-            if self.jit.as_ref().is_some_and(|j| j.blocks.len() >= WASM_MAX_BLOCKS) { self.jit.as_mut()?.flush(); }
+            let _ = (sb, retry);
             return self.compile_wasm(pa);
         }
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

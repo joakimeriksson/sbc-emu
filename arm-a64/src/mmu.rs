@@ -147,17 +147,34 @@ impl Cpu {
             (a, false) if a.is_write() => 16,
             _ => 8,
         };
+        self.translate_need(bus, va, regime, need)
+    }
+
+    /// The physical address of `va` in the current regime whatever access its mapping allows
+    /// (cache maintenance by VA). Err: a translation, access flag or walk fault, never a
+    /// permission fault.
+    pub(crate) fn translate_any(&mut self, bus: &mut dyn Bus, va: u64) -> Result<u64, u32> {
+        let regime = self.el.max(1);
+        if self.sctlr[regime as usize] & 1 == 0 {
+            return Ok(va);
+        }
+        self.translate_need(bus, va, regime, 0)
+    }
+
+    /// `translate` with the MMU on: `need` = the permission bit the access needs (0: none).
+    #[inline(always)]
+    fn translate_need(&mut self, bus: &mut dyn Bus, va: u64, regime: u8, need: u8) -> Result<u64, u32> {
         let tag = ((va >> 12) + 1) | ((regime as u64) << 62);
         let idx = ((va >> 12) as usize) & (TLB_SIZE - 1);
         let asid = if regime == 1 { self.asid() } else { 0 };
         if let Some(t) = self.tlb.as_ref() {
             let e = t[idx];
-            if e.tag == tag && e.perm & need != 0 && (e.global || e.asid == asid) {
+            if e.tag == tag && e.perm & need == need && (e.global || e.asid == asid) {
                 return Ok(e.pa_page | (va & 0xfff));
             }
         }
         let (pa_page, perm, level, ng) = self.walk(bus, va, regime)?;
-        if perm & need == 0 {
+        if perm & need != need {
             return Err(permission_fault(level));
         }
         if level < 3 {

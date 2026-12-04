@@ -5,6 +5,8 @@ set -eu
 cd "$(dirname "$0")/../.."
 fixture=${1:-cache/jetson-r3644}
 emulator=${SBC_EMU:-target/release/sbc-emu}
+# results, not timing: guest time is not paid back as sleep (--fast-time; SBC_IDLE=paced turns it off)
+export SBC_IDLE="${SBC_IDLE:-fast-time}"
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
 . tests/gpu/orin/fixture.sh
@@ -95,9 +97,9 @@ for probe in egl triangle; do
         -L "$lib" -l:libc.so.6 -o "$work/root/$probe-probe"
 done
 (cd "$work/root" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 > "$work/egl.cpio")
-gzip -n "$work/egl.cpio"
-cat "$fixture/probe-initramfs.cpio.gz" "$work/egl.cpio.gz" > "$work/initramfs.cpio.gz"
-cp "$work/initramfs.cpio.gz" "$fixture/egl-initramfs.cpio.gz"
+# uncompressed (tests/gpu/orin/fixture.sh); kept as the base of the GL suites and the GL demo
+{ gzip -dc "$fixture/probe-initramfs.cpio.gz"; cat "$work/egl.cpio"; } > "$work/initramfs.cpio"
+cp "$work/initramfs.cpio" "$fixture/egl-initramfs.cpio"
 
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
     -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
@@ -108,12 +110,12 @@ printf 'serial /triangle-probe; echo "TRIANGLE_PROBE_" "STATUS=$?"\\r\n' >> "$wo
 printf 'wait-serial TRIANGLE_PROBE_ STATUS=\nquit\n' >> "$work/egl.txt"
 
 if [ "${SBC_ORIN_WASM:-0}" = 1 ]; then
-    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio.gz" "$work/egl.txt" egl
+    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio" "$work/egl.txt" egl
     exit
 fi
 
 "$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
-    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio.gz" \
+    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio" \
     --script "$work/egl.txt" --timeout 120 > "$work/boot.log" 2>&1 || {
         tail -80 "$work/boot.log"
         exit 1

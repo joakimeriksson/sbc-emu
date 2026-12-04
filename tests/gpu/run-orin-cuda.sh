@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")/../.."
 fixture=${1:-cache/jetson-r3644}
 emulator=${SBC_EMU:-target/release/sbc-emu}
+# results, not timing: guest time is not paid back as sleep (--fast-time; SBC_IDLE=paced turns it off)
+export SBC_IDLE="${SBC_IDLE:-fast-time}"
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
 . tests/gpu/orin/fixture.sh
@@ -86,8 +88,8 @@ LD_LIBRARY_PATH="$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$usr_lib/Scrt1.o" "$usr_lib/crti.o" "$work/cuda-vadd.o" "$usr_lib/crtn.o" \
     -L "$lib" -l:libc.so.6 -o "$work/root/cuda-vadd"
 (cd "$work/root" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 > "$work/cuda.cpio")
-gzip -n "$work/cuda.cpio"
-cat "$fixture/probe-initramfs.cpio.gz" "$work/cuda.cpio.gz" > "$work/initramfs.cpio.gz"
+# uncompressed (tests/gpu/orin/fixture.sh)
+{ gzip -dc "$fixture/probe-initramfs.cpio.gz"; cat "$work/cuda.cpio"; } > "$work/initramfs.cpio"
 
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
     -e 's/governor_pod_scaling nvgpu/governor_pod_scaling nvgpu cec drm drm_kms_helper nvhwpm tegra_wmark governor_userspace tegra-drm/' \
@@ -96,12 +98,12 @@ printf 'serial /cuda-probe; echo "CUDA_PROBE_" "STATUS=$?"; /cuda-vadd; echo "CU
 printf 'wait-serial CUDA_VADD_ STATUS=\nquit\n' >> "$work/cuda.txt"
 
 if [ "${SBC_ORIN_WASM:-0}" = 1 ]; then
-    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio.gz" "$work/cuda.txt" cuda
+    node tests/gpu/orin/wasm-linux.mjs "$fixture/Image" "$work/initramfs.cpio" "$work/cuda.txt" cuda
     exit
 fi
 
 "$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" \
-    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio.gz" \
+    --kernel "$fixture/Image" --initrd "$work/initramfs.cpio" \
     --script "$work/cuda.txt" --timeout ${SBC_CUDA_TIMEOUT:-180} > "$work/boot.log" 2>&1 || {
         cp "$work/boot.log" "$fixture/cuda-boot.log"
         tail -80 "$work/boot.log"

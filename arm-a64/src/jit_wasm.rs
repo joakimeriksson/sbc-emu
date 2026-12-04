@@ -22,10 +22,17 @@ extern "C" {
 }
 
 static RESETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// table slots blocks took since the last `reset`, whichever JIT compiled them (one dropped
+/// without a flush included)
+static SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Function-table slots compiled blocks hold (see `SLOTS`).
+pub(crate) fn slots() -> usize { SLOTS.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// Tell the page the compiled code is gone (called from `Jit::flush`).
 pub(crate) fn reset() {
     RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SLOTS.store(0, std::sync::atomic::Ordering::Relaxed);
     unsafe { sbc_jit_reset() }
 }
 
@@ -294,6 +301,7 @@ impl Cpu {
         // SAFETY: the import writes nothing; it reads `len` bytes of the module
         let idx = unsafe { sbc_jit_compile(module.as_ptr(), module.len()) };
         if idx < 0 { return None; }
+        SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a wasm function pointer is its table index; the page installed a function of
         // type (i32) -> i32 there, which is the BlockFn ABI
         Some(unsafe { std::mem::transmute::<usize, crate::jit::BlockFn>(idx as usize) })

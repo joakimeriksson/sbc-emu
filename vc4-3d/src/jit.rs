@@ -23,7 +23,7 @@
 //! off.
 
 use crate::mem::Mem;
-use crate::qpu::{add_float_in, add_float_out, decode, op, raddr, sig, small_imm, waddr, Env, Inst, Kind, Qpu, V, ZERO};
+use crate::qpu::{add_flags_float, add_float_in, add_float_out, decode, op, raddr, sig, small_imm, waddr, Env, Inst, Kind, Qpu, V, ZERO};
 use simd_jit::{Bin, Builder, Id, Un};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -410,6 +410,55 @@ impl Lower {
         }
     }
 
+    /// [`crate::qpu::add_carry`]: not zero in the lanes where the operation sets C (`r` its
+    /// result).
+    fn add_carry(&mut self, o: u8, a: Id, b: Id, r: Id) -> Id {
+        match o {
+            op::ADD => self.b.bin(Bin::ULt, r, a),
+            op::SUB => self.b.bin(Bin::ULt, a, b),
+            op::SHR | op::ASR | op::SHL => {
+                // the bit n - 1 (shl: 32 - n) of a, if n = b & 31 is not 0; the shifts take
+                // their amount's low five bits
+                let n = self.b.bin_imm(Bin::And, b, 31);
+                let k = if o == op::SHL {
+                    let k32 = self.b.imm(32);
+                    self.b.bin(Bin::Sub, k32, n)
+                } else {
+                    let one = self.b.imm(1);
+                    self.b.bin(Bin::Sub, n, one)
+                };
+                let s = self.b.bin(Bin::ShrU, a, k);
+                let bit = self.b.bin_imm(Bin::And, s, 1);
+                let n0 = self.b.bin_imm(Bin::IEq, n, 0);
+                let zero = self.b.imm(0);
+                self.b.sel(n0, zero, bit)
+            }
+            op::MIN | op::MAX => self.b.bin(Bin::ILt, b, a),
+            op::FMIN | op::FMAX => {
+                // [`crate::qpu::fminmax_carry`]
+                let (aa, ab) = (self.b.bin_imm(Bin::And, a, 0x7fff_ffff), self.b.bin_imm(Bin::And, b, 0x7fff_ffff));
+                let (na, nb) = (self.is_nan(aa), self.is_nan(ab));
+                let (sa, sb) = (self.b.sar(a, 31), self.b.sar(b, 31));
+                let (ta, tb) = (self.b.bin_imm(Bin::ULt, aa, 0x0080_0000), self.b.bin_imm(Bin::ULt, ab, 0x0080_0000));
+                let tt = self.b.bin(Bin::And, ta, tb);
+                let (ka, kb) = (self.fkey(a), self.fkey(b));
+                let general = self.b.bin(Bin::ILt, kb, ka);
+                let tiny = self.b.bin(Bin::ULt, ab, aa);
+                let c = self.b.sel(tt, tiny, general);
+                let c = self.b.sel(nb, sb, c);
+                let both = self.b.bin(Bin::ILt, b, a);
+                let pa = self.b.bin_imm(Bin::Xor, sa, 0xffff_ffff);
+                let c_na = self.b.sel(nb, both, pa);
+                self.b.sel(na, c_na, c)
+            }
+            op::FMINABS | op::FMAXABS => {
+                let (aa, ab) = (self.b.bin_imm(Bin::And, a, 0x7fff_ffff), self.b.bin_imm(Bin::And, b, 0x7fff_ffff));
+                self.b.bin(Bin::ULt, ab, aa)
+            }
+            _ => self.b.imm(0),
+        }
+    }
+
     /// [`crate::qpu::mul_op`] (`mul_vec`).
     fn mul_op(&mut self, o: u8, a: Id, b: Id) -> Id {
         match o {
@@ -624,15 +673,7 @@ impl Lower {
         let add = if i.op_add != op::A_NOP {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
             let r = self.add_op(i.op_add, a, b);
-            let carry = if !i.sf {
-                None
-            } else {
-                match i.op_add {
-                    op::ADD => Some(self.b.bin(Bin::ULt, r, a)),
-                    op::SUB => Some(self.b.bin(Bin::ULt, a, b)),
-                    _ => None,
-                }
-            };
+            let carry = if !i.sf || add_flags_float(i.op_add) { None } else { Some(self.add_carry(i.op_add, a, b, r)) };
             let sat = if !sat32 {
                 None
             } else {
@@ -670,7 +711,7 @@ impl Lower {
         }
         if i.sf {
             if let Some((r, carry, _)) = add {
-                self.set_flags(r, add_float_out(i.op_add), carry, ma);
+                self.set_flags(r, add_flags_float(i.op_add), carry, ma);
             } else if let Some(r) = mul {
                 self.set_flags(r, i.op_mul == op::FMUL, None, mm);
             }

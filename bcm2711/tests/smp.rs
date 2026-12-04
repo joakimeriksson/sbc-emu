@@ -103,3 +103,29 @@ fn exclusive_counter_one_thread() { assert_eq!(run(false, false), 4 * N); }
 fn exclusive_counter_threads() { assert_eq!(run(true, false), 4 * N); }
 #[test]
 fn exclusive_counter_threads_jit() { assert_eq!(run(true, true), 4 * N); }
+
+/// Cores started by PSCI CPU_ON share core 0's compiled-pages map (`code_pages`): without it
+/// their compiles were not recorded, and an IC IVAU on another core could skip a page only
+/// they had code from.
+#[test]
+fn cpu_on_keeps_the_compiled_pages_map() {
+    for multi in [false, true] {
+        let mut m = Machine::with_cpus(64 << 20, 4);
+        m.load(0x8_0000, &program());
+        m.boot_linux(0x8_0000, 0);
+        m.multi = multi;
+        m.enable_jit();
+        let map = m.cpus[0].code_pages.clone().expect("core 0's map");
+        loop {
+            match m.run(2_000_000) {
+                Stop::Budget => {}
+                Stop::Idle(t) => m.idle_until(t),
+                Stop::Hlt(1) => break,
+                s => panic!("stopped: {s:?}"),
+            }
+        }
+        for (k, c) in m.cpus.iter().enumerate() {
+            assert!(c.code_pages.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &map)), "core {k}, multi {multi}");
+        }
+    }
+}

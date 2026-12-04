@@ -64,6 +64,7 @@ const env = {
     t.set(idx, inst.exports.f); used.push(idx); return idx;
   },
   sbc_jit_reset: () => { for (const i of used) free.push(i); used = []; },
+  sbc_host_now_ms: () => performance.now(),
 };
 ({ instance: { exports: ex } } = await WebAssembly.instantiate(fs.readFileSync(process.env.SBC_WASM ?? 'web/wasm/sbc-emu.wasm'), { env }));
 let fails = 0;
@@ -77,4 +78,43 @@ for (const [k, s] of SNIPPETS.entries()) {
   if (diff.length) { fails++; console.log(`snippet ${k} FAIL: ${s.trim().replace(/\n/g, ';')}\n  ${diff.join('\n  ')}`); }
 }
 console.log(fails ? `${fails} failing snippets` : `all ${SNIPPETS.length} snippets match`);
+
+// Code rewritten and invalidated (DC CVAU, IC IVAU) over and over: every version must run, and
+// the blocks IC IVAU dropped must not grow the function table without bound (each compiled
+// block keeps its slot until a flush; the JIT flushes after 32,768 compiles).
+const ITERS = 100000;
+const smc = assemble(`
+ mov x9, #0
+ mov x5, #0
+ adr x11, f
+ ldr x12, =${ITERS}
+1: and w13, w9, #0xffff
+ mov w10, #0xd2800000
+ orr w10, w10, w13, lsl #5
+ str w10, [x11]
+ dc cvau, x11
+ dsb ish
+ ic ivau, x11
+ dsb ish
+ isb
+ blr x11
+ add x5, x5, x0
+ add x9, x9, #1
+ cmp x9, x12
+ b.ne 1b
+ brk #0
+ .ltorg
+ .org 0x2000
+f: mov x0, #0
+ ret`);
+const sp = ex.sbc_alloc(smc.length);
+new Uint8Array(ex.memory.buffer).set(smc, sp);
+const table0 = ex.__indirect_function_table.length;
+const sx = new BigUint64Array(ex.memory.buffer, ex.sbc_selftest_steps(sp, smc.length, 1, 10_000_000), 32);
+let want = 0n;
+for (let i = 0; i < ITERS; i++) want += BigInt(i & 0xffff);
+const grown = ex.__indirect_function_table.length - table0;
+const smcOk = sx[9] === BigInt(ITERS) && sx[5] === want && grown <= 32768 + 64;
+console.log(`code rewritten and invalidated ${sx[9]} of ${ITERS} times: sum ${sx[5] === want ? 'right' : `wrong (${sx[5]}, want ${want})`}, function table grew by ${grown} slots (bound 32,768) ${smcOk ? 'OK' : 'FAIL'}`);
+if (!smcOk) fails++;
 process.exit(fails ? 1 : 0);

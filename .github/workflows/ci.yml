@@ -83,6 +83,14 @@ jobs:
         run: |
           node tools/wasm-v3d-jit-check.mjs 5000
           node tools/wasm-qpu-jit-check.mjs 5000
+      # the CPU JITs' WebAssembly backends against their interpreters (A64 snippets assembled with
+      # clang, random A32/Thumb and RV64 programs); with the page's imports, so a tool that misses
+      # one the build needs fails here
+      - name: CPU JITs in the browser build (AArch64, A32/Thumb, RV64)
+        run: |
+          node tools/wasm-jit-selftest.mjs
+          node tools/wasm-a32-jit-diff.mjs
+          node tools/wasm-rv-jit-diff.mjs
       # a GPU compute launch as CUDA makes them on the Jetsons, and again after the CPU's JIT freed the table
       - name: GPU compute in the browser build
         run: node tests/gpu/orin/wasm-compute.mjs

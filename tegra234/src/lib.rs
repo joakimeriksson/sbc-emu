@@ -1200,7 +1200,7 @@ impl Machine {
         cpu.ram = old.ram;
         cpu.ram_base = old.ram_base;
         cpu.ram_len = old.ram_len;
-        cpu.code_pages = old.code_pages.clone();
+        cpu.take_code_pages_from(old);
         cpu.jit_off = old.jit_off;
         cpu.watch = std::mem::take(&mut old.watch);
         cpu.instret = old.instret;

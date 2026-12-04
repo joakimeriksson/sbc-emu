@@ -606,7 +606,7 @@ impl Machine {
         f.sys.mpidr=core_mpidr(k);
         f.firmware_calls_to_host=true;
         f.ram=c.ram; f.ram_len=c.ram_len;
-        f.code_pages=c.code_pages.clone();
+        f.take_code_pages_from(c);
         f.instret=c.instret;
         f.sys.time_base_ns=now; f.sys.time_base_instret=c.instret;
         f.el=el; f.spsel=true; f.daif=0xf<<6; f.pc=entry; f.x[0]=context;
