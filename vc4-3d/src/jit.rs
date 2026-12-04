@@ -139,6 +139,9 @@ struct Lower {
     effects: Vec<Effect>,
     /// what those writes may change (`C_*`): the block takes no more fetches of that
     blocked: u8,
+    /// `fadd`, `fsub` and `itof` round to nearest (`SBC_VC4_IEEE_ADD=1`,
+    /// [`crate::qpu::ieee_add`])
+    ieee_add: bool,
 }
 
 /// What a write outside the QPU may change and a fetch reads: the uniform stream (and memory),
@@ -185,8 +188,8 @@ pub struct Effect {
 }
 
 impl Lower {
-    fn new() -> Self {
-        Lower { b: Builder::new(), fetch: Vec::new(), nargs: 0, ninputs: 0, qpu_num: None, effects: Vec::new(), blocked: 0 }
+    fn new(ieee_add: bool) -> Self {
+        Lower { b: Builder::new(), fetch: Vec::new(), nargs: 0, ninputs: 0, qpu_num: None, effects: Vec::new(), blocked: 0, ieee_add }
     }
     /// A fetch: none after a write outside the QPU that may change what it fetches (it is
     /// fetched before the block runs, the write done after).
@@ -221,18 +224,23 @@ impl Lower {
         let b = if sub { self.b.bin_imm(Bin::Xor, b, 0x8000_0000) } else { b };
         let (x, y) = (self.ftz(a), self.ftz(b));
         let s = self.b.bin(Bin::FAdd, x, y);
-        let bb = self.b.bin(Bin::FSub, s, x);
-        let ab = self.b.bin(Bin::FSub, s, bb);
-        let da = self.b.bin(Bin::FSub, x, ab);
-        let db = self.b.bin(Bin::FSub, y, bb);
-        let e = self.b.bin(Bin::FAdd, da, db);
-        // the error with s's sign taken out: below zero where s is farther from zero than the
-        // sum (a NaN error, of an infinite s, is not)
-        let sign = self.b.bin_imm(Bin::And, s, 0x8000_0000);
-        let e = self.b.bin(Bin::Xor, e, sign);
         let zero = self.b.imm(0);
-        let away = self.b.bin(Bin::FLt, e, zero);
-        let r = self.b.bin(Bin::Add, s, away);
+        let r = if self.ieee_add {
+            // ([`crate::qpu::fadd_ieee`]: IEEE's sum as it is)
+            s
+        } else {
+            let bb = self.b.bin(Bin::FSub, s, x);
+            let ab = self.b.bin(Bin::FSub, s, bb);
+            let da = self.b.bin(Bin::FSub, x, ab);
+            let db = self.b.bin(Bin::FSub, y, bb);
+            let e = self.b.bin(Bin::FAdd, da, db);
+            // the error with s's sign taken out: below zero where s is farther from zero than
+            // the sum (a NaN error, of an infinite s, is not)
+            let sign = self.b.bin_imm(Bin::And, s, 0x8000_0000);
+            let e = self.b.bin(Bin::Xor, e, sign);
+            let away = self.b.bin(Bin::FLt, e, zero);
+            self.b.bin(Bin::Add, s, away)
+        };
         let r = self.b.bin(Bin::FAdd, r, zero);
         let fix_nan = |l: &mut Lower, v: Id, r: Id| {
             let m = l.b.bin_imm(Bin::And, v, 0x7fff_ffff);
@@ -441,6 +449,7 @@ impl Lower {
                 let min = self.b.imm(0x8000_0000);
                 self.b.sel(special, min, r)
             }
+            op::ITOF if self.ieee_add => self.b.un(Un::IToF, a),
             op::ITOF => {
                 // [`crate::qpu::itof`]: |a| to float, one step back toward zero where that
                 // rounded up (converted back it is larger), then a's sign
@@ -867,7 +876,7 @@ impl Lower {
 /// The IR of the longest run of instructions from the start of `words` that blocks can have
 /// (at most `MAX_INSNS`), and how many those are.
 pub fn lower(words: &[u64]) -> (usize, simd_jit::Block, Vec<Fetch>) {
-    let (l, n, _) = run_of(|k| words.get(k as usize).copied());
+    let (l, n, _) = run_of(crate::qpu::ieee_add(), |k| words.get(k as usize).copied());
     (n, l.b.finish(), l.fetch)
 }
 
@@ -877,8 +886,8 @@ type LMark = (simd_jit::Mark, usize, u16, u16, Option<u16>, usize, u8);
 /// the start), at most `MAX_INSNS`: how many, and whether the program ends with them. A program
 /// end is in a block only with its two delay slots, which then end the block; else the block
 /// ends before it.
-fn run_of(mut word: impl FnMut(u32) -> Option<u64>) -> (Lower, usize, bool) {
-    let mut l = Lower::new();
+fn run_of(ieee_add: bool, mut word: impl FnMut(u32) -> Option<u64>) -> (Lower, usize, bool) {
+    let mut l = Lower::new(ieee_add);
     let mut n = 0;
     // the program end in the run, and where the lowering was before it
     let mut end: Option<(usize, LMark)> = None;
@@ -911,9 +920,10 @@ fn run_of(mut word: impl FnMut(u32) -> Option<u64>) -> (Lower, usize, bool) {
 /// seen before only compares words: no lowering, no hashing of the words, a shared lock).
 #[derive(Default)]
 struct Tables {
-    by_words: HashMap<Key, Option<Arc<Block>>>,
-    by_pc: HashMap<(u32, u64), (Vec<u64>, Option<Arc<Block>>)>,
+    by_words: HashMap<(bool, Key), Option<Arc<Block>>>,
+    by_pc: HashMap<(bool, u32, u64), (Vec<u64>, Option<Arc<Block>>)>,
 }
+/// (the tables' keys have the mode, `SBC_VC4_IEEE_ADD`, too: blocks of the two modes are apart)
 type Key = Vec<u64>;
 static CACHE: RwLock<Option<Tables>> = RwLock::new(None);
 
@@ -932,9 +942,9 @@ pub(crate) fn clear_cache() {
     *CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// The block at `pc`, compiled or from the cache; None if fewer than `MIN_INSNS` instructions
-/// there can be one.
-fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
+/// The block at `pc` for the mode `ieee_add` ([`crate::qpu::ieee_add`]), compiled or from the
+/// cache; None if fewer than `MIN_INSNS` instructions there can be one.
+fn block_at(pc: u32, mem: &mut Mem, ieee_add: bool) -> Option<Arc<Block>> {
     let word = |mem: &mut Mem, k: u32| {
         let a = pc.wrapping_add(8 * k);
         mem.r32(a) as u64 | (mem.r32(a.wrapping_add(4)) as u64) << 32
@@ -942,7 +952,7 @@ fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
     let w0 = word(mem, 0);
     // lowered here before and the words it read are still there: the same block
     if let Some(t) = CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if let Some((read, b)) = t.by_pc.get(&(pc, w0)) {
+        if let Some((read, b)) = t.by_pc.get(&(ieee_add, pc, w0)) {
             if read.iter().enumerate().all(|(k, &w)| word(mem, k as u32) == w) {
                 return b.clone();
             }
@@ -953,7 +963,7 @@ fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
     #[cfg(test)]
     LOWERED.with(|c| c.set(c.get() + 1));
     let mut read = Vec::with_capacity(32);
-    let (l, n, ends) = run_of(|k| {
+    let (l, n, ends) = run_of(ieee_add, |k| {
         let w = word(mem, k);
         read.push(w);
         Some(w)
@@ -962,7 +972,7 @@ fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
     let found = if words.len() < MIN_INSNS {
         Some(None)
     } else {
-        CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.by_words.get(&words).cloned())
+        CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|t| t.by_words.get(&(ieee_add, words.clone())).cloned())
     };
     let b = match found {
         Some(b) => b,
@@ -995,8 +1005,8 @@ fn block_at(pc: u32, mem: &mut Mem) -> Option<Arc<Block>> {
         t.by_pc.clear();
     }
     // (another worker may have compiled the same words meanwhile: one block for them)
-    let b = if words.len() < MIN_INSNS { b } else { t.by_words.entry(words).or_insert(b).clone() };
-    t.by_pc.insert((pc, w0), (read, b.clone()));
+    let b = if words.len() < MIN_INSNS { b } else { t.by_words.entry((ieee_add, words)).or_insert(b).clone() };
+    t.by_pc.insert((ieee_add, pc, w0), (read, b.clone()));
     b
 }
 
@@ -1025,6 +1035,9 @@ pub struct Cache {
     /// blocks run and their instructions (added to the global counts when the cache is cleared)
     runs: u64,
     insns: u64,
+    /// the mode its slots' blocks were compiled for ([`crate::qpu::ieee_add`]): a QPU of the
+    /// other mode empties them
+    ieee_add: bool,
 }
 
 const SLOTS: usize = 4096;
@@ -1062,10 +1075,14 @@ impl Cache {
             self.slots = vec![None; SLOTS];
             self.stale = vec![false; SLOTS];
         }
+        if q.ieee_add != self.ieee_add {
+            self.ieee_add = q.ieee_add;
+            self.tags.iter_mut().for_each(|t| *t = u32::MAX);
+        }
         let k = (q.pc >> 3) as usize & (SLOTS - 1);
         if self.tags[k] != q.pc || (self.stale[k] && !self.slots[k].as_ref().is_some_and(|b| same_words(b, q.pc, mem))) {
             self.tags[k] = q.pc;
-            self.slots[k] = block_at(q.pc, mem);
+            self.slots[k] = block_at(q.pc, mem, q.ieee_add);
         }
         self.stale[k] = false;
         let Some(b) = &self.slots[k] else { return (0, false) };

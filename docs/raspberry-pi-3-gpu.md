@@ -300,6 +300,8 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 - `SBC_VC4_DUMP=dir`: each finished frame as a PPM.
 - `SBC_VC4_THREADS=N`: host threads for a job's tiles and vertices (default: cores − 2, at most 16).
 - `SBC_VC4_QPU_FAST=0`: every QPU instruction on the general interpreter path.
+- `SBC_VC4_IEEE_ADD=1`: `fadd`, `fsub` and `itof` round to nearest instead of truncating
+  ([cost](#what-the-hardwares-float-rules-cost)).
 - `SBC_VC4_JIT=0`: the QPUs interpreted (no JIT); `SBC_VC4_JIT_DUMP=1`: each block the JIT
   compiles, its instructions and the size of its IR and code.
 - `SBC_VC4_CAPTURE=dir`: every job with the RAM pages it touches (as they were before it ran) in
@@ -419,6 +421,25 @@ jellyfish's from 4934 ms to 5157–5238 ms. A native round-toward-zero add would
 rounding mode switched around it on AArch64 (WebAssembly has none): measured on the same Mac a
 switch costs about 8 ns, against about 1.5 ns for the four additions, so the composed add is
 the cheaper way.
+
+**`SBC_VC4_IEEE_ADD=1`** trades the last bit for that time: `fadd`, `fsub` and `itof` round to
+nearest (IEEE) instead of truncating, in the interpreter and the JIT; every other rule stays the
+hardware's (a NaN operand an infinity, zero sums +0, `ftoi` out of range 0, `fmul`'s NaN rule,
+pack 8 saturating by C). It is read from the environment once; a QPU takes the mode when a program
+starts and the JIT keeps the blocks of the two modes apart (keyed by the mode). The browser build
+has no environment: it exports `sbc_vc4_ieee_add(on)` (`tools/wasm-vc4-replay.mjs` calls it under
+`SBC_VC4_IEEE_ADD=1`), which the pages do not call yet. On the captures above, one thread, two
+pairs (host load 12–14; the times are higher than in the table, the ratios are what counts):
+
+| Scene | main (IEEE, no NaN rules) | hardware rules (default) | `SBC_VC4_IEEE_ADD=1` |
+|---|---|---|---|
+| shading (phong) | 1693, 1699 ms | 2362, 2279 ms (+37%) | 1930, 2057 ms (+18%) |
+| bump (high-poly) | 2098, 2126 ms | 2634, 2622 ms (+24%) | 2350, 2367 ms (+12%) |
+
+What stays is the NaN rules' cost, which the switch keeps: about 5 IR operations on each `fmul`
+and 9 on each `fadd`/`fsub` (phong's fragment shader: 623 IR nodes on main, 1479 by default, 1200
+with the switch). With the switch the GLES 2 scenes' frames and the GLES2 compositor's (the
+desktop capture) are the same as before the hardware rules, pixel for pixel.
 
 ## Results in the guest
 

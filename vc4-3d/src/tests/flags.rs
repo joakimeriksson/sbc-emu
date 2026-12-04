@@ -494,3 +494,92 @@ fn integer_min_max_and_shift_flags_match_vc4c() {
         }
     }
 }
+
+/// `SBC_VC4_IEEE_ADD=1` (`qpu::ieee_add`, here this thread's own mode), with the JIT and without:
+/// on VC4C's measured operands `fadd`, `fsub` and `itof` give IEEE's rounding where the hardware
+/// truncates (12 `fadd`, 10 `fsub` and 1 `itof` entries, each one step farther from zero than
+/// the table), every other entry the table's result and flags (a NaN operand an infinity, zero
+/// sums +0, `ftoi` out of range 0); pack 8 and `fmul` as the table; random sums IEEE's. Then
+/// without the switch, the table again.
+#[test]
+fn ieee_add_switch() {
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let set = |on: Option<bool>| qpu::IEEE_ADD_TEST.with(|c| c.set(on));
+    set(Some(true));
+    for &(o, name, res, fl) in TABLES {
+        let fl = fl.as_bytes();
+        let (a, b): (Vec<u32>, Vec<u32>) = if res.len() == 15 { (OPERANDS.to_vec(), vec![0; 15]) } else { pairs(&OPERANDS) };
+        for jit in [false, true] {
+            let mut rounded = 0;
+            for (k, (r, f)) in run_op(o, &a, &b, jit).into_iter().enumerate() {
+                let ctx = format!("jit {jit}: {:#x} {name} {:#x} = {r:#x}, the table's {:#x}", a[k], b[k], res[k]);
+                assert_eq!(flags(f), flags(fl[k] - b'0'), "{ctx}: flags");
+                if r == res[k] {
+                    continue;
+                }
+                // IEEE's rounding: the same sign, one step farther from zero
+                assert!(matches!(o, op::FADD | op::FSUB | op::ITOF) && r ^ res[k] == (r ^ res[k]) & 0x7fff_ffff && r & 0x7fff_ffff == (res[k] & 0x7fff_ffff) + 1, "{ctx}");
+                let (x, y) = (f32::from_bits(a[k]), f32::from_bits(b[k]));
+                let ieee = match o {
+                    op::FADD => x + y,
+                    op::FSUB => x - y,
+                    _ => a[k] as i32 as f32,
+                };
+                assert_eq!(r, ieee.to_bits(), "{ctx}: IEEE's");
+                rounded += 1;
+            }
+            let want = match o {
+                op::FADD => 12,
+                op::FSUB => 10,
+                op::ITOF => 1,
+                _ => 0,
+            };
+            assert_eq!(rounded, want, "jit {jit}: {name}");
+        }
+    }
+    let (a, b) = pairs(&OPERANDS);
+    for &(o, name, res) in SATURATED {
+        for jit in [false, true] {
+            let got = run_insn(nop().add(o, 5, A, B).ra(1).rb(2).pack(8), &a, &b, jit);
+            assert!(got.iter().zip(res).all(|(g, &r)| g.0 == r), "jit {jit}: {name} through pack 8");
+        }
+    }
+    for &(o, name, res) in MUL_RESULTS {
+        for jit in [false, true] {
+            let got = run_insn_to(nop().mul(o, 5, A, B).ra(1).rb(2), &a, &b, jit, true);
+            assert!(got.iter().zip(res).all(|(g, &r)| g.0 == r), "jit {jit}: {name}");
+        }
+    }
+    // random sums, normal operands: IEEE's (zero sums +0)
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let edges = float_edges();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    while a.len() < 4000 {
+        let x = rng.float(0x3f80_0000, &edges);
+        let y = rng.float(x, &edges);
+        let normal = |v: u32| v & 0x7f80_0000 != 0 && v & 0x7f80_0000 != 0x7f80_0000;
+        let s = f32::from_bits(x) + f32::from_bits(y);
+        if normal(x) && normal(y) && (s == 0.0 || normal(s.to_bits())) {
+            a.push(x);
+            b.push(y);
+        }
+    }
+    for jit in [false, true] {
+        for (k, (r, _)) in run_op(op::FADD, &a, &b, jit).into_iter().enumerate() {
+            let s = f32::from_bits(a[k]) + f32::from_bits(b[k]);
+            assert_eq!(r, if s == 0.0 { 0 } else { s.to_bits() }, "jit {jit}: {:#x} + {:#x}", a[k], b[k]);
+        }
+    }
+    // the hardware's again
+    set(Some(false));
+    for &(o, name, res, _) in TABLES {
+        if !matches!(o, op::FADD | op::FSUB | op::ITOF) {
+            continue;
+        }
+        let (a, b): (Vec<u32>, Vec<u32>) = if res.len() == 15 { (OPERANDS.to_vec(), vec![0; 15]) } else { pairs(&OPERANDS) };
+        for jit in [false, true] {
+            assert!(run_op(o, &a, &b, jit).iter().zip(res).all(|(g, &r)| g.0 == r), "jit {jit}: {name} truncating again");
+        }
+    }
+    set(None);
+}

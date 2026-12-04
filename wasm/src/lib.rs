@@ -749,6 +749,16 @@ pub extern "C" fn sbc_vc4_jit(on: u32) -> u32 {
     vc4_3d::jit::enabled() as u32
 }
 
+/// The Raspberry Pi 3's QPU `fadd`, `fsub` and `itof` rounding to nearest (1) or truncating as
+/// the hardware does (0, the default) (`SBC_VC4_IEEE_ADD` natively: the browser has no
+/// environment; vc4-3d/src/qpu.rs `ieee_add`), for the programs started from now on; returns
+/// the mode.
+#[no_mangle]
+pub extern "C" fn sbc_vc4_ieee_add(on: u32) -> u32 {
+    vc4_3d::qpu::set_ieee_add(on != 0);
+    vc4_3d::qpu::ieee_add() as u32
+}
+
 /// Blocks of QPU code the Raspberry Pi 3's JIT has compiled.
 #[no_mangle]
 pub extern "C" fn sbc_vc4_jit_blocks() -> u32 {

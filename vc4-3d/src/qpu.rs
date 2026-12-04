@@ -399,6 +399,58 @@ pub fn fadd(a: u32, b: u32) -> u32 {
     if is_nan(b) { b & 0xff80_0000 } else { r }
 }
 
+/// `SBC_VC4_IEEE_ADD=1`: `fadd`, `fsub` and `itof` round to nearest (IEEE) instead of truncating
+/// as the hardware does, for speed (the truncating add costs the QPU JIT about 20 IR operations
+/// where IEEE's sum takes 4); every other rule stays the hardware's (a NaN operand an infinity,
+/// a zero sum +0, `ftoi` out of range 0, `fmul`'s NaN rule, pack 8). Read from the environment
+/// once; [`set_ieee_add`] changes it (tests, the browser build). A QPU takes the mode when a
+/// program starts ([`Qpu::start`]); the JIT keeps the blocks of the two modes apart.
+pub fn ieee_add() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(test)]
+    if let Some(on) = IEEE_ADD_TEST.with(|c| c.get()) {
+        return on;
+    }
+    match IEEE_ADD.load(Relaxed) {
+        0 => {
+            let on = std::env::var("SBC_VC4_IEEE_ADD").is_ok_and(|v| !v.is_empty() && v != "0");
+            IEEE_ADD.store(1 + on as u8, Relaxed);
+            on
+        }
+        m => m == 2,
+    }
+}
+
+/// Sets the mode of [`ieee_add`] (for the programs started from now on).
+pub fn set_ieee_add(on: bool) {
+    IEEE_ADD.store(1 + on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The mode for QPUs started on this thread (a test's own, so tests in parallel keep theirs).
+    pub(crate) static IEEE_ADD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 0: not read yet, 1: the hardware's truncation, 2: IEEE rounding.
+static IEEE_ADD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`fadd`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`): the hardware's other rules kept.
+#[inline(always)]
+pub fn fadd_ieee(a: u32, b: u32) -> u32 {
+    let r = fo(ff(a) + ff(b) + 0.0);
+    let r = if is_nan(a) { a & 0xff80_0000 } else { r };
+    if is_nan(b) { b & 0xff80_0000 } else { r }
+}
+
+/// [`fsub`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+#[inline(always)]
+pub fn fsub_ieee(a: u32, b: u32) -> u32 { fadd_ieee(a, b ^ SIGN) }
+
+/// [`itof`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+#[inline(always)]
+pub fn itof_ieee(a: u32) -> u32 { (a as i32 as f32).to_bits() }
+
 /// The hardware's `fsub`: [`fadd`] with the second operand's sign flipped, its NaN too (measured:
 /// 1 - NaN = -Inf, 1 - -NaN = +Inf, NaN - NaN = -Inf).
 #[inline(always)]
@@ -513,6 +565,16 @@ pub fn add_vec(o: u8, a: &V, b: &V) -> V {
         op::MIN => each!(|x: u32, y: u32| (x as i32).min(y as i32) as u32),
         op::MAX => each!(|x: u32, y: u32| (x as i32).max(y as i32) as u32),
         _ => each!(|x, y| add_op(o, x, y)),
+    }
+}
+
+/// [`add_vec`] with `fadd`, `fsub` and `itof` rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+pub fn add_vec_ieee(o: u8, a: &V, b: &V) -> V {
+    match o {
+        op::FADD => std::array::from_fn(|l| fadd_ieee(a[l], b[l])),
+        op::FSUB => std::array::from_fn(|l| fsub_ieee(a[l], b[l])),
+        op::ITOF => std::array::from_fn(|l| itof_ieee(a[l])),
+        _ => add_vec(o, a, b),
     }
 }
 
@@ -776,6 +838,8 @@ pub struct Qpu {
     pub vdw: u32,
     pub vdw_stride: u32,
     pub insns: u64,
+    /// `fadd`, `fsub` and `itof` round to nearest ([`ieee_add`], taken when a program starts)
+    pub(crate) ieee_add: bool,
 }
 
 impl Default for Qpu { fn default() -> Self { Qpu::new() } }
@@ -783,7 +847,7 @@ impl Default for Qpu { fn default() -> Self { Qpu::new() } }
 impl Qpu {
     pub fn new() -> Qpu {
         Qpu { ra: [ZERO; 32], rb: [ZERO; 32], acc: [ZERO; 6], z: 0, n: 0, c: 0, pc: 0, unif: 0, num: 0, end: 0, br: None,
-              tmu: Default::default(), vrd: Default::default(), vwr: Default::default(), vdr: 0, vdr_pitch: 0, vdw: 0, vdw_stride: 0, insns: 0 }
+              tmu: Default::default(), vrd: Default::default(), vwr: Default::default(), vdr: 0, vdr_pitch: 0, vdw: 0, vdw_stride: 0, insns: 0, ieee_add: ieee_add() }
     }
 
     /// Start a program at `pc` with uniforms at `unif` (registers keep whatever the caller set).
@@ -792,6 +856,7 @@ impl Qpu {
         self.unif = unif;
         self.end = 0;
         self.br = None;
+        self.ieee_add = ieee_add();
         for t in self.tmu.iter_mut() { *t = Tmu::default(); }
     }
 
@@ -1156,7 +1221,7 @@ impl Qpu {
         let pack8 = !i.pm && i.pack == 8;
         let add_res = if i.op_add != op::A_NOP {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
-            let r = add_vec(i.op_add, &a, &b);
+            let r = if self.ieee_add { add_vec_ieee(i.op_add, &a, &b) } else { add_vec(i.op_add, &a, &b) };
             let carry: Option<V> = if !i.sf || add_flags_float(i.op_add) { None } else {
                 Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
             };
@@ -1216,7 +1281,10 @@ impl Qpu {
             match i.raddr_b { r @ 0..=31 => self.rb[r as usize], raddr::NOP => ZERO, r => self.read(r, true, mem, env, &mut r5_vary) }
         };
         let (has_add, has_mul) = (i.op_add != op::A_NOP, i.op_mul != op::M_NOP);
-        let add = if has_add { add_vec(i.op_add, self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb)) } else { ZERO };
+        let add = if !has_add { ZERO } else {
+            let (a, b) = (self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb));
+            if self.ieee_add { add_vec_ieee(i.op_add, a, b) } else { add_vec(i.op_add, a, b) }
+        };
         let carry: Option<V> = if i.sf && has_add && !add_flags_float(i.op_add) {
             let (a, b) = (self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb));
             Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
