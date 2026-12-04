@@ -17,7 +17,7 @@ const [img, snapPath, out] = process.argv.slice(2);
 const fd = fs.openSync(img, 'r');
 const size = fs.fstatSync(fd).size;
 let ex;
-const env = { sbc_jit_compile: (p, l) => jitCompile(p, l), sbc_jit_reset: () => jitReset(), sbc_disk_read: (lba, count, ptr) => {
+const env = { sbc_jit_compile: (p, l) => jitCompile(p, l), sbc_jit_reset: () => jitReset(), sbc_host_now_ms: () => performance.now(), sbc_disk_read: (lba, count, ptr) => {
   const buf = Buffer.from(ex.memory.buffer, ptr, count * 512);
   const n = fs.readSync(fd, buf, 0, count * 512, lba * 512);
   if (n < count * 512) buf.fill(0, n);

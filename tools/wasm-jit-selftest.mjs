@@ -64,6 +64,7 @@ const env = {
     t.set(idx, inst.exports.f); used.push(idx); return idx;
   },
   sbc_jit_reset: () => { for (const i of used) free.push(i); used = []; },
+  sbc_host_now_ms: () => performance.now(),
 };
 ({ instance: { exports: ex } } = await WebAssembly.instantiate(fs.readFileSync(process.env.SBC_WASM ?? 'web/wasm/sbc-emu.wasm'), { env }));
 let fails = 0;
