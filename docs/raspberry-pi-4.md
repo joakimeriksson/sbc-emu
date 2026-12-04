@@ -112,6 +112,10 @@ More options, mostly after QEMU's:
   invalidations reach the other cores before the issuing core goes on, as the guest's DSB
   requires. A debugger with breakpoints or watchpoints switches back to one thread. Raspberry Pi
   OS to `login:`: 37 s single, 29 s multi; the first-boot and peripherals script: 133 s → 120 s.
+- `--fast-time` (or `SBC_IDLE=fast-time`): with `--threads single`, time the guest got ahead of
+  the wall clock while it computed (1 ns per instruction) is not slept off at its next idle
+  moment; its idle waits still take their length. Faster scripted runs; the guest's clock ends
+  up ahead of the host's. See [architecture.md](architecture.md#time-and-threads).
 - `--seed N`: seed of the hardware RNG. One-thread runs use a fixed seed by default, so a run
   with the same inputs is repeatable to the instruction (`--threads multi` seeds from the host).
 - `--gdb PORT [--gdb-wait]`: GDB remote stub (`gdb`: `target remote :PORT`, `lldb`:

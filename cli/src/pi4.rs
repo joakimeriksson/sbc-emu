@@ -30,6 +30,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     let trace_net = args.iter().any(|a| a == "--trace-net");
     let use_jit = !args.iter().any(|a| a == "--no-jit");
     let gpio_log = args.iter().any(|a| a == "--gpio-log");
+    let fast_time = crate::pacing::fast_time(args);
     let net_mode = arg(args, "--net").unwrap_or("nat");
     let usb_input = arg(args, "--input") == Some("usb");
     let mut gdb = match arg(args, "--gdb").map(|p| p.trim_start_matches("tcp::").parse::<u16>()) {
@@ -396,6 +397,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         match stop {
             Stop::Budget => last_busy = Instant::now(),
             Stop::Idle(t) => {
+                // --fast-time: a lead the guest built up while it computed counts as passed
+                if fast_time { start = crate::pacing::without_lead(start, Instant::now(), m.now); }
                 // real-time pacing: idle time may catch up with the wall clock but never run ahead
                 let wall = start.elapsed().as_nanos() as u64;
                 let target = t.min(wall.max(m.now));

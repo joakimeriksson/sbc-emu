@@ -131,7 +131,7 @@ pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), St
     let mut index = 1;
     while index < args.len() {
         let a = args[index].as_str();
-        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait") {
+        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time") {
             index += 1;
             continue;
         }
@@ -171,6 +171,9 @@ pub(crate) struct RunConfig {
     pub restore: Option<String>,
     /// Where Ctrl-A s writes one (`--snapshot`, else BOARD.snap).
     pub snapshot: String,
+    /// `--fast-time` (or `SBC_IDLE=fast-time`): an idle wait does not sleep off the guest's lead
+    /// over the wall clock (`crate::pacing`).
+    pub fast_time: bool,
 }
 
 impl RunConfig {
@@ -201,7 +204,8 @@ impl RunConfig {
         }
         let restore = arg(args, "--restore").map(str::to_owned);
         let snapshot = arg(args, "--snapshot").map_or_else(|| format!("{tag}.snap"), str::to_owned);
-        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot })
+        let fast_time = crate::pacing::fast_time(args);
+        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time })
     }
 }
 
@@ -577,6 +581,10 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 m.host().idle_until(deadline);
             }
             Stop::Idle(deadline) => {
+                // --fast-time: a lead the guest built up while it computed counts as passed
+                if config.fast_time {
+                    anchor = crate::pacing::without_lead(anchor, Instant::now(), m.now());
+                }
                 // Virtual time never runs ahead of the wall clock while idle: sleep until the
                 // deadline's wall time. (Not only while the guest is ahead: after each turn its
                 // time is the wall clock a moment ago, and the loop would spin.)

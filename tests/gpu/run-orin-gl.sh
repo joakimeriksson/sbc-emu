@@ -10,6 +10,8 @@ set -eu
 cd "$(dirname "$0")/../.."
 fixture=cache/jetson-r3644
 emulator=${SBC_EMU:-target/release/sbc-emu}
+# results, not timing: guest time is not paid back as sleep (--fast-time; SBC_IDLE=paced turns it off)
+export SBC_IDLE="${SBC_IDLE:-fast-time}"
 suites=${*:-gles2test gltest}  # gles32test hangs after compute_ssbo; name it to run it
 . tests/gpu/orin/fixture.sh
 test -s "$fixture/egl-initramfs.cpio.gz" || sh tests/gpu/run-orin-egl.sh > /dev/null

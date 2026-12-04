@@ -12,6 +12,8 @@ cd "$(dirname "$0")/../.."
 fixture=cache/jetson-r3644
 samples=cache/cuda-samples
 emulator=${SBC_EMU:-target/release/sbc-emu}
+# results, not timing: guest time is not paid back as sleep (--fast-time; SBC_IDLE=paced turns it off)
+export SBC_IDLE="${SBC_IDLE:-fast-time}"
 test -s "$fixture/Image"
 test -s "$fixture/probe-initramfs.cpio.gz"
 . tests/gpu/orin/fixture.sh
