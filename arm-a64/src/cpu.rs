@@ -520,8 +520,8 @@ fn snapshot_fields(c: &Cpu) {
         mpidr: _, cpacr_el1: _, hcr_el2: _, scr_el3: _, ttbr0: _, ttbr1_el1: _, tcr: _, par_el1: _,
         cntfrq: _, cnt: _, time_base_ns: _, time_base_instret: _, cntvoff: _, ptimer: _, vtimer: _, tpidr: _,
         other: _,
-        // set by the load; diagnostics
-        timers_changed: _, unknown: _,
+        // set by the load; diagnostics; set by the machine before each turn (counter_floor_ns)
+        timers_changed: _, unknown: _, counter_floor_ns: _, counter_read_ns: _,
     } = &c.sys;
 }
 

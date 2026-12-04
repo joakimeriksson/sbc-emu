@@ -788,6 +788,10 @@ impl Machine {
         }
         self.soc.cur = k;
         self.next_check = 0;
+        // its turn starts at the round's start, maybe before times the others have already read
+        // from the counter: it must not read the counter behind them (see `counter_floor_ns`)
+        let floor = self.cpus.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, c)| c.sys.counter_read_ns).max().unwrap_or(0);
+        self.cpus[k].sys.counter_floor_ns = floor;
     }
 
     fn update_irqs(&mut self) {
@@ -1196,6 +1200,9 @@ impl Machine {
             self.cpus[k] = c;
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;
+            // what the cores read from the counter before the snapshot is not in it: at most the
+            // machine's time, so no core reads the counter behind that (see `counter_floor_ns`)
+            self.cpus[k].sys.counter_read_ns = now;
         }
         self.cpus[0].jit = jit;
         self.soc.local.load_state(&mut r).map_err(e)?;
@@ -1311,5 +1318,48 @@ mod tests {
         let mut s = [0u8; 512];
         m2.soc.sd.disk.as_mut().unwrap().read(7, &mut s);
         assert_eq!(s, [1; 512]);
+    }
+
+    /// The cores take turns on one thread, each on its own clock, every turn from the round's
+    /// start: a core must still never read the counter behind a value another core already read
+    /// (it is one system counter). Linux's vDSO turns a counter one cycle behind the timekeeper's
+    /// `cycle_last` into a time 365 s ahead: plymouthd then drew frames without a break for 365 s
+    /// of guest time and the desktop image's initramfs waited for it.
+    #[test]
+    fn the_counter_never_runs_backwards_between_cores() {
+        // each core: load the other core's last counter read (its slot at 0x20000 + 8 x core),
+        // then read CNTVCT_EL0 and count reads below that at 0x20010; store its own; for ever
+        let code: [u32; 15] = [
+            0xd2a0_0042, // movz x2, #0x2, lsl #16
+            0xd538_00a5, // mrs x5, mpidr_el1
+            0x9240_00a5, // and x5, x5, #1
+            0x8b05_0c46, // add x6, x2, x5, lsl #3: this core's slot
+            0xd240_00a7, // eor x7, x5, #1
+            0x8b07_0c47, // add x7, x2, x7, lsl #3: the other's
+            0xf940_00e3, // loop: ldr x3, [x7]
+            0xd53b_e041, // mrs x1, cntvct_el0
+            0xeb03_003f, // cmp x1, x3
+            0x5400_0082, // b.hs ok
+            0xf940_0844, // ldr x4, [x2, #16]
+            0x9100_0484, // add x4, x4, #1
+            0xf900_0844, // str x4, [x2, #16]
+            0xf900_00c1, // ok: str x1, [x6]
+            0x17ff_fff8, // b loop
+        ];
+        // interpreted, and with the block JIT where the host has one
+        for jit in [false, true] {
+            let mut m = Machine::new(Model::B3Plus, 64 << 20, 2);
+            if jit && !m.enable_jit() { continue; }
+            m.load(0x10000, &code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+            m.boot_linux(0x10000, 0);
+            m.cpu_on(0, 1, 0x10000, 0);
+            for _ in 0..4 { assert!(matches!(m.run(1_000_000), Stop::Budget)); }
+            let word = |m: &Machine, a: usize| u64::from_le_bytes(m.soc.ram[a..a + 8].try_into().unwrap());
+            assert!(m.cpus.iter().all(|c| c.instret > 1_900_000), "both cores ran their share");
+            // two cores sharing 4 M instructions: 2 ms each, 38 400 ticks of 19.2 MHz
+            let last = word(&m, 0x20000).max(word(&m, 0x20008));
+            assert!((38_000..=38_800).contains(&last), "counter {last}");
+            assert_eq!(word(&m, 0x20010), 0, "reads of the counter behind another core's (JIT {jit})");
+        }
     }
 }
