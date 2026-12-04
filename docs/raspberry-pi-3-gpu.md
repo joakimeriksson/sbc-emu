@@ -383,25 +383,46 @@ Chromium's start (`SBC_VC4_CAPTURE`): 880 jobs; replaying the one that rasterize
 pixel by pixel, pointed at the fragment shader.
 
 Time to the desktop (the panel and the wallpaper on HDMI, from power-on; Apple M5 Max, 18 cores,
-shared: load 6–9): `--threads multi` 26 s of guest time, 52 s of host time; the whole script
-(Chromium, the compositor restart included) 148 s of guest time, 179 s of host time, 104 G
-instructions, 2.1 GB of host memory. One thread (`--threads single`, the four cores in turns,
-load 5–6): the desktop at 381 s of guest time, 407 s of host time; the whole script 499 s of guest
-time, 553 s of host time, 465 G instructions. Almost all of that is one stall: the initramfs's
-plymouthd (the splash, `splash` in the image's `cmdline.txt`) keeps one core busy in tty and VT
-ioctls and console output (sampled over the gdb stub) from 2.5 s until 367 s of guest time, while
-the other three idle; with `plymouth.enable=0` the same boot reaches the serial login prompt at
-14.8 s of guest time (33 s of host time), as Pi OS Lite does. With `--threads multi` plymouth is
-done before 2.7 s. Why plymouth spins on one thread is not found yet. From a fresh working image
-(the fixture, then `rpi3-desktop-setup.txt`: the first boot's serial login at 41 s of guest time,
-the packages installed by 69 s) the check passes too: the desktop at 22 s of guest time (32 s of
-host time), the whole script in 143 s (150 s of host time).
+shared): one thread (`--threads single`, the default: the four cores in turns) 17.6 s of guest
+time, 62 s of host time; the whole script (Chromium, the compositor restart included) 135 s of
+guest time, 272 s of host time, 99.6 G instructions, 1.5 GB of host memory (load 20–29).
+`--threads multi`: the desktop at 32 s of guest time, 48 s of host time; the whole script 166 s of
+guest time, 186 s of host time, 100 G instructions, 2.1 GB (load 20–25). From a fresh
+working image (the fixture, then `rpi3-desktop-setup.txt`, now on one thread: the first boot's
+serial login at 35 s of guest time, the packages installed by 69 s) the check passes too: the
+desktop at 17.4 s of guest time (50 s of host time), the whole script in 135 s (234 s of host
+time, load 25–55).
+
+**The plymouth stall** (fixed): on one thread the desktop used to come at 381 s of guest time
+(407 s of host time). The initramfs's plymouthd (the splash: `splash` in the image's
+`cmdline.txt`) drew its animation without a break from 2.5 s to 367 s of guest time while the
+other three cores idled and the initramfs waited in `plymouth --newroot` for an answer. The cause
+was the counter: the cores take turns of 20 µs on one host thread, each on its own clock, and each
+turn starts at the round's start, so a core could read CNTVCT a few µs behind a value another core
+had read in the same round. On hardware the counter is one clock for every core, and Linux's vDSO
+relies on that: `clock_gettime` computes `(cycles - cycle_last) & mask` with the 56-bit mask, so a
+counter one cycle behind the timekeeper's `cycle_last` gives a delta of 2^56 - 1, and with the
+19.2 MHz clocksource's `mult` (873813333, shift 24) that wraps in 64 bits to 365.07 s ahead.
+plymouthd's event loop takes "now" once and then runs every timer due by then; its frame timer
+re-arms itself 20 ms after the real now, still before that "now", so the loop ran frame after
+frame (each one tty and VT ioctls: `flush_head` sets the graphics mode and the terminal's input
+mode) for 365 s without going back to `epoll_wait`, where the `--newroot` request waited. Found
+by sampling the cores over the gdb stub (the task on each core from the run queue's `curr`, the
+blocked tasks' kernel stacks from their saved context): the initramfs's `plymouth --newroot` in
+`epoll_wait`, `/init` waiting for it, plymouthd in its frame loop; 365.07 s is the stall's length.
+Whether it happened depended on where the tick landed against a vDSO read on another core: other
+quanta (`SBC_QUANTUM`), `--smp 1`, an extra word on the command line or `plymouth.debug` all
+missed it. Now every core reads the counter as at least the latest value any other core has read
+(`counter_floor_ns` in `arm-a64`, set by the machine before each turn; the core's own clock, its
+turn and its timers stay as they were), so the counter never runs backwards between cores
+(`the_counter_never_runs_backwards_between_cores` in `bcm2837`). With a thread per core the clock
+is the host's, the same for all cores, and the stall never happened.
 
 **Where the host time goes** (`sample` on the single-threaded emulator while it waited for the
-desktop): a third of it was the script's own `wait-pixel`, which composed the whole 1920x1080
-screen after every slice to look at one pixel. It now looks every 20 ms of guest time: the same
-381 s of guest time to the desktop took 640 s of host time before and 407 s after. The rest is the
-CPU JIT's code and its dispatch.
+desktop, before the plymouth fix): a third of it was the script's own `wait-pixel`, which composed
+the whole 1920x1080 screen after every slice to look at one pixel. It now looks every 20 ms of
+guest time: the same 381 s of guest time to the desktop took 640 s of host time before and 407 s
+after. The rest is the CPU JIT's code and its dispatch.
 
 ## Not modelled or not verified yet
 
@@ -424,9 +445,6 @@ CPU JIT's code and its dispatch.
 - The desktop with labwc's GLES2 renderer is checked for a static desktop and a GL client, not
   for long use: vc4 keeps every buffer in CMA (256 MiB), which is why Pi OS composes in software
   on a Pi 3. Firefox was not tried.
-- On one host thread the desktop image's boot stalls for about 6 minutes of guest time in the
-  initramfs's plymouth splash (see [the desktop](#results-in-the-guest)); `--threads multi` does
-  not.
 - Faster TMU paths (texel addressing, format decoding and filtering per lane: now the largest
   part of a frame in the textured scenes).
 - The QPU JIT: blocks across branches (loops stay in the interpreter), and an x86-64 backend

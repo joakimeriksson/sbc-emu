@@ -81,11 +81,17 @@ backends that compile hot code into small modules the page instantiates.
 
 ## Time and threads
 
-Each machine has one virtual clock. By default its cores take turns on one host thread in
-fixed slices, and devices act at virtual times, so the same run gives the same result every
-time. When all cores wait for an interrupt, the clock moves on to the next device event, never
-ahead of the wall clock. The Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can
-instead run a host thread per core (`--threads multi`): faster, and no longer repeatable.
+Each machine has one virtual clock. By default its cores take turns on one host thread in fixed
+slices, and devices act at virtual times, so the same run gives the same result every time. When
+all cores wait for an interrupt, the clock moves on to the next device event, never ahead of the
+wall clock. Each core runs its turn on its own clock from the round's start, so it could read the
+generic counter a few microseconds behind a value another core read in the same round; Linux's vDSO
+turns a counter one cycle behind its timekeeper into a time 365 s ahead ([the Pi 3's plymouth
+stall](raspberry-pi-3-gpu.md#results-in-the-guest)). The Raspberry Pi 3 sets each core's
+`counter_floor_ns` (`arm-a64`) before its turn, so there the counter never runs backwards between
+cores; the other `arm-a64` boards (Pi 4, Orange Pi 5, Jetson Nano, Jetson Orin Nano) also take
+turns on one thread and do not set it yet. The Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano
+can instead run a host thread per core (`--threads multi`): faster, and no longer repeatable.
 
 ## Adding a board
 
