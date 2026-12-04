@@ -79,8 +79,15 @@ text page or a GitHub repository page in Firefox makes three or four such lists,
 or 2048 packets by the old check. The same change (November 2026, before 0.1.0) also stopped
 render jobs from replaying another job's stale tile lists, which could lose or garble draws as
 well; which of the two the November reports saw was not separated. With both fixed, those pages
-give the same pixels as Firefox on llvmpipe (the glyphs' antialiasing aside: see
-[docs/raspberry-pi-4.md](raspberry-pi-4.md)).
+give the same pixels as Firefox on llvmpipe and with its Software WebRender.
+
+Firefox draws text with subpixel (colour) antialiasing on the V3D, as on a real Pi 4. WebRender
+needs dual-source blending for it (`GL_EXT_blend_func_extended`, which the `text_dual_source`
+scene covers), and Mesa's v3d driver always offers it on V3D 4.2; the emulator has no say in
+that. `RUST_LOG=webrender=info` shows Firefox's choice, `default_font_render_mode: Subpixel`,
+on the V3D as with llvmpipe ([docs/raspberry-pi-4.md](raspberry-pi-4.md#ubuntu-desktop) has the
+measurements). Where WebRender cannot find an opaque background behind a text run it draws that
+run in grayscale on any GPU.
 
 Firefox also found what no scene did: the TMU cached each texture setup by the address of its
 records for the whole job, but Mesa's PBO uploads (a buffer-texture view per `glTexSubImage2D`

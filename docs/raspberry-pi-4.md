@@ -170,12 +170,36 @@ frozen copy of the image (`cache/os/ubuntu-desktop-base.img`, never written), lo
 25.2) renders pages on the V3D with WebRender: a page of 60 boxes of dense text in three font
 families, ten sizes, bold, italic and translucent, with rounded and shadowed boxes, gives the same
 pixels on the V3D (16 GPU threads with the QPU JIT, or one thread interpreted) as with
-`LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe), and GitHub's repository pages show every glyph (December
-2026; there Firefox draws grayscale glyphs on the V3D and subpixel ones on llvmpipe, in the same
-places). The glyphs that went missing on such pages in November are explained by control lists
+`LIBGL_ALWAYS_SOFTWARE=1`, and GitHub's repository pages show every glyph (December 2026). With
+`LIBGL_ALWAYS_SOFTWARE=1` Firefox does not draw through llvmpipe: it refuses Mesa's software
+drivers and uses its own Software WebRender instead. To compare against llvmpipe itself, set
+`gfx.webrender.all` to true and `gfx.webrender.reject-software-driver` to false. The glyphs that
+went missing on such pages in November are explained by control lists
 chained through buffers on both sides of their end address, which the list walker cut short (the
 same change also stopped render jobs replaying stale tile lists); both were fixed then, before
 0.1.0 ([docs/gpu.md](gpu.md#evaluation)).
+
+Firefox smooths glyph edges in colour (subpixel antialiasing) on the V3D, as it does on llvmpipe
+and with Software WebRender, and a real Pi 4 does the same. WebRender uses subpixel text only
+when the driver offers dual-source blending: `GL_EXT_blend_func_extended` on OpenGL ES, which is
+what Firefox asks for on 64-bit ARM Linux (`gfx.egl.prefer-gles.enabled`). Mesa's v3d driver
+offers it on V3D 4.2 in both the Ubuntu Mesa (26.0) and the snap's (25.2). It is a fixed
+capability in Mesa (`max_dual_source_render_targets = 1` in `v3d_screen.c`), not something read
+from the hardware, so the emulator cannot change it. Firefox logs what it decided when started
+with `RUST_LOG=webrender=info`. On the V3D the log shows `Renderer: V3D 4.2.14.0`,
+`GL context Gles 3.1` and `default_font_render_mode: Subpixel, dual_source_blending_is_supported:
+true`, the same values as with Software WebRender and with llvmpipe. `tests/gpu/chars.html`
+gives the same pixels, colour fringes included, on the V3D and with Software WebRender, and
+GitHub's rust-lang/rust page does on the V3D (with
+`gfx.webrender.compositor` on and off), on llvmpipe and with Software WebRender (December 2026).
+WebRender still falls back to grayscale for text whose background it cannot prove to be opaque,
+for example text over a `position: fixed` layer or on a surface it composites separately (Mozilla
+bugs [1722163](https://bugzilla.mozilla.org/show_bug.cgi?id=1722163) and
+[1771156](https://bugzilla.mozilla.org/show_bug.cgi?id=1771156)), on any GPU. One run in
+December 2026 drew a whole GitHub page in grayscale on the V3D; three later runs of the same
+page on the V3D, and one of another GitHub repository page, were subpixel. Which of WebRender's
+fallbacks that run hit was not found, but none of its inputs from the driver changes between
+runs.
 
 ### In the browser
 
