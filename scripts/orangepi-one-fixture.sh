@@ -13,9 +13,9 @@ MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 ROOTFS=alpine-minirootfs-3.24.4-armhf.tar.gz
 ROOTFS_URL=$MIRROR/v3.24/releases/armhf/$ROOTFS
 ROOTFS_SHA=5d3c3debe55cbfca4f5b4252b0a3a7f75434bb6b6e3e1859fe917e02a4a326ed
-KERNEL_APK=linux-lts-6.18.65-r0.apk
+KERNEL_APK=linux-lts-6.18.66-r0.apk
 KERNEL_URL=$MIRROR/v3.24/main/armv7/$KERNEL_APK
-KERNEL_SHA=b444dddf8920083727b28c1e760c370050e9676c85415651198bbe931a89dbe6
+KERNEL_SHA=70ef9dc9bd1ab2c83e70a7b51dae16d12a6d8d4f47db3f11cd3bd1e88bf589c7
 
 mkdir -p "$OUT/downloads"
 
