@@ -53,8 +53,9 @@ trap. With SCTLR_EL1.DZE = 0, EL0's DC ZVA traps too (EC 0x18) and DCZID_EL0.DZP
 the native backends zero natively only in blocks compiled with DZE set (whether EL0's DC ZVA
 traps is part of the block key, so clearing DZE selects other blocks, and they hand DC ZVA to
 the interpreter, as the WebAssembly backend always does). Not modelled: HCR_EL2.TDZ and TGE
-(and SCTLR_EL2.DZE: no FEAT_VHE), HCR_EL2's cache-maintenance traps (TPU, TOCU, TPCP), and cache-maintenance encodings the cores lack (the
-MTE `DC G*VA` forms), which are no-ops instead of UNDEFINED. Every CPU test runs with it too:
+(and SCTLR_EL2.DZE: no FEAT_VHE), HCR_EL2's cache-maintenance traps (TPU, TOCU, TPCP), and
+cache-maintenance encodings the cores lack (the MTE `DC G*VA` forms), which are no-ops instead of
+UNDEFINED. Every CPU test runs with it too:
 `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
 A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
@@ -304,4 +305,3 @@ the interpreter for one instruction. The block interpreter stays the reference:
 `riscv-rv32/tests/blocks_differential.rs` runs random programs (self-modifying code, device
 accesses, traps, interrupts) with compiled blocks and stepping, and compares the whole state.
 `RV32_JIT=0` turns it off. The ESP32-S31's time goes mostly to its device models, so the JIT
-changes less there than on the other boards ([esp32s31.md](esp32s31.md)).

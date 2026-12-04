@@ -8,7 +8,8 @@
 //! A page no core holds code from any more is not broadcast again (`code_pages` lanes), and
 //! the count of blocks compiled since the last flush, live or dropped, is what the browser's
 //! function-table bound limits (`Jit::max_blocks`). DC CVAP/CVADP are UNDEFINED (no FEAT_DPB);
-//! SCTLR_EL1.UCT = 0 traps EL0's CTR_EL0 reads.
+//! SCTLR_EL1.UCT = 0 traps EL0's CTR_EL0 reads; SCTLR_EL1.DZE = 0 traps EL0's DC ZVA (and sets
+//! DCZID_EL0.DZP), also in a block compiled while DZE was set.
 mod common;
 use arm_a64::{jit, Cpu};
 use common::{assemble, LOAD};
