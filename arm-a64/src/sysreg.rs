@@ -207,7 +207,8 @@ impl Cpu {
             // 40-bit PA, 16-bit ASID, 4 KiB granule only (16K and 64K not supported)
             ID_AA64MMFR0_EL1 => 0x0f00_0022 | (0xf << 24),
             CTR_EL0 => 0x8444_c004,
-            DCZID_EL0 => 4,
+            // block size 64 bytes; DZP = 1 where DC ZVA traps (SCTLR_EL1.DZE = 0 at EL0)
+            DCZID_EL0 => 4 | (self.el0_zva_prohibited() as u64) << 4,
             CLIDR_EL1 => 0x0a20_0023,
             CCSIDR_EL1 => 0x701f_e01a,
             SCTLR_EL1 => self.sctlr[1],

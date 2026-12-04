@@ -334,7 +334,7 @@ fn a_newcomer_takes_a_free_entry_before_a_compiled_blocks() {
     cpu.jit = jit::Jit::with(64 << 20, 8);
     cpu.jit.as_deref_mut().unwrap().set_hot_sets(1);
     cpu.chain_until = arm_a64::UNBOUNDED;
-    let mut go = |cpu: &mut Cpu, ram: &mut FlatRam, iters: u64| {
+    let go = |cpu: &mut Cpu, ram: &mut FlatRam, iters: u64| {
         cpu.pc = x;
         cpu.x[1] = iters;
         loop {

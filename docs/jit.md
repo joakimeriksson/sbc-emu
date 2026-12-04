@@ -49,9 +49,11 @@ thread: the core that keeps the shared JIT flushes it, and each core its 32-bit 
 on one thread has no host barriers for DSB/DMB and no acquire/release for LDAR/STLR). A
 loop that cleans a page line by line passes it on once, not 64 times (with a thread per core:
 until the other cores have applied the first). With SCTLR_EL1.UCT = 0, EL0's CTR_EL0 reads
-trap. Not modelled: SCTLR_EL1.DZE = 0 (DC ZVA at EL0 always zeroes, and DCZID_EL0.DZP reads 0:
-the three JITs zero natively, and an SCTLR write does not drop compiled code), HCR_EL2's
-cache-maintenance traps (TPU, TOCU, TPCP), and cache-maintenance encodings the cores lack (the
+trap. With SCTLR_EL1.DZE = 0, EL0's DC ZVA traps too (EC 0x18) and DCZID_EL0.DZP reads 1 there;
+the native backends zero natively only in blocks compiled with DZE set (whether EL0's DC ZVA
+traps is part of the block key, so clearing DZE selects other blocks, and they hand DC ZVA to
+the interpreter, as the WebAssembly backend always does). Not modelled: HCR_EL2.TDZ and TGE
+(and SCTLR_EL2.DZE: no FEAT_VHE), HCR_EL2's cache-maintenance traps (TPU, TOCU, TPCP), and cache-maintenance encodings the cores lack (the
 MTE `DC G*VA` forms), which are no-ops instead of UNDEFINED. Every CPU test runs with it too:
 `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
