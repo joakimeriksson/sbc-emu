@@ -361,7 +361,20 @@ const WASM_HOT: u32 = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const WASM_HOT: u32 = 8;
 const FRONT: usize = 1 << 14;
-const HOTC: usize = 1 << 14;
+/// Hot counters: sets of `HOT_WAYS` (pc, key, count) entries (the same 16,384 entries as the
+/// direct-mapped table before them). The counting is a copy of arm-a64's (`count_hot` in
+/// `arm-a64/src/jit.rs`, docs/jit.md); the two crates keep their own copies so neither
+/// depends on the other's JIT.
+const HOT_SETS: usize = 1 << 13;
+const HOT_WAYS: usize = 2;
+/// The count of a block that was compiled: it compiles again at once if it is dropped and
+/// runs again, and it is the first entry of its set to make room for another block.
+const HOT_DONE: u32 = u32::MAX;
+/// A set's aging step: when its newcomer count reaches `HOT_AGE`, the entry that stays loses
+/// one, and the count starts again at a pseudo-random 0..=15 (so a step comes every 9 to 24
+/// newcomers, 16.5 on average, never in step with a periodic stream of newcomers).
+const HOT_AGE: u8 = 24;
+const NO_HOT: (u32, u64, u32) = (u32::MAX, u64::MAX, 0);
 
 /// Block key beyond the virtual PC: physical PC and privilege.
 fn key(pa: u32, privileged: bool, thumb: bool) -> u64 {
@@ -376,8 +389,15 @@ pub struct Jit {
     /// The chaining dispatcher (in `code`; rewritten after a flush). 0: chaining off.
     disp: usize,
     chain: bool,
-    /// Execution counts of blocks not compiled yet: (pc, key, count).
+    /// Execution counts of blocks not compiled yet, `HOT_WAYS` entries per set: (pc, key,
+    /// count); `HOT_DONE` marks a block compiled since (see `count_hot`).
     hotc: Box<[(u32, u64, u32)]>,
+    /// Sets in `hotc` - 1 (a power of two).
+    hot_mask: usize,
+    /// Per set: newcomers since the entry that stayed was last aged (see `count_hot`).
+    hot_miss: Box<[u8]>,
+    /// xorshift32 state that places each set's next aging step (see `count_hot`).
+    hot_rng: u32,
     /// Physical page -> blocks compiled from it.
     pages: HashMap<u32, Vec<(u32, u64)>>,
     pub(crate) watch: Arc<CodeWatch>,
@@ -386,6 +406,11 @@ pub struct Jit {
     hot: u32,
     pub compiled: u64,
     pub execs: u64,
+    /// guest instructions retired in compiled code (the interpreter's fallbacks included)
+    pub exec_insns: u64,
+    /// the core's `instret` when this JIT started counting (made, or a snapshot restored):
+    /// `instret` carries over core resets and comes back with snapshots, `exec_insns` does not
+    base_instret: u64,
     pub invalidated: u64,
     /// wasm: blocks dropped since the last flush (their table slots stay used until then)
     dead: usize,
@@ -410,7 +435,10 @@ impl Jit {
             front: vec![NO_FRONT; FRONT].into_boxed_slice(),
             disp: 0,
             chain: std::env::var("SBC_JIT_CHAIN").map_or(true, |v| v != "0"),
-            hotc: vec![(u32::MAX, 0, 0); HOTC].into_boxed_slice(),
+            hotc: vec![NO_HOT; HOT_SETS * HOT_WAYS].into_boxed_slice(),
+            hot_mask: HOT_SETS - 1,
+            hot_miss: vec![0; HOT_SETS].into_boxed_slice(),
+            hot_rng: 0x2545_f491,
             pages: HashMap::new(),
             seen_epoch: watch.epoch.load(Relaxed),
             watch,
@@ -418,6 +446,8 @@ impl Jit {
             hot,
             compiled: 0,
             execs: 0,
+            exec_insns: 0,
+            base_instret: 0,
             invalidated: 0,
             dead: 0,
         });
@@ -461,8 +491,81 @@ impl Jit {
         self.blocks.clear();
         self.pages.clear();
         self.front.fill(NO_FRONT);
-        self.hotc.fill((u32::MAX, 0, 0));
+        self.hotc.fill(NO_HOT);
+        self.hot_miss.fill(0);
         self.dead = 0;
+    }
+
+    /// Count one execution of block `k` (not compiled); true once it is hot.
+    ///
+    /// A set holds `HOT_WAYS` (2) blocks with their own counts. A block that is not in its set
+    /// starts at 1 in a free or compiled block's entry, else in the entry with the lower count
+    /// (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
+    /// and a block that runs once never gets a count it did not earn. Aging steps, every 9 to
+    /// 24 newcomers to the set (16.5 on average, pseudo-random: see `HOT_AGE`), lower the entry
+    /// that stays by one. What holds:
+    /// - a block that stopped running at count `c` gives its entry up after `c` aging steps
+    ///   (16.5 × `c` newcomers on average, at most 24 × `c`); two blocks that then take turns in
+    ///   the set are compiled after about `hot + 8c` runs each, at most `hot + 12c`;
+    /// - a block that keeps running climbs once it holds the entry that stays, as long as fewer
+    ///   newcomers than an aging period come between its runs on average (up to about 16);
+    ///   it gets there when it is the first newcomer after an aging step, and as the steps fall
+    ///   at random places, a periodic stream of other newcomers cannot keep it out for good.
+    /// Counts stop at `hot` (a block whose compile fails stays at `hot` and tries again).
+    /// The same logic as arm-a64's `count_hot`; a change to one belongs in the other too.
+    fn count_hot(&mut self, k: (u32, u64)) -> bool {
+        let si = hot_set(k.0, self.hot_mask);
+        let set = &mut self.hotc[si * HOT_WAYS..(si + 1) * HOT_WAYS];
+        let i = match set.iter().position(|e| e.0 == k.0 && e.1 == k.1) {
+            Some(i) => {
+                // (a compiled block that was dropped and runs again stays at HOT_DONE: hot)
+                if set[i].2 != HOT_DONE {
+                    set[i].2 = (set[i].2 + 1).min(self.hot.max(1)).min(HOT_DONE - 1);
+                }
+                i
+            }
+            None => {
+                let eff = |c: u32| if c == HOT_DONE { 0 } else { c };
+                let i = (0..HOT_WAYS).min_by_key(|&i| eff(set[i].2)).unwrap_or(0);
+                set[i] = (k.0, k.1, 1);
+                let m = &mut self.hot_miss[si];
+                *m += 1;
+                if *m >= HOT_AGE {
+                    let mut x = self.hot_rng;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    self.hot_rng = x;
+                    *m = (x & 15) as u8;
+                    for (w, e) in set.iter_mut().enumerate() {
+                        if w != i && e.2 != HOT_DONE {
+                            e.2 = e.2.saturating_sub(1);
+                        }
+                    }
+                }
+                i
+            }
+        };
+        set[i].2 >= self.hot
+    }
+
+    /// Mark block `k` compiled in the hot counters.
+    fn hot_compiled(&mut self, k: (u32, u64)) {
+        let s = hot_set(k.0, self.hot_mask) * HOT_WAYS;
+        if let Some(e) = self.hotc[s..s + HOT_WAYS].iter_mut().find(|e| e.0 == k.0 && e.1 == k.1) {
+            e.2 = HOT_DONE;
+        }
+    }
+
+    fn set_hot_sets(&mut self, sets: usize) {
+        assert!(sets.is_power_of_two() && sets <= 1 << 24);
+        self.hotc = vec![NO_HOT; sets * HOT_WAYS].into_boxed_slice();
+        self.hot_miss = vec![0; sets].into_boxed_slice();
+        self.hot_mask = sets - 1;
+    }
+
+    fn hot_set_of(&self, pc: u32) -> usize {
+        hot_set(pc, self.hot_mask)
     }
 
     fn drop_page(&mut self, page: u32) {
@@ -482,8 +585,10 @@ fn front_slot(pc: u32) -> usize {
     ((pc ^ (pc >> 14)) as usize >> 2) & (FRONT - 1)
 }
 
-fn hot_slot(pc: u32) -> usize {
-    ((pc ^ (pc >> 16)) as usize >> 2) & (HOTC - 1)
+/// The hot-counter set of virtual `pc`: a multiplicative hash (Thumb code is halfword
+/// aligned, so all bits from 1 up count).
+fn hot_set(pc: u32, mask: usize) -> usize {
+    ((pc as u64 >> 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & mask
 }
 
 impl Cpu {
@@ -495,6 +600,7 @@ impl Cpu {
             return false;
         }
         self.jit = Jit::new(watch);
+        self.jit_restart_insns();
         self.utlb_flush();
         self.jit.is_some()
     }
@@ -534,6 +640,44 @@ impl Cpu {
         self.jit
             .as_ref()
             .map(|j| (j.compiled, j.execs, j.invalidated))
+    }
+
+    /// (guest instructions retired, those of them retired in compiled code) since the JIT was
+    /// turned on or a snapshot was restored; the instructions compiled code hands to the
+    /// interpreter count as compiled, the rest ran in the interpreter.
+    pub fn jit_insns(&self) -> Option<(u64, u64)> {
+        self.jit
+            .as_ref()
+            .map(|j| (self.instret.wrapping_sub(j.base_instret), j.exec_insns))
+    }
+
+    /// Start `jit_insns` again from the current `instret` (a snapshot was restored).
+    pub(crate) fn jit_restart_insns(&mut self) {
+        let instret = self.instret;
+        if let Some(j) = self.jit.as_mut() {
+            j.base_instret = instret;
+            j.exec_insns = 0;
+        }
+    }
+
+    /// Tests: use `sets` hot-counter sets (a power of two; 1 puts every block in one set).
+    #[doc(hidden)]
+    pub fn jit_set_hot_sets(&mut self, sets: usize) {
+        if let Some(j) = self.jit.as_mut() {
+            j.set_hot_sets(sets);
+        }
+    }
+
+    /// Tests: the hot-counter set of virtual `pc`.
+    #[doc(hidden)]
+    pub fn jit_hot_set_of(&self, pc: u32) -> Option<usize> {
+        self.jit.as_ref().map(|j| j.hot_set_of(pc))
+    }
+
+    /// Tests: whether a block starting at virtual `pc` is compiled.
+    #[doc(hidden)]
+    pub fn jit_has_block(&self, pc: u32) -> bool {
+        self.jit.as_ref().is_some_and(|j| j.blocks.keys().any(|k| k.0 == pc))
     }
 
     /// Apply other cores' (and devices') code invalidations.
@@ -602,13 +746,8 @@ impl Cpu {
             };
             f
         } else {
-            let h = &mut jit.hotc[hot_slot(pc)];
-            if h.0 == k.0 && h.1 == k.1 {
-                h.2 = h.2.saturating_add(1);
-            } else {
-                *h = (k.0, k.1, 1);
-            }
-            if h.2 < jit.hot {
+            if !jit.count_hot(k) {
+                // cold: the interpreter runs up to the end of this block
                 self.interp_run = true;
                 return None;
             }
@@ -631,6 +770,7 @@ impl Cpu {
                 entry: f as usize,
             };
             jit.compiled += 1;
+            jit.hot_compiled(k);
             if !jit.watch.is_code(pa) {
                 jit.watch.mark(pa);
                 // this core's own stores to the page must take the slow path at once (the
@@ -654,6 +794,7 @@ impl Cpu {
             self.jit_disp = j.disp;
             self.jit_front = j.front.as_ptr();
         }
+        let i0 = self.instret;
         #[allow(unused_mut)]
         let mut r = unsafe { f(self as *mut Cpu) };
         // wasm: chain in Rust (native code chains through its own dispatcher): the next block
@@ -668,6 +809,7 @@ impl Cpu {
         self.jit_bus = None;
         if let Some(j) = self.jit.as_mut() {
             j.execs += 1;
+            j.exec_insns += self.instret.wrapping_sub(i0);
         }
         if r != 1 {
             Ok(())

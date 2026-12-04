@@ -45,6 +45,7 @@ impl SerialBoard for Machine {
             let panel = if dsi > 0 { format!(", {dsi} DSI packets to the panel") } else { String::new() };
             eprintln!("[{tag}] display: {frames} frames scanned out, now {size}{panel}");
         }
+        crate::a32_jit::report(tag, &self.cpus);
         if !self.soc.stub_pages.is_empty() {
             let pages: Vec<String> = self.soc.stub_pages.iter().map(|p| format!("{p:#010x}")).collect();
             eprintln!("[{tag}] unmodelled device pages (read-back stubs): {}", pages.join(" "));

@@ -1837,5 +1837,6 @@ emu_core::snap_struct!(Cpu {
     c.interp_run = false;
     c.tlb_flush();
     c.code_changed(None);
+    c.jit_restart_insns();
     Ok(())
 });
