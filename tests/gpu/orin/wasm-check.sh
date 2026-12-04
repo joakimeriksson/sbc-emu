@@ -10,7 +10,7 @@
 # With the NVIDIA fixture (cache/jetson-r3644, docs/jetson-orin-nano.md): the GPU ioctls, CUDA
 # and EGL/GLES in WebAssembly.
 # Build first: tools/wasm-build.sh. Not here: the GL suites (tests/gpu/run-orin-gl.sh: Mesa's
-# reference renderer makes the initramfs 1.3 GB, more than a wasm32 guest's RAM) and TensorRT.
+# reference renderer makes the initramfs 265 MB, untried in a wasm32 guest) and TensorRT.
 set -eu
 cd "$(dirname "$0")/../../.."
 alpine=cache/jetson-orin-nano
@@ -28,14 +28,21 @@ if [ -f web/assets/jetson-orin-nano-4gb/copy-demo.Image ]; then
 else
     skip rover 'no web/assets/jetson-orin-nano-4gb/copy-demo.Image (demos/orin-copy/build.sh, tools/wasm-build.sh)'
 fi
-# (a fixture built before the USB modules boots, but has no USB Ethernet or webcam)
-usb_modules() { [ -f "$1" ] && gzip -dc "$1" | LC_ALL=C grep -aq 'cdc_ether\.ko'; }
+# (a fixture built before the USB modules boots, but has no USB Ethernet or webcam; one with
+# compressed modules fails the USB steps: BusyBox modprobe hands a .ko.gz to the kernel as it is,
+# "Invalid ELF header magic"). The archive's file list, not a byte search: 'cdc_ether.ko' is also
+# in cdc_ether.ko.gz and in modules.order.
+usb_modules() {
+    [ -f "$1" ] || return 1
+    files=$(gzip -dc "$1" | cpio -it 2>/dev/null)
+    printf '%s\n' "$files" | grep -q '/cdc_ether\.ko$' && ! printf '%s\n' "$files" | grep -q '\.ko\.gz$'
+}
 staged=web/assets/jetson-orin-nano-4gb/initramfs.cpio.gz
 if usb_modules "$staged"; then
     node tests/gpu/orin/wasm-shell.mjs "${1:-0}"
     pass shell-page
 elif [ -f "$staged" ]; then
-    skip shell-page "$staged has no USB modules: build the fixture again (scripts/jetson-nano-fixture.sh $alpine orin) and run tools/wasm-build.sh"
+    skip shell-page "$staged has no unpacked USB modules: build the fixture again (scripts/jetson-nano-fixture.sh $alpine orin) and run tools/wasm-build.sh"
 else
     skip shell-page "no $staged (tools/wasm-build.sh stages the Alpine fixture)"
 fi
@@ -74,7 +81,7 @@ SCRIPT
     jit=off timeout=600 linux '' "$work/reboot-nojit.txt" 1 512
     pass alpine-scripts
 else
-    skip alpine-scripts "no $alpine/initramfs.cpio.gz with the USB modules (scripts/jetson-nano-fixture.sh $alpine orin)"
+    skip alpine-scripts "no $alpine/initramfs.cpio.gz with the unpacked USB modules (scripts/jetson-nano-fixture.sh $alpine orin)"
 fi
 if [ -s "$nvidia/Image" ] && [ -s "$nvidia/probe-initramfs.cpio.gz" ]; then
     log=$(mktemp)

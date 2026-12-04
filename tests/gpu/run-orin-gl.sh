@@ -12,8 +12,8 @@ fixture=cache/jetson-r3644
 emulator=${SBC_EMU:-target/release/sbc-emu}
 suites=${*:-gles2test gltest}  # gles32test hangs after compute_ssbo; name it to run it
 . tests/gpu/orin/fixture.sh
-test -s "$fixture/egl-initramfs.cpio.gz" || sh tests/gpu/run-orin-egl.sh > /dev/null
-check_orin_initramfs "$fixture/egl-initramfs.cpio.gz"
+test -s "$fixture/egl-initramfs.cpio" || sh tests/gpu/run-orin-egl.sh > /dev/null
+check_orin_initramfs "$fixture/egl-initramfs.cpio"
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 debs="$fixture/userspace-debs"
@@ -87,10 +87,14 @@ libglvnd0 pool/main/libg/libglvnd/libglvnd0_1.6.0-1_arm64.deb d5063205fab5322ee6
 EOF
 
 # Mesa in the guest: its libraries and DRI drivers at Debian's paths, its glvnd vendor file.
+# The 43 DRI drivers are hard links to one 24 MB file: copied with tar, which keeps the links,
+# so cpio stores it once (cp -R made 43 copies, 1 GB of the 1.3 GB initramfs).
 multiarch=usr/lib/aarch64-linux-gnu
 mkdir -p "$work/root/$multiarch" "$work/root/usr/share/glvnd/egl_vendor.d"
 for dir in "$work/mesa/$multiarch" "$work/mesa/lib/aarch64-linux-gnu"; do
-    [ -d "$dir" ] && cp -R "$dir/." "$work/root/$multiarch/"
+    if [ -d "$dir" ]; then
+        (cd "$dir" && bsdtar -cf - .) | bsdtar -xf - -C "$work/root/$multiarch"
+    fi
 done
 cp "$work/mesa/usr/share/glvnd/egl_vendor.d/50_mesa.json" "$work/root/usr/share/glvnd/egl_vendor.d/"
 
@@ -112,9 +116,10 @@ for suite in $suites; do
         -L "$lib" -l:libc.so.6 -l:libm.so.6 "$usr_lib/libEGL.so.1" "$usr_lib/libGLESv2.so.2" \
         --allow-shlib-undefined -o "$work/root/$suite"
 done
+# uncompressed (tests/gpu/orin/fixture.sh)
 (cd "$work/root" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 2>/dev/null > "$work/gl.cpio")
-gzip -n "$work/gl.cpio"
-cat "$fixture/egl-initramfs.cpio.gz" "$work/gl.cpio.gz" > "$work/initramfs.cpio.gz"
+cat "$fixture/egl-initramfs.cpio" "$work/gl.cpio" > "$work/initramfs.cpio"
+rm "$work/gl.cpio"
 
 # Each suite: the GPU through NVIDIA's EGL, then llvmpipe through Mesa's, then the comparison.
 sed -e '$d' -e 's/host1x mc-utils/host1x host1x-fence host1x-nvhost mc-utils/' \
@@ -137,7 +142,7 @@ done
 printf 'quit\n' >> "$work/gl.txt"
 
 "$emulator" run --board jetson-orin-nano-4gb --gpu "$orin_gpu" --kernel "$fixture/Image" \
-    --initrd "$work/initramfs.cpio.gz" --script "$work/gl.txt" --timeout "${SBC_GL_TIMEOUT:-1800}" \
+    --initrd "$work/initramfs.cpio" --script "$work/gl.txt" --timeout "${SBC_GL_TIMEOUT:-1800}" \
     > "$work/boot.log" 2>&1 || {
         cp "$work/boot.log" "$fixture/gl-boot.log"
         tail -60 "$work/boot.log"
