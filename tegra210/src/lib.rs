@@ -1103,7 +1103,7 @@ impl Machine {
         f.ram = c.ram;
         f.ram_len = c.ram_len;
         f.ram_base = c.ram_base;
-        f.code_pages = c.code_pages.clone();
+        f.take_code_pages_from(c);
         f.instret = c.instret;
         f.sys.time_base_ns = now;
         f.sys.time_base_instret = c.instret;

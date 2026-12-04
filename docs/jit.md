@@ -34,11 +34,24 @@ and acquire/release accesses at a misaligned address go to the interpreter, whic
 Alignment fault (the host's own LDAR/STLR and exclusives would raise SIGBUS). Blocks are keyed by virtual and physical PC, EL, SPSel and FP enable, and are
 discarded on `IC IVAU`/`IC IALLU` (CTR_EL0.DIC = 0 obliges software to issue them). `IC IVAU`
 drops the code of the one physical page its address maps to, whatever access the mapping allows
-(an execute-only alias included); at EL0 an address that does not translate takes the
-Data Abort the hardware takes (ISS.CM = 1: Linux maps the page and runs it again), at EL1 it drops
-all compiled code. Its address may carry a TBI tag; with SCTLR_EL1.UCI = 0 it (and DC CVAU and
-friends) traps at EL0 first. Every CPU test
-runs with it too: `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
+(an execute-only alias included, or one EL0 cannot use at all: no permission fault); at EL0 an
+address that does not translate takes the Data Abort the hardware takes (ISS.CM = 1: Linux maps
+the page and runs it again), at EL1 and above it drops all compiled code. Its address may carry
+a TBI tag; with SCTLR_EL1.UCI = 0 it (and DC CVAU, CVAC, CIVAC) traps at EL0 first. DC CVAP and
+CVADP are UNDEFINED (no FEAT_DPB: ID_AA64ISAR1_EL1 reads 0 on every board). Other cores hear of
+an `IC IVAU` only while one of them may hold code from the page: `code_pages` has a bit per page
+for each core, covering the code of the JIT it holds and of its 32-bit JIT. The core sets it
+before either JIT reads bytes from the page and clears it when it drops its code there (only
+the core itself writes its bit, so no core can erase another's mark); where a JIT changes
+hands, the lane follows the code (PSCI CPU_ON keeps the core's lane with its JIT, and going
+onto threads the core that keeps the shared JIT marks all its pages). A
+loop that cleans a page line by line passes it on once, not 64 times (with a thread per core:
+until the other cores have applied the first). With SCTLR_EL1.UCT = 0, EL0's CTR_EL0 reads
+trap. Not modelled: SCTLR_EL1.DZE = 0 (DC ZVA at EL0 always zeroes, and DCZID_EL0.DZP reads 0:
+the three JITs zero natively, and an SCTLR write does not drop compiled code), HCR_EL2's
+cache-maintenance traps (TPU, TOCU, TPCP), and cache-maintenance encodings the cores lack (the
+MTE `DC G*VA` forms), which are no-ops instead of UNDEFINED. Every CPU test runs with it too:
+`SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
 A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
 browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back ends (AArch64,
@@ -176,7 +189,12 @@ reachable through constant branches on the same page (up to 24): one function wi
 `br_table` dispatch, so loops and local control flow branch inside the function instead of going
 back to Rust (WebAssembly code cannot be patched, so this replaces the native JIT's direct links).
 Exits leaving the region return to a chaining loop in `jit_step` that calls the next block from the
-front cache. Translated natively: integer data processing (incl. extended-register add/sub,
+front cache. Each compiled region takes a slot in the function table and keeps its module alive
+until the next flush, also after `IC IVAU` dropped it, so the JIT flushes after 32,768 compiles,
+live or dropped (`Jit::max_blocks`): a guest that keeps rewriting code cannot grow the table
+without bound. Slots are freed only by the flush, which also empties the front cache. The count
+is the page's (all slots A64 blocks took since the last flush), so a JIT dropped without a flush
+(turned off and on, a machine restarted) still counts until the next one. Translated natively: integer data processing (incl. extended-register add/sub,
 CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditional select,
 branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
 barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one
@@ -199,7 +217,8 @@ The interpreter alone takes about 360 s; the busybox kernel comes up after 1.9 s
 interpreted). Checks:
 
 - `node tools/wasm-jit-selftest.mjs` runs A64 snippets through the wasm build with the JIT off and
-  on and compares registers and flags;
+  on and compares registers and flags, then rewrites and invalidates a function 100,000 times
+  (the table grows by 32,768 slots; 100,003 when dropped blocks did not count);
 - `SBC_JIT=1 SBC_JIT_VERIFY=1 node tools/wasm-smoke.mjs 30` (or `wasm-smoke-sd.mjs IMAGE SECS`)
   re-runs every compiled block in the interpreter (stores are rolled back) and prints the first
   mismatch, with the block's code; `SBC_JIT_PROFILE=1 node tools/wasm-smoke-sd.mjs ...` lists the
