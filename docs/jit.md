@@ -40,8 +40,11 @@ the page and runs it again), at EL1 and above it drops all compiled code. Its ad
 a TBI tag; with SCTLR_EL1.UCI = 0 it (and DC CVAU, CVAC, CIVAC) traps at EL0 first. DC CVAP and
 CVADP are UNDEFINED (no FEAT_DPB: ID_AA64ISAR1_EL1 reads 0 on every board). Other cores hear of
 an `IC IVAU` only while one of them may hold code from the page: `code_pages` has a bit per page
-for each core, which the core sets before it compiles from the page and clears when it drops
-its code there (only the core itself writes its bit, so no core can erase another's mark). A
+for each core, covering the code of the JIT it holds and of its 32-bit JIT. The core sets it
+before either JIT reads bytes from the page and clears it when it drops its code there (only
+the core itself writes its bit, so no core can erase another's mark); where a JIT changes
+hands, the lane follows the code (PSCI CPU_ON keeps the core's lane with its JIT, and going
+onto threads the core that keeps the shared JIT marks all its pages). A
 loop that cleans a page line by line passes it on once, not 64 times (with a thread per core:
 until the other cores have applied the first). With SCTLR_EL1.UCT = 0, EL0's CTR_EL0 reads
 trap. Not modelled: SCTLR_EL1.DZE = 0 (DC ZVA at EL0 always zeroes, and DCZID_EL0.DZP reads 0:
@@ -189,7 +192,9 @@ Exits leaving the region return to a chaining loop in `jit_step` that calls the 
 front cache. Each compiled region takes a slot in the function table and keeps its module alive
 until the next flush, also after `IC IVAU` dropped it, so the JIT flushes after 32,768 compiles,
 live or dropped (`Jit::max_blocks`): a guest that keeps rewriting code cannot grow the table
-without bound. Slots are freed only by the flush, which also empties the front cache. Translated natively: integer data processing (incl. extended-register add/sub,
+without bound. Slots are freed only by the flush, which also empties the front cache. The count
+is the page's (all slots A64 blocks took since the last flush), so a JIT dropped without a flush
+(turned off and on, a machine restarted) still counts until the next one. Translated natively: integer data processing (incl. extended-register add/sub,
 CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditional select,
 branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
 barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one

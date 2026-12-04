@@ -62,10 +62,11 @@ impl SerialBoard for Machine {
             let js: Vec<&arm_a64::jit::Jit> = self.cpus.iter().filter_map(|c| c.jit.as_deref()).collect();
             let sum = |f: fn(&arm_a64::jit::Jit) -> u64| js.iter().map(|j| f(j)).sum::<u64>();
             eprintln!(
-                "[{tag}] jit ({} for {} cores): {} blocks compiled, {} flushes ({} with the cache full), {} pages invalidated ({} blocks), IC IVAU: {} broadcast, {} skipped, {} block runs",
+                "[{tag}] jit ({} for {} cores): {} blocks compiled, {} flushes ({} with the cache full), {} pages invalidated ({} blocks), IC IVAU: {} broadcast, {} skipped, {} block runs, {} code-page lanes claimed",
                 if js.len() == 1 { "one JIT".to_string() } else { format!("{} JITs", js.len()) }, self.cpus.len(),
                 sum(|j| j.compiled), sum(|j| j.flushes), sum(|j| j.full_flushes),
                 sum(|j| j.inval_pages), sum(|j| j.inval_blocks), sum(|j| j.ivau_bcasts), sum(|j| j.ivau_skips), sum(|j| j.execs),
+                self.cpus[0].code_lanes_claimed(),
             );
         }
     }

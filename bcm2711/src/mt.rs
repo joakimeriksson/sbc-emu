@@ -411,7 +411,7 @@ impl Machine {
         // every core gets its own JIT and parallel memory semantics
         let jit = self.cpus.iter().any(|c| c.jit.is_some());
         for c in self.cpus.iter_mut() {
-            c.mt = true;
+            c.enter_threaded();
             if jit && c.jit.is_none() { c.enable_jit(); }
         }
         let sh = self.mt.as_ref().unwrap().sh.clone();

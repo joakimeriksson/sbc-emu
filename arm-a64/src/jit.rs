@@ -343,6 +343,9 @@ impl Jit {
     #[doc(hidden)]
     pub fn hot_set_of(&self, pc: u64) -> usize { hot_set(pc, self.hot_mask) }
 
+    /// The physical pages this JIT holds compiled code from.
+    pub(crate) fn code_pages_held(&self) -> Vec<u64> { self.pages.keys().copied().collect() }
+
     /// Tests: whether a block starting at virtual `pc` is compiled.
     #[doc(hidden)]
     pub fn has_block(&self, pc: u64) -> bool { self.blocks.keys().any(|k| k.0 == pc) }
@@ -1024,6 +1027,15 @@ impl Emit<'_> {
     fn set_pc_const(&mut self, pc: u64) { mov64(&mut self.out, X_SCRATCH, pc); self.out.push(str_x(X_SCRATCH, X_CPU, self.c.off_pc)); }
 }
 
+/// Function-table slots the A64 JITs took since the page last freed them (the browser), 0
+/// elsewhere.
+fn table_slots() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    return crate::jit_wasm::slots();
+    #[cfg(not(target_arch = "wasm32"))]
+    0
+}
+
 /// The hot-counter set of virtual `pc` (multiplicative hashing: nearby and evenly spaced
 /// pcs spread over the sets).
 #[inline(always)]
@@ -1241,8 +1253,10 @@ impl Cpu {
         // also after IC IVAU dropped it, so the count since the flush is what is bounded (not
         // the live blocks: a guest that keeps rewriting and invalidating code would grow the
         // table without limit). A slot is only ever freed by the flush, which also empties the
-        // front cache, so nothing can still point at a slot that is handed out again.
-        if self.jit.as_ref().is_some_and(|j| j.since_flush >= j.max_blocks) {
+        // front cache, so nothing can still point at a slot that is handed out again. The
+        // page's own count of slots also covers a JIT that was dropped without a flush (the
+        // JIT turned off and on, a machine restarted): its slots stay taken until a flush.
+        if self.jit.as_ref().is_some_and(|j| j.since_flush.max(table_slots()) >= j.max_blocks) {
             let j = self.jit.as_mut()?;
             j.full_flushes += 1;
             j.flush();

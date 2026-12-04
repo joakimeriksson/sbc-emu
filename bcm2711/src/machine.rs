@@ -796,6 +796,7 @@ impl Machine {
         f.firmware_calls_to_host = true;
         f.ram = c.ram;
         f.ram_len = c.ram_len;
+        f.take_code_pages_from(c);
         f.instret = c.instret;
         f.sys.time_base_ns = now;
         f.sys.time_base_instret = c.instret;

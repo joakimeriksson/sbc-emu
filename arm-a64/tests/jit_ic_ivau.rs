@@ -475,3 +475,75 @@ fn blocks_dropped_by_ic_ivau_count_toward_the_flush_bound() {
     // a flush before the 17th, 33rd, ... compile
     assert_eq!(j.full_flushes, (j.compiled - 1) / 16, "{} flushes for {} compiles", j.full_flushes, j.compiled);
 }
+
+/// The program of the lane tests below: `bl f` (page 0x85) at LOAD + 0x3000, and an IC IVAU of
+/// f's page at LOAD + 0x3800.
+const LANE_PROG: &str = "
+        .org 0x3000
+        bl f
+        brk #0
+        .org 0x3800
+        ldr x11, =0x85000
+        ic ivau, x11
+        dsb ish
+        isb
+        brk #0
+        .ltorg
+        .org 0x5000
+    f:  add x5, x5, #1
+        ret";
+
+/// Core `c` runs the code at LOAD + `at` to its `brk`; returns whether it passed an IC IVAU on.
+fn run_at_brk(c: &mut Cpu, ram: &mut FlatRam, at: u64) -> bool {
+    c.pc = LOAD + at;
+    c.ic_bcast = None;
+    assert_eq!(to_brk(c, ram), 0);
+    c.ic_bcast.take().is_some()
+}
+
+#[test]
+fn psci_cpu_on_keeps_the_lane_with_the_jit() {
+    // a core rebuilt by CPU_ON (as the boards' reset_core) keeps its JIT and so its lane: when
+    // it drops f's page, the page counts as free again (a new lane would leave the old one set)
+    let mut ram = FlatRam::new(0, RAM);
+    ram.load(LOAD, &assemble(&format!("nop\n{LANE_PROG}"))).unwrap();
+    let map = Cpu::code_page_map(RAM as u64);
+    let mut c1 = core(&mut ram, &map, LOAD);
+    if c1.jit.is_none() { return; }
+    let mut c0 = core(&mut ram, &map, LOAD);
+    assert!(!run_at_brk(&mut c1, &mut ram, 0x3000));
+    let mut fresh = Cpu::new();
+    fresh.take_code_pages_from(&c1);
+    c1.hand_jit_to(&mut fresh);
+    let mut c1 = fresh;
+    assert!(c1.jit.as_ref().unwrap().has_block(LOAD + 0x5000));
+    assert!(run_at_brk(&mut c0, &mut ram, 0x3800), "core 1 holds f");
+    c1.jit_invalidate(F_PAGE);
+    assert!(!run_at_brk(&mut c0, &mut ram, 0x3800), "nobody holds f");
+}
+
+#[test]
+fn going_onto_threads_the_jit_keeper_owns_the_shared_code() {
+    // single-threaded, one JIT passes between the cores: core 1 compiles f into it under its
+    // lane, then core 0 keeps it as the cores go onto their own threads. Core 1 dropping its
+    // lane (a broadcast it applies) must not make the page look free while core 0 runs f.
+    let mut ram = FlatRam::new(0, RAM);
+    ram.load(LOAD, &assemble(&format!("nop\n{LANE_PROG}"))).unwrap();
+    let map = Cpu::code_page_map(RAM as u64);
+    let mut c1 = core(&mut ram, &map, LOAD);
+    if c1.jit.is_none() { return; }
+    let mut c0 = core(&mut ram, &map, LOAD);
+    c0.jit = None;
+    let mut c2 = core(&mut ram, &map, LOAD);
+    assert!(!run_at_brk(&mut c1, &mut ram, 0x3000));
+    c1.hand_jit_to(&mut c0);
+    assert!(c0.jit.as_ref().unwrap().has_block(LOAD + 0x5000));
+    for c in [&mut c0, &mut c1, &mut c2] {
+        c.enter_threaded();
+        if c.jit.is_none() { c.enable_jit(); }
+    }
+    c1.jit_invalidate(F_PAGE);
+    assert!(run_at_brk(&mut c2, &mut ram, 0x3800), "core 0 holds f");
+    c0.jit_invalidate(F_PAGE);
+    assert!(!run_at_brk(&mut c2, &mut ram, 0x3800), "nobody holds f");
+}

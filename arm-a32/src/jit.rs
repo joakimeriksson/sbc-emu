@@ -616,6 +616,11 @@ impl Cpu {
             if jit.blocks.len() + jit.dead >= WASM_SLOTS {
                 jit.flush();
             }
+            // before the code is read: an IC IVAU that finds the page unmarked then came first
+            if let Some(h) = self.el1 {
+                // SAFETY: set by step_el0 for the duration of the step
+                unsafe { (*h).compiled(pa) };
+            }
             let f = self.compile(pc, pa, privileged, thumb, host as *const u8)?;
             let jit = self.jit.as_mut()?;
             jit.blocks.insert(k, f);
@@ -626,11 +631,6 @@ impl Cpu {
                 entry: f as usize,
             };
             jit.compiled += 1;
-            if let Some(h) = self.el1 {
-                // SAFETY: set by step_el0 for the duration of the step
-                unsafe { (*h).compiled(pa) };
-            }
-            let jit = self.jit.as_mut()?;
             if !jit.watch.is_code(pa) {
                 jit.watch.mark(pa);
                 // this core's own stores to the page must take the slow path at once (the
