@@ -68,9 +68,11 @@ jobs:
         run: |
           cargo check --target wasm32-unknown-unknown -p bcm2837
           cargo check --target wasm32-unknown-unknown -p bcm2837 --features h264
+      # Node 24: Node 22 runs out of its 4 GB heap in wasm-jit-selftest.mjs, whose 100,000 code rewrites
+      # keep up to 32,768 compiled blocks (WebAssembly instances) alive; Node 24 and 26 need under 1 GB
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       # the Jetson Nano's shader JIT: its WebAssembly code against the interpreter, in the build the page loads
       - name: Shader JIT in the browser build
         run: |
