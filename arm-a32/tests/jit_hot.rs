@@ -403,3 +403,45 @@ fn the_instruction_split_starts_with_the_jit_and_at_a_restore() {
     assert_eq!(all, cpu.instret - at);
     assert!(compiled <= all && compiled * 100 / all >= 90, "{compiled} of {all} compiled");
 }
+
+/// A compiled block's entry outlives a newcomer while the other entry of its set is free: the
+/// newcomer takes the free one, so the compiled block, dropped and run again, is compiled
+/// again at once. (Both used to count as 0 with the tie to way 0, so the newcomer took the
+/// compiled block's entry and the block had to earn `hot` runs again.)
+#[test]
+fn a_newcomer_takes_a_free_entry_before_a_compiled_blocks() {
+    if !available() {
+        return;
+    }
+    // one set: x (a loop of its own, then a jump to y) and y (add r4; bkpt) share it
+    let (x, y) = (0x10_0000u32, 0x12_0000u32);
+    let mut ram = FlatRam::new(0, RAM);
+    put(&mut ram, x, ADD_R0_1);
+    put(&mut ram, x + 4, SUBS_R1_1);
+    put(&mut ram, x + 8, b_cond(1, x + 8, x)); // bne x
+    jmp(&mut ram, x + 12, y);
+    put(&mut ram, y, ADD_R4_1);
+    put(&mut ram, y + 4, BKPT);
+    let mut cpu = core(&mut ram, 8, Some(1)).unwrap();
+    let go = |cpu: &mut Cpu, ram: &mut FlatRam, iters: u32| {
+        cpu.r[15] = x;
+        cpu.r[1] = iters;
+        loop {
+            match cpu.step(ram) {
+                Ok(()) => {}
+                Err(Trap::Brk(_)) => return,
+                Err(t) => panic!("{t:?} at pc {:#x}", cpu.r[15]),
+            }
+        }
+    };
+    // x runs 10 times: compiled at its 8th run, into way 0 of the empty set; y is a newcomer
+    go(&mut cpu, &mut ram, 10);
+    assert!(cpu.jit_has_block(x) && !cpu.jit_has_block(y));
+    cpu.code_changed(Some(x as u64 >> 12));
+    // x runs once more: compiled at once if its entry is still there
+    go(&mut cpu, &mut ram, 1);
+    assert_eq!((cpu.r[0], cpu.r[4]), (11, 2));
+    let (_, _, dropped) = cpu.jit_stats().unwrap();
+    assert!(dropped >= 1, "the code change did not drop the block");
+    assert!(cpu.jit_has_block(x), "the newcomer took the compiled block's entry while the other was free");
+}

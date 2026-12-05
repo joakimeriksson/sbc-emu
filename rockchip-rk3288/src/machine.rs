@@ -673,10 +673,10 @@ impl Machine {
     /// Inner-shareable TLB maintenance on core `k` reaches every core (DVM broadcast);
     /// see the H3 machine.
     fn broadcast_tlb_flush(&mut self, k: usize) {
-        self.cpus[k].tlb_broadcast = false;
+        let op = self.cpus[k].take_tlb_broadcast();
         for (j, cpu) in self.cpus.iter_mut().enumerate() {
             if j != k {
-                cpu.tlb_flush();
+                cpu.tlb_apply(op);
             }
         }
     }

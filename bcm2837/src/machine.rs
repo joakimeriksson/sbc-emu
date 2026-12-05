@@ -999,7 +999,9 @@ impl Machine {
     }
 
     /// Start core `t` at `entry` (MMU off, interrupts masked, x0 = `context`) in the caller's EL.
-    fn cpu_on(&mut self, caller: usize, t: usize, entry: u64, context: u64) {
+    /// (public for tests that start a second core without PSCI)
+    #[doc(hidden)]
+    pub fn cpu_on(&mut self, caller: usize, t: usize, entry: u64, context: u64) {
         let (el, now) = (self.cpus[caller].el, self.cpus[caller].now_ns());
         let jit_off = self.cpus[caller].jit_off;
         let c = &mut self.cpus[t];

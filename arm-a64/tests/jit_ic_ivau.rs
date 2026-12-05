@@ -8,7 +8,8 @@
 //! A page no core holds code from any more is not broadcast again (`code_pages` lanes), and
 //! the count of blocks compiled since the last flush, live or dropped, is what the browser's
 //! function-table bound limits (`Jit::max_blocks`). DC CVAP/CVADP are UNDEFINED (no FEAT_DPB);
-//! SCTLR_EL1.UCT = 0 traps EL0's CTR_EL0 reads.
+//! SCTLR_EL1.UCT = 0 traps EL0's CTR_EL0 reads; SCTLR_EL1.DZE = 0 traps EL0's DC ZVA (and sets
+//! DCZID_EL0.DZP), also in a block compiled while DZE was set.
 mod common;
 use arm_a64::{jit, Cpu};
 use common::{assemble, LOAD};
@@ -292,6 +293,94 @@ fn ic_ivau_at_el0_through_an_el1_only_alias() {
     // (the architecture leaves a Permission fault here IMPLEMENTATION DEFINED; a fault would
     // make Linux, which finds the page present, run the instruction again forever)
     check_rewritten(&program(0x204040), 0);
+}
+
+#[test]
+fn dc_zva_at_el0_traps_without_dze() {
+    // a word is stored in the block, DC ZVA, the word read back, then DCZID_EL0 read
+    let maint = "add x12, x9, #64\n str x9, [x12]\n dc zva, x12\n ldr x14, [x12]\n mrs x13, dczid_el0";
+    // DZE = 0 (its reset value): EC 0x18, ISS Op0 1, Op2 1, Op1 3, CRn 7, Rt 12, CRm 4, a
+    // write; nothing zeroed; DCZID_EL0.DZP = 1
+    let iss = (1 << 20) | (1 << 17) | (3 << 14) | (7 << 10) | (12 << 5) | (4 << 1);
+    let prog = program_sctlr(0x200040, maint, "orr x0, x0, #(1 << 26)\n bic x0, x0, #(1 << 14)");
+    for jit in [false, true] {
+        let (c, _) = run(&prog, jit);
+        assert_eq!((c.x[27], c.x[25]), (1, (0x18 << 26) | (1 << 25) | iss), "jit {jit}");
+        assert_eq!((c.x[14], c.x[13]), (0x200000, 0x14), "jit {jit}: zeroed, or DZP 0");
+    }
+    // DZE = 1 (Linux): the block is zeroed, DZP = 0
+    let prog = program_sctlr(0x200040, maint, "orr x0, x0, #(1 << 26)\n orr x0, x0, #(1 << 14)");
+    for jit in [false, true] {
+        let (c, _) = run(&prog, jit);
+        assert_eq!((c.x[27], c.x[14], c.x[13]), (0, 0, 4), "jit {jit}");
+    }
+    // DCZID_EL0 at EL1 reads DZP 0 whatever DZE says
+    let r = common::run_at("mrs x1, sctlr_el1\n bic x1, x1, #(1 << 14)\n msr sctlr_el1, x1\n mrs x2, dczid_el0\n brk #0", 1);
+    assert_eq!(r.x(2), 4);
+}
+
+/// A DC ZVA compiled at EL0 while DZE = 1 (zeroing natively) and run again after EL1 cleared
+/// DZE traps: DZE is part of the block key, so the old block is not used.
+#[test]
+fn dc_zva_compiled_with_dze_traps_once_dze_is_cleared() {
+    let prog = "
+        mrs x0, sctlr_el1
+        orr x0, x0, #(1 << 14)
+        msr sctlr_el1, x0
+        isb
+        adr x0, vectors
+        msr vbar_el1, x0
+        mov x0, #0
+        msr spsr_el1, x0
+        adr x0, user
+        msr elr_el1, x0
+        eret
+        .org 0x800
+    vectors:
+        brk #9
+        .org 0xc00
+        mrs x25, esr_el1
+        lsr x0, x25, #26
+        cmp x0, #0x15
+        b.ne 1f
+        // SVC: clear DZE and return
+        mrs x1, sctlr_el1
+        bic x1, x1, #(1 << 14)
+        msr sctlr_el1, x1
+        isb
+        eret
+    1:  add x27, x27, #1
+        mrs x0, elr_el1
+        add x0, x0, #4
+        msr elr_el1, x0
+        eret
+        .org 0x1000
+    user:
+        mov x9, #0x1234
+        mov x12, #0x300000
+        mov x20, #20
+    1:  bl z
+        subs x20, x20, #1
+        b.ne 1b
+        mov x15, x14
+        svc #0
+        bl z
+        mrs x13, dczid_el0
+        brk #0
+        .org 0x2000
+    z:  str x9, [x12]
+        dc zva, x12
+        ldr x14, [x12]
+        ret";
+    for jit in [false, true] {
+        let (c, _) = run(prog, jit);
+        // zeroed while DZE = 1; afterwards a trap, the word kept, DZP 1
+        assert_eq!(c.x[15], 0, "jit {jit}");
+        assert_eq!((c.x[27], c.x[25] >> 26, c.x[14], c.x[13]), (1, 0x18, 0x1234, 0x14), "jit {jit}");
+        if jit && c.jit.is_some() {
+            assert!(c.jit.as_ref().unwrap().has_block(LOAD + 0x2000), "z ran compiled");
+        }
+    }
 }
 
 #[test]
