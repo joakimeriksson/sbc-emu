@@ -48,6 +48,13 @@ board's virtual time. Unknown fields are ignored; a missing boolean is `false`.
 | `ext`, `rtr`, `fd`, `brs` | boolean | extended ID, remote request, CAN FD, bit rate switch |
 | `data` | string | the payload as lowercase hex (0-8 bytes, 0-64 for CAN FD) |
 
+## Repeatable runs
+
+Lock-step runs the cores on one thread, and time only moves when the co-simulator answers, so a
+run with the same co-simulator and the same `--script` repeats exactly: the same frames at the
+same nanoseconds. Input typed on the console is the exception: it reaches the guest at
+wall-clock moments. For a repeatable run give the console no keyboard (`< /dev/null`).
+
 ## Record and replay
 
 `--can-record FILE` writes the session's lines (hello, every step with its `out` and the `in`
