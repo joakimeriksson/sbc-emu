@@ -127,7 +127,8 @@ pub struct Spi {
     /// the active chip selects, as the devices last saw them (bit n: chip select n)
     selected: u8,
     pub devices: [Option<Box<dyn BusDevice>>; CHIP_SELECTS],
-    /// virtual time (ns), set by the machine before each access, given to the devices
+    /// virtual time (ns), set by the machine before each access, given to the devices (not in
+    /// a snapshot: the next access sets it again)
     pub now_ns: u64,
 }
 
@@ -300,26 +301,24 @@ impl Spi {
 
 impl emu_core::snap::Snap for Spi {
     fn save(&self, w: &mut emu_core::snap::W) {
-        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns } = self;
+        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns: _ } = self;
         for v in [ctrlr0, ctrlr1, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, errors, ro_left] { v.save(w) }
         enabled.save(w);
         tx.save(w);
         rx.save(w);
         selected.save(w);
-        now_ns.save(w);
         for d in devices {
             d.is_some().save(w);
             if let Some(d) = d { d.save(w) }
         }
     }
     fn load(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
-        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns } = self;
+        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns: _ } = self;
         for v in [ctrlr0, ctrlr1, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, errors, ro_left] { v.load(r)? }
         enabled.load(r)?;
         tx.load(r)?;
         rx.load(r)?;
         selected.load(r)?;
-        now_ns.load(r)?;
         if tx.len() > FIFO || rx.len() > FIFO {
             return Err(emu_core::snap::SnapError("SPI FIFO deeper than the controller's".into()));
         }
