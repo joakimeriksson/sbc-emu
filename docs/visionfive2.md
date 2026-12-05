@@ -1,7 +1,8 @@
 # StarFive VisionFive 2 (JH7110)
 
 `--board visionfive2` is a StarFive VisionFive 2, PCB revision v1.3B, with 8 GiB of RAM by
-default, as on a real 8 GB v1.3B (`--ram-mb` changes it). It is the same StarFive JH7110 machine as the
+default, as on a real 8 GB v1.3B. `--ram-mb` changes it: `--ram-mb 4096` suits a host with
+less memory. It is the same StarFive JH7110 machine as the
 [Orange Pi RV](orangepi-rv.md): the four U74 harts, the clocks, the PLIC and CLINT, the microSD
 slot, HDMI, the VL805 USB 3.0 controller on PCIe0, the M.2 slot on PCIe1, the AXP15060 PMIC,
 the SPI NOR flash and the audio outputs are the same code. What differs is how the board is
@@ -16,7 +17,7 @@ Tested with the mainline kernel (Alpine `linux-stable` 7.1.5) and the mainline d
 
 | What | How it was tested | Script |
 |---|---|---|
-| Serial shell | OpenSBI (`fw_dynamic`) and the kernel loaded as U-Boot would load them; `Machine model: StarFive VisionFive 2 v1.3B`, four harts, Sv39, 3.9 GiB free, four shell jobs in parallel | `scripts/visionfive2-shell.txt` |
+| Serial shell | OpenSBI (`fw_dynamic`) and the kernel loaded as U-Boot would load them; `Machine model: StarFive VisionFive 2 v1.3B`, four harts, Sv39, 7.8 GiB free (8 GiB), four shell jobs in parallel | `scripts/visionfive2-shell.txt` |
 | microSD | the card's ext4 mounts; a 2 MiB file written by the guest verifies after dropping the page cache. The card detect (GPIO41) is active low on this board | `scripts/visionfive2-board.txt` |
 | Ethernet | both GMACs with a Motorcomm YT8531C each. The first port is on sbc-net's network (`--net`): `Link is Up - 1Gbps/Full`, a DHCP lease, an HTTP fetch through the NAT. The second has no cable: `carrier` 0 | `scripts/visionfive2-board.txt` |
 | USB 3.0 | the VL805 on PCIe0: a `--usb-drive` stick mounts | `scripts/visionfive2-board.txt` |
