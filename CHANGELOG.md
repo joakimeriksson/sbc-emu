@@ -12,6 +12,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- StarFive VisionFive 2 v1.3B (`--board visionfive2`): the JH7110 machine of the Orange Pi RV,
+  wired as this board. The board EEPROM's product ID (`VF7110B1-…`) makes U-Boot SPL pick the
+  v1.3B device tree; a PHY on each of the two GMACs (the second with no cable); the eMMC socket
+  on SDIO0, empty, instead of the Wi-Fi module; the microSD card detect active low; USB0's OTG
+  registers with the mode straps the glue driver sets. Mainline Alpine boots directly or through
+  U-Boot from the SD card, with microSD, Ethernet, USB 3.0 and NVMe (docs/visionfive2.md).
 - Serial boards (every board but the Raspberry Pi 4): `--events FILE` writes the console and the
   `--script` steps as NDJSON stamped with the guest's own clock: `log` lines, `script` steps
   done and `reset`s, each with `t` in guest nanoseconds, `node` and `seq`, the event shape of the

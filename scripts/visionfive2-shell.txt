@@ -1,0 +1,20 @@
+# VisionFive 2 v1.3B (JH7110) serial shell: OpenSBI + Alpine linux-stable + BusyBox initramfs
+# (the Orange Pi RV's, whose prompt is `orangepi-rv#`) with the mainline v1.3B device tree.
+#   scripts/visionfive2-fixture.sh
+#   F=cache/visionfive2; sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $F/Image \
+#       --dtb $F/jh7110-starfive-visionfive-2-v1.3b.dtb --initrd $F/initramfs.cpio.gz --script scripts/visionfive2-shell.txt
+wait-serial JH7110_BOOT_OK
+serial uname -a\n
+wait-serial riscv64
+serial cat /proc/device-tree/model; echo\n
+wait-serial StarFive VisionFive 2 v1.3B
+serial grep -c ^processor /proc/cpuinfo | sed 's/^/CPUS_/'; grep -m1 mmu /proc/cpuinfo\n
+wait-serial CPUS_4
+wait-serial sv39
+serial free -m | head -2\n
+wait-serial Mem:
+serial for i in 1 2 3 4; do (n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; echo done$i) & done; wait; echo PAR_""OK\n
+wait-serial PAR_OK
+serial echo SHELL_""OK\n
+wait-serial SHELL_OK
+quit
