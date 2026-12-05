@@ -87,7 +87,7 @@ Unit tests:
 
 ## Not done
 
-- The kernel is not PREEMPT_RT (Menlo's CM5 image is; Debian has an `-rt` flavour if timing
+- The kernel is not PREEMPT_RT (Debian has an `-rt` flavour if timing
   ever matters here).
 - No browser build (`web/`): this is a headless module.
 - The Radxa vendor kernel (6.1) is not tested.
