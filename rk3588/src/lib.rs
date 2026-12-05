@@ -31,6 +31,8 @@ pub mod i2s_tdm;
 pub mod es8388;
 pub mod audio;
 pub mod grf;
+pub mod gpio;
+pub mod spi;
 pub mod hdmi_qp;
 pub mod scmi;
 mod snapshot;
@@ -70,6 +72,16 @@ pub struct Soc {
     pub audio: audio::Audio,
     /// the GRFs (syscons): SYS, VOP, VO1, HDPTXPHY0, PMU
     pub grf: [grf::Grf; 5],
+    /// the I/O controller's registers (pin multiplexing, pulls, drive strength): a syscon the
+    /// pin controller writes and nothing else reads
+    pub ioc: grf::Grf,
+    /// GPIO0..GPIO4
+    pub gpio: [gpio::GpioBank; 5],
+    /// SPI0, SPI1 and SPI4 (`spi::CONTROLLERS`)
+    pub spi: [spi::Spi; 3],
+    /// The GPIO (bank, pin) each SPI chip select is, when the board's device tree has `cs-gpios`
+    /// (active low); `None`: the controller's own select (SER). The board's wiring, not state.
+    pub spi_cs_gpio: [[Option<(usize, u32)>; spi::CHIP_SELECTS]; 3],
     /// the display controller
     pub vop2: vop2::Vop2,
     /// the firmware's SCMI clocks and resets
@@ -104,6 +116,9 @@ impl Soc {
         else if (hdmi_qp::BASE..hdmi_qp::BASE+hdmi_qp::SIZE).contains(&addr) { self.hdmi.read((addr-hdmi_qp::BASE)&!3) }
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) { self.vop2.read((addr-vop2::BASE)&!3) }
         else if (grf::HDPTXPHY0..grf::HDPTXPHY0+grf::HDPTXPHY_SIZE).contains(&addr) { self.hdptx[((addr-grf::HDPTXPHY0)/4) as usize] }
+        else if let Some((k,off))=Self::gpio_at(addr) { self.gpio[k].read(off) }
+        else if let Some((k,off))=Self::spi_at(addr) { self.spi[k].read(off) }
+        else if (grf::IOC..grf::IOC+grf::IOC_SIZE).contains(&addr) { self.ioc.read((addr-grf::IOC)&!3) }
         else if (UART2..UART2+0x100).contains(&addr) { self.uart.read((addr-UART2)&!3) }
         else if (GICD..GICD+0x10000).contains(&addr) {self.gic.dist_read((addr-GICD)&!3)}
         else if (GICR..GICR+GICR_SIZE).contains(&addr) {self.gic.redist_read((addr-GICR)&!3)}
@@ -140,6 +155,9 @@ impl Soc {
         else if (hdmi_qp::BASE..hdmi_qp::BASE+hdmi_qp::SIZE).contains(&addr) {self.hdmi.write((addr-hdmi_qp::BASE)&!3,v);}
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) {self.vop2.write((addr-vop2::BASE)&!3,v,self.now);}
         else if (grf::HDPTXPHY0..grf::HDPTXPHY0+grf::HDPTXPHY_SIZE).contains(&addr) {self.hdptx[((addr-grf::HDPTXPHY0)/4) as usize]=v;}
+        else if let Some((k,off))=Self::gpio_at(addr) {self.gpio[k].write(off,v);self.sync_chip_selects();}
+        else if let Some((k,off))=Self::spi_at(addr) {self.spi[k].write(off,v);self.sync_chip_selects();}
+        else if (grf::IOC..grf::IOC+grf::IOC_SIZE).contains(&addr) {self.ioc.write((addr-grf::IOC)&!3,v);}
         else if (UART2..UART2+0x100).contains(&addr) {self.uart.write((addr-UART2)&!3,v);}
         else if (GICD..GICD+0x10000).contains(&addr) {self.gic.dist_write((addr-GICD)&!3,v);}
         else if (GICR..GICR+GICR_SIZE).contains(&addr) {self.gic.redist_write((addr-GICR)&!3,v);}
@@ -151,6 +169,35 @@ impl Soc {
     /// The GRF holding `addr`: (index in `grf`, offset).
     fn grf_at(addr: u64) -> Option<(usize,u64)> {
         grf::BLOCKS.iter().position(|&(b,s)|(b..b+s).contains(&addr)).map(|k|(k,(addr-grf::BLOCKS[k].0)&!3))
+    }
+    /// The GPIO bank holding `addr`: (bank, offset).
+    fn gpio_at(addr: u64) -> Option<(usize,u64)> {
+        gpio::BANKS.iter().position(|&(b,_)|(b..b+gpio::SIZE).contains(&addr)).map(|k|(k,(addr-gpio::BANKS[k].0)&!3))
+    }
+    /// The SPI controller holding `addr`: (index in `spi`, offset).
+    fn spi_at(addr: u64) -> Option<(usize,u64)> {
+        spi::CONTROLLERS.iter().position(|&(b,_)|(b..b+spi::SIZE).contains(&addr)).map(|k|(k,(addr-spi::CONTROLLERS[k].0)&!3))
+    }
+    /// Tell each SPI controller which of its chip selects are active: a GPIO chip select is
+    /// active while its pin is low, the controller's own while its SER bit is set.
+    pub fn sync_chip_selects(&mut self) {
+        for k in 0..self.spi.len() {
+            let mut active=0u8;
+            for n in 0..spi::CHIP_SELECTS {
+                let on=match self.spi_cs_gpio[k][n] {
+                    Some((bank,pin))=>self.gpio[bank].levels()&(1<<pin)==0,
+                    None=>self.spi[k].ser()&(1<<n)!=0,
+                };
+                if on {active|=1<<n;}
+            }
+            self.spi[k].set_selected(active);
+        }
+    }
+    /// Drive a GPIO pin from outside (`None`: let it float); a chip select it is follows.
+    pub fn set_gpio_input(&mut self, bank: usize, pin: u32, level: Option<bool>) {
+        self.gpio[bank].set_input(pin,level);
+        self.sync_chip_selects();
+        self.dirty=true;
     }
     /// A GRF register, with the status bits that come from other devices.
     fn grf_read(&self, k: usize, off: u64) -> u32 {
@@ -206,6 +253,8 @@ impl Soc {
         for (irq,level) in self.audio.lines() { self.gic.set_line(irq,level); }
         self.gic.set_line(hdmi_qp::IRQ_MAIN,self.hdmi.irq());
         self.gic.set_line(vop2::IRQ,self.vop2.irq());
+        for (k,&(_,irq)) in gpio::BANKS.iter().enumerate() { self.gic.set_line(irq,self.gpio[k].irq()); }
+        for (k,&(_,irq)) in spi::CONTROLLERS.iter().enumerate() { self.gic.set_line(irq,self.spi[k].irq()); }
         for (i,spi) in [92,93,94].into_iter().enumerate() { self.gic.set_line(32+spi,self.gpu.irq(i)); }
     }
 }
@@ -298,7 +347,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;

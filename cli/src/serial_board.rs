@@ -52,6 +52,11 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn set_hdmi_connected(&mut self, _on: bool) -> bool {
         false
     }
+    /// Drive a GPIO pin from outside (the `gpio PIN 0|1|float` script command): `None` lets it
+    /// float. Err: the board has no such pin, or no GPIO command.
+    fn set_gpio(&mut self, pin: &str, _level: Option<bool>) -> Result<(), String> {
+        Err(format!("this board has no gpio script command (pin {pin})"))
+    }
 }
 
 /// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
@@ -190,7 +195,7 @@ impl RunConfig {
             .map_err(|_| "invalid --timeout")?;
         let script = crate::script::load(arg(args, "--script")).map_err(|e| e.to_string())?;
         for line in &script {
-            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi")) {
+            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio")) {
                 return Err(format!("unsupported script command: {line}"));
             }
         }
@@ -429,6 +434,15 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 "hdmi" => {
                     let on = match rest.trim() { "connect" => true, "disconnect" => false, _ => return Err(format!("script: {line} (hdmi connect|disconnect)")) };
                     if !m.set_hdmi_connected(on) { eprintln!("[{tag}] script: this board has no HDMI hot-plug; '{line}' ignored"); }
+                    true
+                }
+                // gpio PIN 0|1|float: drive a pin from outside the board
+                "gpio" => {
+                    let usage = || format!("script: {line} (gpio PIN 0|1|float)");
+                    let mut words = rest.split_whitespace();
+                    let (Some(pin), Some(level), None) = (words.next(), words.next(), words.next()) else { return Err(usage()) };
+                    let level = match level { "0" | "low" => Some(false), "1" | "high" => Some(true), "float" => None, _ => return Err(usage()) };
+                    m.set_gpio(pin, level).map_err(|e| format!("script: {line}: {e}"))?;
                     true
                 }
                 "sleep" => {
