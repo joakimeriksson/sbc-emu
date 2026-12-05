@@ -63,9 +63,11 @@ fn float_add_ops() {
     let a: [f32; 16] = [1.0, -2.5, 0.0, -0.0, 3.0, 1e30, -1e30, 0.5, 7.75, -7.75, 100.0, 1.0e-40, 2.0, -3.0, 16.0, 1.5];
     let b: [f32; 16] = [2.0, 2.5, -0.0, 0.0, -4.0, 1e30, 1e30, -0.25, 0.25, 0.25, 0.001, 1.0, -2.0, 3.0, 4.0, 1.5];
     let flush = |x: f32| if x.is_subnormal() { 0.0f32.copysign(x) } else { x };
-    // add and subtract flush denormals; the min/max family compares and selects the operands as
-    // they are (VC4C: two denormals compare by their absolute values)
-    let ops: [(u8, fn(f32, f32) -> f32, bool); 6] = [(op::FADD, |a, b| a + b, true), (op::FSUB, |a, b| a - b, true),
+    // add and subtract flush denormals and truncate (here exactly in f64, its bits below
+    // single's cut off; `tests/flags.rs` has the edges); the min/max family compares and selects
+    // the operands as they are (VC4C: two denormals compare by their absolute values)
+    let ops: [(u8, fn(f32, f32) -> f32, bool); 6] = [(op::FADD, |a, b| f64::from_bits((a as f64 + b as f64).to_bits() & !((1u64 << 29) - 1)) as f32, true),
+                                                     (op::FSUB, |a, b| f64::from_bits((a as f64 - b as f64).to_bits() & !((1u64 << 29) - 1)) as f32, true),
                                                      (op::FMIN, |a, b| a.min(b), false), (op::FMAX, |a, b| a.max(b), false),
                                                      (op::FMINABS, |a, b| a.abs().min(b.abs()), false), (op::FMAXABS, |a, b| a.abs().max(b.abs()), false)];
     for (o, f, flushes) in ops {
@@ -81,7 +83,9 @@ fn float_add_ops() {
         q.rb[2] = lanes(|i| (i as i32 - 8) as u32);
     });
     for i in 0..16 {
-        assert_eq!(q.ra[5][i], flush(a[i]) as i32 as u32, "ftoi lane {i}");
+        // out of range (1e30) 0
+        let want = if flush(a[i]).abs() < 2147483648.0 { flush(a[i]) as i32 as u32 } else { 0 };
+        assert_eq!(q.ra[5][i], want, "ftoi lane {i}");
         assert_eq!(f32::from_bits(q.ra[6][i]), (i as i32 - 8) as f32);
     }
     assert_eq!(q.ra[5][1], (-2i32) as u32, "FTOI truncates toward zero");

@@ -1,7 +1,8 @@
 // The Raspberry Pi 3's GPU in the browser build without a browser: replay captured VideoCore IV
 // jobs (SBC_VC4_CAPTURE's jobs.bin) in web/wasm/sbc-emu.wasm (V8, like Chrome), with the QPU JIT
 // (WebAssembly code) and without, and compare the frames.
-//   node tools/wasm-vc4-replay.mjs dir/jobs.bin [rounds]     (SBC_WASM picks another build)
+//   node tools/wasm-vc4-replay.mjs dir/jobs.bin [rounds]     (SBC_WASM picks another build;
+//   SBC_VC4_IEEE_ADD=1 the IEEE-rounding adder)
 import fs from 'node:fs';
 
 let ex, jitFree = [], jitUsed = [];
@@ -18,6 +19,8 @@ const file = process.argv[2], rounds = Number(process.argv[3] || 2);
 const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.env.SBC_WASM ?? 'web/wasm/sbc-emu.wasm'),
   { env: { sbc_disk_read: () => {}, sbc_jit_compile: jitCompile, sbc_jit_reset: jitReset, sbc_host_now_ms: () => performance.now() } });
 ex = instance.exports;
+// SBC_VC4_IEEE_ADD=1: fadd, fsub and itof rounding to nearest (the native switch of that name)
+if (process.env.SBC_VC4_IEEE_ADD === "1") ex.sbc_vc4_ieee_add(1);
 const data = fs.readFileSync(file);
 const ptr = ex.sbc_alloc(data.length) >>> 0;
 new Uint8Array(ex.memory.buffer, ptr, data.length).set(data);

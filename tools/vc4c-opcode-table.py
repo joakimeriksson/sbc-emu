@@ -6,10 +6,10 @@ hardware"; VC4C is MIT-licensed, github.com/doe300/VC4C).
     curl -sSfL -o opcode_test.h "$URL"   # check the sha256 below
     python3 tools/vc4c-opcode-table.py opcode_test.h > vc4-3d/src/tests/vc4c_hw.rs
 
-The multiply-pipe tables (fmul, mul24, v8*) are left out: their flags were taken from the add
-pipe, as the file's own TODO says. Each entry also has the result through the 32-bit saturating
-pack (`resultSaturated`); it differs from the plain result only for `add` and `sub`, whose
-column is copied too (SATURATED).
+The multiply-pipe tables (fmul, mul24, v8muld, v8min, v8max) are copied without their flags
+(MUL_RESULTS): those were taken from the add pipe, as the file's own TODO says. Each entry also
+has the result through the 32-bit saturating pack (`resultSaturated`); it differs from the plain
+result only for `add` and `sub`, whose column is copied too (SATURATED).
 """
 import hashlib
 import re
@@ -48,6 +48,8 @@ SOFTWARE.
 OPS = {"FADD": 1, "FSUB": 2, "FMIN": 3, "FMAX": 4, "FMINABS": 5, "FMAXABS": 6, "FTOI": 7, "ITOF": 8,
        "ADD": 12, "SUB": 13, "SHR": 14, "ASR": 15, "ROR": 16, "SHL": 17, "MIN": 18, "MAX": 19,
        "AND": 20, "OR": 21, "XOR": 22, "NOT": 23, "CLZ": 24, "V8ADDS": 30, "V8SUBS": 31}
+# the multiply-pipe tables, by their opcode (`qpu::op`; v8adds and v8subs are the add pipe's above)
+MUL_OPS = {"FMUL": 1, "MUL24": 2, "V8MULD": 3, "V8MIN": 4, "V8MAX": 5}
 
 data = open(sys.argv[1], "rb").read()
 digest = hashlib.sha256(data).hexdigest()
@@ -108,6 +110,18 @@ out.write("pub const SATURATED: &[(u8, &str, &[u32])] = &[\n")
 for name in SAT:
     out.write(f"    ({OPS[name]}, \"{name.lower()}\", &[\n")
     res = saturated[name]
+    for k in range(0, len(res), 8):
+        out.write("        " + " ".join(f"{x:#010x}," for x in res[k:k + 8]) + "\n")
+    out.write("    ]),\n")
+out.write("];\n")
+out.write("\n/// (opcode, name, results) of the multiply pipe for every pair of OPERANDS, as in TABLES (the\n")
+out.write("/// table's flags for these came from the add pipe: left out)\n")
+out.write("pub const MUL_RESULTS: &[(u8, &str, &[u32])] = &[\n")
+for name, o in MUL_OPS.items():
+    t = tables[name]
+    assert [(a, b) for a, b, _, _ in t] == [(a, b) for a in operands for b in operands], name
+    out.write(f"    ({o}, \"{name.lower()}\", &[\n")
+    res = [r for _, _, r, _ in t]
     for k in range(0, len(res), 8):
         out.write("        " + " ".join(f"{x:#010x}," for x in res[k:k + 8]) + "\n")
     out.write("    ]),\n")

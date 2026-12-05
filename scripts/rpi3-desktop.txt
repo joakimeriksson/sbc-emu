@@ -12,7 +12,10 @@
 #    compositing on vc4: its light-blue tab strip; it was black before the QPU's 0 x Inf fix).
 # 3. labwc with its GLES2 renderer on the V3D (WLR_RENDERER=gles2 in ~/.config/labwc/environment,
 #    the Pi 4's default): the desktop as the compositor reads it back (grim) is compared, pixel by
-#    pixel, with the software compositor's, outside the notifications' corner; es2gears again.
+#    pixel, with the software compositor's, outside the notifications' corner: no pixel off by more
+#    than 16 (the QPU's truncating fadd moves a vertex by 1/16 pixel where IEEE's sum would round
+#    up onto a 12.4 position: a bilinear sample then moves by 1/16 texel; the count off by more
+#    than 2 is printed too); es2gears again.
 # 4. No GPU errors in the kernel log. Screenshots in out/.
 wait-pixel 800 18 ffffff
 wait-pixel 960 600 67401f
@@ -63,8 +66,8 @@ wait-serial RESTART_9
 wait-pixel 800 18 ffffff
 wait-pixel 960 600 67401f
 screenshot out/rpi3-desktop-04-gles2.png
-serial grim /tmp/gles2.png; python3 -c "from PIL import Image, ImageChops; a, b = (Image.open(f).convert('RGB') for f in ('/tmp/pixman.png', '/tmp/gles2.png')); d = ImageChops.difference(a, b); d.paste((0, 0, 0), (1540, 0, 1920, 200)); print('COMPOSITOR_DIFF', sum(1 for p in d.getdata() if max(p) > 2), d.getbbox())"\r
-wait-serial COMPOSITOR_DIFF 0 None
+serial grim /tmp/gles2.png; python3 -c "from PIL import Image, ImageChops; a, b = (Image.open(f).convert('RGB') for f in ('/tmp/pixman.png', '/tmp/gles2.png')); d = ImageChops.difference(a, b); d.paste((0, 0, 0), (1540, 0, 1920, 200)); m = [max(p) for p in d.getdata()]; print('COMPOSITOR_DIFF', sum(1 for v in m if v > 16), 'over 2:', sum(1 for v in m if v > 2), 'max', max(m))"\r
+wait-serial COMPOSITOR_DIFF 0 over
 serial (es2gears_wayland > /tmp/gears2.log 2>&1 &); echo GEARS_$((10))\r
 wait-serial GEARS_10
 wait-pixel 870 615 c11800

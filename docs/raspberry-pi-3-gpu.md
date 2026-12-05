@@ -19,7 +19,7 @@ OpenGL ES applications of Raspberry Pi OS with desktop (labwc), Chromium among t
 | Rendering thread (CT1) | `TILE_RENDERING_MODE_CONFIG`, `CLEAR_COLORS`, tile coordinates (loads happen there, as on the hardware), branches and sub-lists, the semaphore with the binner, `STORE_TILE_BUFFER_GENERAL`/`LOAD_TILE_BUFFER_GENERAL` (colour RGBA8888 or BGR565, Z+stencil, Z, VG mask; raster, T or LT; sample 0 or resolved), `STORE_MS_TILE_BUFFER(_AND_EOF)`, full-resolution loads and stores (the raw per-sample layout Mesa's `txf_ms` lowering reads), clears on store unless disabled |
 | Setup and rasterizer | 12.4 screen positions plus the viewport offset, top-left fill rule at pixel centres (four rotated-grid samples in 4x mode), the clip window, depth offset (factor and units), Zs to 24 bits, 1/Wc for perspective; lines and points as quads with their line and sprite coordinates as the hardware varyings Mesa expects |
 | Fragment shading and the tile buffer (TLB) | four 2x2 quads per program run; the W and Z payload in ra15/rb15; varyings as the varying unit gives them (the shader multiplies by W and adds C from r5); flat shading flags; TLB Z writes with the depth test and Z updates from the configuration bits; stencil setup words (front, back, both, write masks) with all eight ops and functions; colour writes to all samples or sample by sample; colour, coverage and VG-mask loads into r4; the multisample mask; the reverse-facing flag; conditional writes for discards |
-| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals; the add pipe's flags as VC4C's [table measured on a Pi](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/test/opcode_test.h) has them wherever the model's result is the table's (see [flags](#flags)) |
+| QPU | 16 lanes; every add and multiply operation; register files A and B, accumulators r0–r5 (r5 by quad or replicated), the uniform stream and its address register, small immediates and the multiply pipe's vector rotation, 32-bit and per-element load immediates, semaphores, the mutex, branches (relative, absolute, by register; all and any conditions; three delay slots; link), program end with its two delay slots, thread switches (no-ops: each program runs to its end), flags from either pipe, regfile-A pack (16-bit float or integer, 8-bit, saturating) and unpack, multiply-pipe colour pack, r4 unpack; SFU (recip, rsqrt, exp2, log2 into r4); float edge cases as [VC4C](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/src/asm/OpCodes.cpp)'s emulator models them (from its hardware measurements in `OpCodes.h`; some rules, such as which NaN wins when both operands are NaN, are its own choices): a zero operand makes `fmul` +0, NaN and Inf included ("multiplication with zero beats any NaN/Inf considerations"; Mesa's `sqrt` is `rcp(rsq(x))` with Newton steps, so `sqrt(0)` comes out 0); `fmin`, `fmax`, `fminabs` and `fmaxabs`: a positive NaN above +Inf and a negative one below -Inf (not skipped), operands not flushed, two zeros equal (`fmin` returns the first, `fmax` the second), two denormals compared by absolute value; other operations flush denormals; the float adder, the conversions and the 32-bit saturating pack as the hardware gives them (see [float arithmetic](#float-arithmetic): `fadd`, `fsub` and `itof` truncate, a NaN operand of `fadd`, `fsub` or `fmul` counts as an infinity, a zero sum is +0, `ftoi` out of range gives 0, pack 8 saturates by C); every add operation's results and flags and the multiply operations' results as VC4C's [table measured on a Pi](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/test/opcode_test.h) has them (see [flags](#flags)) |
 | TMU | requests by coordinate writes with the configuration words taken from the uniform stream (P0, P1, P2/P3), direct memory reads (S only); RGBA8888, RGBX8888, RGBA4444, RGBA5551, RGB565, luminance, alpha, luminance-alpha, ETC1, S8/S16, RGBA32R; T, LT and raster layouts; mip levels below the base with power-of-two sizes; repeat, clamp, mirror, border (colour from R); nearest, bilinear and the four mipmap filters with the LOD from each quad, bias or explicit LOD; cube maps (face from the major axis, face stride from P2) |
 | VPM | generic reads and writes (32-bit, 16/8-bit laned, horizontal and vertical); for vertex batches the vertex cache DMA loads the attributes one vertex per column and the shaders' outputs are read back from their own rows; VPM DMA loads and stores (32-bit) for user programs |
 | User QPU programs | the queue (16 deep), twelve QPUs in turns, semaphores and the mutex between programs, completion counts |
@@ -35,15 +35,14 @@ multiply pipe's when the add pipe does nothing), not what they mean for each ope
 [`test/opcode_test.h`](https://github.com/doe300/VC4C/blob/60c45367f58ac2dccd1d98c5a234e8a0509aaf8e/test/opcode_test.h) is a table
 of results and flags measured on a Pi for every add operation, all pairs of 15 operands (±0, a
 NaN of each sign, denormals, ±1, 2 and large values). The model (`qpu::add_flags_float` and
-`qpu::add_carry`, the JIT the same) gives the table's flags for every entry whose result it gives
-too, and for the entries where `fadd`, `fsub` and `itof` differ only by rounding or by -0 for the
-hardware's +0; not where the results differ more (`fadd`/`fsub` with a NaN operand, `ftoi` out
-of range: see [Not modelled](#not-modelled-or-not-verified-yet)). `vc4-3d/src/tests/flags.rs`
+`qpu::add_carry`, the JIT the same) gives the table's results and flags for every entry (since the
+float adder and the conversions follow the hardware: [float arithmetic](#float-arithmetic)), and
+the multiply pipe's results (its flags in the table came from the add pipe). `vc4-3d/src/tests/flags.rs`
 checks that with the JIT and without, from the table copied into `vc4-3d/src/tests/vc4c_hw.rs`
 (`tools/vc4c-opcode-table.py`; VC4C's MIT notice is in that file):
 
 - `fadd`, `fsub`, `itof`: from the result as a float: Z for zero, N below zero, C above zero
-  (measured). The hardware gives +0 where these give -0, so Z for -0 matches it too.
+  (measured; a NaN operand's infinity sets C or N).
 - Every other add operation: Z when all 32 bits are zero, N from bit 31 (measured: `fmin` of -0
   and -0 sets N, not Z). A `fmin`/`fmax` result can be a denormal, which sets neither Z nor N.
 - C: add carry and subtract borrow; shifts, the last bit shifted out (`shl` bit 32); integer
@@ -68,8 +67,59 @@ and `fadd 0, x` into an `fmov` that keeps its `sf` (`replace_with_mov`), which i
 `fmax x, x` (`vc4_qpu_emit.c`; the 8- and 16-bit float unpacks are `fmov`s too). So every compare
 of a float with a constant 0.0 now sets its flags by `fmax`'s bit rule: `x < 0.0` is true for
 x = -0 and -NaN, `x == 0.0` false for -0 and for a denormal, `sign(min(-0.0, 0.0))` is -1. That
-is what the table measured (`fmax(-0, -0)` gives -0 with N, not Z). The model makes -0 in more
-places than the hardware (`fadd`/`fsub` of zeros, see below), which such a compare now sees.
+is what the table measured (`fmax(-0, -0)` gives -0 with N, not Z). `fadd` and `fsub` make no
+-0 of zeros (-0 + -0 is +0, measured), so such a compare sees a -0 only where the program made
+one otherwise (a negation, `fmul` of a negative number and a tiny one, a negative sum below
+FLT_MIN).
+
+### Float arithmetic
+
+The reference guide says nothing of rounding, NaNs or signed zeros. VC4C's table (above) settles
+these rules; each holds for every entry of the table, with the JIT and without
+(`flags_match_the_hardware_table`, `sat32_matches_the_hardware_table`,
+`mul_pipe_matches_the_hardware_table`), and VC4C's emulator (`src/asm/OpCodes.cpp`,
+`FlushDenormsAndRoundToZero`, `packLiteral`) models the same:
+
+- `fadd` and `fsub` truncate: the exact sum of the operands (denormals taken as zeros) is cut to
+  24 bits toward zero. 1 + -2^-95 is 0x3f7fffff, 2 + -2^-95 0x3fffffff; all 44 inexact sums of
+  the table are the truncated ones, 22 of them one step nearer zero than IEEE's. The
+  model takes IEEE's sum and its exact rounding error (Knuth's TwoSum: five more additions) and
+  steps back one unit where the sum rounded away from zero.
+- A NaN operand counts as an infinity of its sign: NaN + 1 = +Inf, -NaN + 1 = -Inf, NaN + -NaN
+  = -Inf and -NaN + NaN = +Inf (the second operand's NaN when both are), 1 - NaN = -Inf (`fsub`
+  flips the second operand's sign, its NaN's too).
+- A zero sum is +0: -0 + -0 and -0 - 0 give +0, where IEEE gives -0.
+- `itof` truncates: 0x7fffffff gives 0x4effffff (2^31 - 128), IEEE 0x4f000000.
+- `ftoi` (toward zero, as before) gives 0 out of range: NaN, -NaN, 1.6e29 and -1.6e29 give 0
+  (measured), so do every |x| of 2^31 and more and the infinities (VC4C's emulator); ±FLT_MAX gives
+  0x80000000 (VC4C's emulator and its conversion tests: "somehow FLT_MIN and FLT_MAX are converted
+  to INT_MIN").
+- `fmul`: a NaN operand counts as an infinity too, the product's sign: NaN x 1 = +Inf,
+  NaN x -NaN = -Inf; a zero or denormal operand still makes +0 (measured, NaN x 0 included). The
+  table's products are exact or overflow (to an infinity, as rounding to nearest gives), so its
+  rounding is not known: the model rounds to nearest.
+- The regfile-A 32-bit saturating pack (pack 8) saturates a signed overflow of `add` or `sub` by
+  C, as the reference guide words it ("saturate (signed) 32-bit number (given overflow/carry
+  flags)"): 0x80000000 if C is set, 0x7fffffff if not. For `add` that is the clamp of the exact
+  sum; for `sub`, whose C is its borrow, the other end: 0x80000000 - 1 gives 0x7fffffff,
+  0 - 0x80000000 gives 0x80000000 (all 72 overflows of the table's `add` and `sub` pairs).
+
+Not in the table, and so left as they were (`fadd_fsub_edges_truncate`, `itof_ftoi_edges` and
+`fmul_nan_edges` check them with edge values and 20000 random pairs, against references computed
+another way): an `fadd` overflow gives an infinity where rounding to nearest does (truncation as
+IEEE defines it would give FLT_MAX; the hardware's `fmul` overflows to infinity); Inf + -Inf is
+IEEE's NaN (VC4C's emulator too; if the hardware takes Inf as it takes NaN it would give the
+second operand's infinity); a negative sum below FLT_MIN is flushed to -0 (VC4C's emulator gives
++0); `ftoi` of -2^31 gives 0x80000000 (VC4C's emulator gives 0, its conversion tests
+0x80000000) and of numbers near FLT_MAX 0.
+
+What it changes in rendering: these are one-unit changes in the last place, so they show at
+edges and thresholds. Against the previous model, frame by frame through `vc4-replay` of glmark2's
+scenes (1 s of each at 1920x1080, captured in the guest): build 0.0005% of the pixels differ
+(by at most 3), texture 0.003% (1), shading 0.001% (5), bump 0.0003% (3), effect2d 0.18% (1),
+desktop 0.04% (2), jellyfish 0.017% (11 pixels by more than 12), shadow 0.0002% (2 by more than
+12), refract 0.03% (31 by more than 12), terrain 3.2% (mostly by 1; 392 pixels by more than 12, at
+most 164). The GLES 2 scenes against llvmpipe: see [results](#results-in-the-guest).
 
 ## Jobs, time and threads
 
@@ -207,9 +257,12 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 (`v3d_on_the_bus`, `v3d_power_domain_off_resets_it`):
 
 - QPU: every add and multiply operation against Rust references, flags and all conditions
-  (integer carry and borrow, float sign), every add operation's results and flags against VC4C's
-  table measured on a Pi and the min/max and shift flags against VC4C's emulator, with the JIT
-  and without ([flags](#flags)), packs and unpacks (16-bit float and integer halves,
+  (integer carry and borrow, float sign), every add operation's results and flags, the 32-bit
+  saturating pack's results and the multiply operations' results against VC4C's table measured
+  on a Pi and the min/max and shift flags against VC4C's emulator, with the JIT and without
+  ([flags](#flags)); `fadd`, `fsub`, `itof`, `ftoi` and `fmul` beyond the table, edge values and
+  random ones against references computed another way ([float arithmetic](#float-arithmetic)),
+  packs and unpacks (16-bit float and integer halves,
   bytes, saturation, colour packs), small immediates and rotations, load immediates, the uniform
   stream and its reset, the SFU, r5 replication, branches (delay slots, link, all/any), program end,
   the TMU (direct reads and a texture, a bounded result FIFO), VPM generic access, two user programs that hand data over
@@ -247,6 +300,8 @@ thread counts: one thread shades a few vertices ahead to fill its batches).
 - `SBC_VC4_DUMP=dir`: each finished frame as a PPM.
 - `SBC_VC4_THREADS=N`: host threads for a job's tiles and vertices (default: cores − 2, at most 16).
 - `SBC_VC4_QPU_FAST=0`: every QPU instruction on the general interpreter path.
+- `SBC_VC4_IEEE_ADD=1`: `fadd`, `fsub` and `itof` round to nearest instead of truncating
+  ([cost](#what-the-hardwares-float-rules-cost)).
 - `SBC_VC4_JIT=0`: the QPUs interpreted (no JIT); `SBC_VC4_JIT_DUMP=1`: each block the JIT
   compiles, its instructions and the size of its IR and code.
 - `SBC_VC4_CAPTURE=dir`: every job with the RAM pages it touches (as they were before it ran) in
@@ -339,6 +394,82 @@ identical):
 | refract | 1155 ms | 798 ms | 1.45x |
 | terrain | 6494 ms | 5068 ms | 1.28x |
 
+### What the hardware's float rules cost
+
+The truncating `fadd`/`fsub` ([float arithmetic](#float-arithmetic)) is IEEE's sum, its exact
+error (five more additions) and a step back, then the NaN operands: about 20 IR operations
+where IEEE's sum took 4. Phong's fragment shader (92 instructions) went from 623 IR nodes and
+4.6 KB of AArch64 code to 1479 and 8.7 KB. The glmark2 replays above (captured again; `vc4-replay`
+of the build before against this one, two pairs alternating, the mean of each; host load 8–11):
+
+| Scene | 1 thread, before | after | | 16 threads, before | after | |
+|---|---|---|---|---|---|---|
+| build | 857 ms | 900 ms | +5% | 262 ms | 249 ms | −5% |
+| texture (linear) | 826 ms | 830 ms | 0% | 104 ms | 109 ms | +5% |
+| shading (phong) | 981 ms | 1356 ms | +38% | 218 ms | 244 ms | +12% |
+| bump (high-poly) | 1220 ms | 1489 ms | +22% | 395 ms | 412 ms | +4% |
+| effect2d (3×3 kernel) | 6922 ms | 6459 ms | (−7%: noise) | 446 ms | 451 ms | +1% |
+| desktop (shadow) | 3107 ms | 3043 ms | −2% | 333 ms | 341 ms | +2% |
+| jellyfish | 3946 ms | 4270 ms | +8% | 422 ms | 450 ms | +7% |
+| shadow | 868 ms | 942 ms | +9% | 186 ms | 188 ms | +1% |
+| refract | 2175 ms | 2470 ms | +14% | 398 ms | 425 ms | +7% |
+| terrain | 8446 ms | 8870 ms | +5% | 688 ms | 726 ms | +6% |
+
+The 1080p benchmark frame: 34.7 ms before, 36.6 ms after (16 threads). In the browser build
+(Node, `tools/wasm-vc4-replay.mjs`) phong's JIT replay went from 1257 ms to 1464–1776 ms and
+jellyfish's from 4934 ms to 5157–5238 ms. A native round-toward-zero add would need FPCR's
+rounding mode switched around it on AArch64 (WebAssembly has none): measured on the same Mac a
+switch costs about 8 ns, against about 1.5 ns for the four additions, so the composed add is
+the cheaper way.
+
+**`SBC_VC4_IEEE_ADD=1`** trades the last bit for that time: `fadd`, `fsub` and `itof` round to
+nearest (IEEE) instead of truncating, in the interpreter and the JIT; every other rule stays the
+hardware's (a NaN operand an infinity, zero sums +0, `ftoi` out of range 0, `fmul`'s NaN rule,
+pack 8 saturating by C). It is read from the environment once; a QPU takes the mode when a program
+starts and the JIT keeps the blocks of the two modes apart (keyed by the mode). The browser build
+has no environment: it exports `sbc_vc4_ieee_add(on)` (`tools/wasm-vc4-replay.mjs` calls it under
+`SBC_VC4_IEEE_ADD=1`), which the pages do not call yet. On the captures above, one thread, two
+pairs (host load 12–14; the times are higher than in the table, the ratios are what counts):
+
+| Scene | main (IEEE, no NaN rules) | hardware rules (default) | `SBC_VC4_IEEE_ADD=1` |
+|---|---|---|---|
+| shading (phong) | 1693, 1699 ms | 2362, 2279 ms (+37%) | 1930, 2057 ms (+18%) |
+| bump (high-poly) | 2098, 2126 ms | 2634, 2622 ms (+24%) | 2350, 2367 ms (+12%) |
+
+What stays is the NaN rules' cost, which the switch keeps. With the switch the GLES 2 scenes'
+frames and the GLES2 compositor's (the desktop capture) are the same as before the hardware rules,
+pixel for pixel.
+
+**Fewer NaN rules.** The lowering (`jit.rs`, `Lower::known`) keeps, for each IR value and each
+register through the block's writes, whether it can be a NaN (and whether it can be an
+infinity), and leaves the NaN rule out for an operand that cannot: an `fmul` result (never a NaN
+under these rules), an `itof` result, a constant, small immediate or load immediate that is no
+NaN (the per-element signed ones are not: -1 is 0xffffffff), a move of such a value (`or x, x`,
+`fmax x, x`, `v8min x, x`), and an `fadd`/`fsub` of two values that are no NaN, one of them
+finite. Everything else is unknown: what a block reads from registers it did not write,
+uniforms, varyings, the TMU's and the SFU's results, tile-buffer loads, any unpack or pack; a
+conditional write keeps only what both values have in common. `fold` already makes each value's
+NaN test once per block; the test is now one float compare (`x == x`), made on the operand as
+read (also for `fsub`, which flips the sign after), a square's infinity is +Inf, and `x + x`
+tests x once. `jit_known_not_nan_does_not_overclaim` checks a register known clean and then
+loaded with a NaN uniform, a conditional NaN write and the per-element -1 (the random program
+check found that one). Phong's fragment shader: 623 IR nodes on main; with the hardware's rules
+1479 before this, 1315 with the analysis, 1229 with the shared tests, 1210 with the one-compare
+test (931 with the switch, 1200 before). What remains is the truncation itself (about 10 IR
+operations on each `fadd`/`fsub`: TwoSum, the step back, the +0) and the NaN rules on operands
+that come from varyings, uniforms or the SFU (34 of phong's 60 `fmul` keep theirs). One thread,
+two pairs (host load 7–9), the means:
+
+| Scene | main | hardware rules, before | after | `SBC_VC4_IEEE_ADD=1`, after |
+|---|---|---|---|---|
+| shading (phong) | 955 ms | 1337 ms (+40%) | 1251 ms (+31%) | 1079 ms (+13%) |
+| bump (high-poly) | 1180 ms | 1429 ms (+21%) | 1379 ms (+17%) | 1263 ms (+7%) |
+| refract | 1808 ms | 2143 ms (+19%) | 2065 ms (+14%) | 1929 ms (+7%) |
+| terrain | 5950 ms | 6342 ms (+7%) | 6307 ms (+6%) | 6013 ms (+1%) |
+
+The frames are the same as before the analysis, with the JIT and without, and with the switch
+the same as main's (every capture above, pixel for pixel).
+
 ## Results in the guest
 
 Raspberry Pi OS Lite (trixie, kernel 6.18.50, Mesa 26.2.6) with Mesa, kmscube, glmark2 and gcc
@@ -366,6 +497,10 @@ the source goes in over the serial console, it is built with gcc in the guest):
 | tex_linear_mip | pass (0.12% of pixels, max 17: filtering at level transitions) |
 | many_tris | differs (22% of pixels): 20000 sub-pixel triangles; the image matches a model of the hardware's 12.4 snapping to 3 of 16384 pixels, llvmpipe snaps to 1/256 pixel |
 | derivatives_math | not run: Mesa's vc4 does not offer `GL_OES_standard_derivatives` |
+
+With the truncating `fadd` ([float arithmetic](#float-arithmetic)) the same: of the 32 frames two
+change, by one level (fbo_texture 1 pixel; loop_fragdepth 71 pixels, its mean difference from
+llvmpipe 0.252 before, 0.251 after); the table above holds as it is.
 
 The guest runs found three model bugs, all fixed with unit tests: the configuration's "clockwise"
 bit means clockwise with y up (kmscube showed the cube's back faces), a conditional instruction sets
@@ -408,9 +543,16 @@ scans the composed frame out. On that desktop the script checks:
 - Chromium 154 with its defaults on Pi OS (GPU rasterization and compositing on vc4; its GPU
   process holds `renderD128`): the window, its light-blue tab strip (`d3e3fd`) and the page;
 - labwc restarted with its GLES2 renderer (`WLR_RENDERER=gles2` in
-  `~/.config/labwc/environment`, what the Pi 4 runs): the desktop composed on the V3D is the same,
-  pixel for pixel, as the software compositor's (both read back with `grim`, the notifications'
-  corner left out), and es2gears draws in it;
+  `~/.config/labwc/environment`, what the Pi 4 runs): the desktop composed on the V3D is the
+  software compositor's (both read back with `grim`, the notifications' corner left out) with no
+  pixel off by more than 16, and es2gears draws in it. With IEEE rounding the two were the same
+  pixel for pixel; with the hardware's truncating `fadd` 1712 pixels are off by 3 to 13, along
+  the wallpaper's and the icons' sharp edges. Only the vertex shaders' `fadd` makes that
+  (switching the rule off for them alone gives the old frames): a position whose IEEE sum
+  rounds up onto a 12.4 screen position is truncated just below it and `ftoi` snaps it 1/16
+  pixel lower, so the textured quad and its bilinear samples move by 1/16 texel (at most 1/16
+  of two neighbouring texels' difference, 16). Whether a real Pi 3 composes it so is not known:
+  Pi OS composes in software there;
 - no vc4 or V3D errors in the kernel log.
 
 Chromium found a QPU bug: its tab strip was black. Skia clips the strip with an analytic rounded
@@ -484,25 +626,12 @@ after. The rest is the CPU JIT's code and its dispatch.
   are there at once: correct programs do not notice).
 - VPM DMA in 16- and 8-bit modes; VG shader state; the alpha-mask and VG-mask paths are minimal.
 - Performance counters read 0.
-- Float edge cases beyond those above: `fadd`/`fsub`/`fmul` with Inf or NaN operands follow IEEE
-  (VC4C measured the hardware treating NaN as Inf there: NaN + NaN = Inf); the SFU's results for
-  0 and negative inputs are IEEE's (1/0 = Inf, rsqrt of a negative number NaN).
-- Rounding and signed zeros, from VC4C's measured table: `fadd`, `fsub` and `itof` round to
-  nearest where the hardware truncates (1 + -2^-95 is 0x3f7fffff there); `fadd` and `fsub` give
-  -0 for -0 + -0 and -0 - 0 where the hardware gives +0 (and flush a negative denormal result
-  to -0, VC4C's emulator to +0); `ftoi` saturates out of range, the hardware gives 0 (or
-  INT_MIN). For the rounding and -0 cases the instruction's own flags are the hardware's (the
-  float rule gives -0 the flags of +0), but a -0 that a later `fmax`/`fmov` passes on (Mesa's
-  compare with 0.0, see [flags](#flags)) sets N there, where the hardware's +0 sets Z. With a NaN
-  operand of `fadd`/`fsub` the flags differ too (the hardware's ±Inf sets C or N, our NaN
-  none), and for `ftoi` out of range (the hardware's 0 sets Z; our INT_MAX none, INT_MIN N).
-  `vc4-3d/src/tests/flags.rs` counts all of these.
-- The regfile-A 32-bit saturating pack (pack 8) after `sub`: VC4C's table (its saturated
-  column) has the hardware saturate every signed overflow of a subtraction to the other end
-  (0x80000000 - 1 gives 0x7fffffff, 0 - 0x80000000 gives 0x80000000), where the model clamps
-  the exact difference; 38 of the table's 225 `sub` pairs differ. After `add` the model gives
-  the table's results. `sat32_matches_the_hardware_table` in `vc4-3d/src/tests/flags.rs` counts
-  them, with the JIT and without.
+- Float rules no measurement reaches ([float arithmetic](#float-arithmetic) has them): an
+  `fadd`/`fsub` overflow (an infinity where rounding to nearest gives one; IEEE truncation would
+  give FLT_MAX), Inf + -Inf (IEEE's NaN), the sign of a negative sum below FLT_MIN (-0; VC4C's
+  emulator +0), `ftoi` of -2^31 (0x80000000; VC4C's emulator 0) and near FLT_MAX; how `fmul`
+  rounds an inexact product (to nearest here: the table's products are exact or overflow); the
+  SFU's results for 0 and negative inputs are IEEE's (1/0 = Inf, rsqrt of a negative number NaN).
 - The multiply pipe's flags (`sf` with the add pipe idle) are not verified: VC4C's table took
   them from the add pipe. `fmul` sets them from the result as a float (C above zero) and `mul24`
   and the 8-bit operations Z and N from the bits with C clear; VC4C's emulator has C never set

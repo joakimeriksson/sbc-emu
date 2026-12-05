@@ -248,6 +248,7 @@ pub fn fo(x: f32) -> u32 { let u = x.to_bits(); if u & 0x7f80_0000 == 0 { u & 0x
 pub fn fkey(u: u32) -> i32 { (u ^ ((u as i32 >> 31) as u32 & 0x7fff_ffff)) as i32 }
 
 const ABS: u32 = 0x7fff_ffff;
+const SIGN: u32 = 0x8000_0000;
 #[inline(always)]
 fn is_nan(u: u32) -> bool { u & ABS > 0x7f80_0000 }
 /// Zero or denormal.
@@ -343,27 +344,178 @@ pub fn fminmax_carry(a: u32, b: u32) -> bool {
 
 /// The float multiply: a zero (or denormal, flushed) operand gives +0, whatever the other is, so
 /// 0 x Inf is 0, not NaN (VC4C's emulator, `OpCodes.cpp`: "multiplication with zero beats any
-/// NaN/Inf considerations"). Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a
-/// Newton-Raphson step that multiplies the SFU's infinity for 0 by 0: with IEEE's NaN there,
-/// `length()` of a zero vector came out NaN and Skia's analytic rounded-rect coverage 0 inside
-/// the shape (Chromium's tab strip black on the desktop); the hardware draws it. Other products
-/// are IEEE's with denormal results flushed to a zero of their sign (-1e-30 x 1e-30 is -0).
+/// NaN/Inf considerations"; its table measured on a Pi has `fmul` of a NaN and a zero or
+/// denormal +0). Mesa's `sqrt(x)` is `rcp(rsq(x))`, each refined with a Newton-Raphson step that
+/// multiplies the SFU's infinity for 0 by 0: with IEEE's NaN there, `length()` of a zero vector
+/// came out NaN and Skia's analytic rounded-rect coverage 0 inside the shape (Chromium's tab
+/// strip black on the desktop); the hardware draws it. A NaN operand (the other not zero) gives
+/// an infinity, negative if the operands' signs differ (the table: NaN x 1 = +Inf, NaN x -1 =
+/// -Inf, NaN x -NaN = -Inf). Other products are IEEE's (rounded to nearest: the table's products
+/// are exact or overflow, to infinity) with denormal results flushed to a zero of their sign
+/// (-1e-30 x 1e-30 is -0).
 #[inline(always)]
 pub fn fmul(a: u32, b: u32) -> u32 {
     let (x, y) = (ff(a), ff(b));
-    if x == 0.0 || y == 0.0 { 0 } else { fo(x * y) }
+    if x == 0.0 || y == 0.0 {
+        0
+    } else if is_nan(a) || is_nan(b) {
+        (a ^ b) & SIGN | 0x7f80_0000
+    } else {
+        fo(x * y)
+    }
+}
+
+// `fadd`, `fsub`, `itof` and `ftoi` as VC4C's table measured on a Pi has them
+// (`test/opcode_test.h`: every pair of 15 operands, `tests/flags.rs` checks all of them) and its
+// emulator models them (`src/asm/OpCodes.cpp`, `FlushDenormsAndRoundToZero`): the float adder
+// truncates. The table settles each rule below; what it does not reach is said where it is.
+
+/// The hardware's `fadd` (`fsub` is [`fsub`]):
+/// - a NaN operand gives an infinity with the NaN's sign, the second operand's if both are NaNs
+///   (measured: NaN + -NaN = -Inf, -NaN + NaN = +Inf, NaN + 1 = +Inf; the hardware takes a NaN
+///   for an infinity of its sign). Inf + -Inf is not in the table (no infinities among its
+///   operands): IEEE's NaN, as VC4C's emulator has it;
+/// - denormal operands are zeros (measured);
+/// - the exact sum is truncated toward zero to 24 bits: 1 + -2^-95 is 0x3f7fffff, 2 + -2^-95
+///   0x3fffffff, -1 - -2^-95 0xbf7fffff (measured: all 44 inexact sums of the table are the
+///   truncated ones, 22 of them one step nearer zero than IEEE's). Overflow is not in the
+///   table: it gives an infinity where rounding to nearest does (truncation as IEEE defines it
+///   would give FLT_MAX);
+/// - a zero sum is +0: -0 + -0 and -0 - 0 are +0 (measured; IEEE gives -0). A negative sum
+///   below FLT_MIN (a denormal, flushed) stays a -0: not in the table (its operands make no
+///   such sum), VC4C's emulator flushes it to +0.
+#[inline(always)]
+pub fn fadd(a: u32, b: u32) -> u32 {
+    let (x, y) = (ff(a), ff(b));
+    let s = x + y;
+    // the rounding error of s, exactly (Knuth's TwoSum; NaN when s is infinite)
+    let bb = s - x;
+    let e = (x - (s - bb)) + (y - bb);
+    // rounded away from zero (an error of the other sign): one step back toward it; then a -0
+    // (of -0 + -0) to +0
+    let away = f32::from_bits(e.to_bits() ^ s.to_bits() & SIGN) < 0.0;
+    let r = fo(f32::from_bits(s.to_bits().wrapping_sub(away as u32)) + 0.0);
+    let r = if is_nan(a) { a & 0xff80_0000 } else { r };
+    if is_nan(b) { b & 0xff80_0000 } else { r }
+}
+
+/// `SBC_VC4_IEEE_ADD=1`: `fadd`, `fsub` and `itof` round to nearest (IEEE) instead of truncating
+/// as the hardware does, for speed (the truncating add costs the QPU JIT about 20 IR operations
+/// where IEEE's sum takes 4); every other rule stays the hardware's (a NaN operand an infinity,
+/// a zero sum +0, `ftoi` out of range 0, `fmul`'s NaN rule, pack 8). Read from the environment
+/// once; [`set_ieee_add`] changes it (tests, the browser build). A QPU takes the mode when a
+/// program starts ([`Qpu::start`]); the JIT keeps the blocks of the two modes apart.
+pub fn ieee_add() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(test)]
+    if let Some(on) = IEEE_ADD_TEST.with(|c| c.get()) {
+        return on;
+    }
+    match IEEE_ADD.load(Relaxed) {
+        0 => {
+            let on = std::env::var("SBC_VC4_IEEE_ADD").is_ok_and(|v| !v.is_empty() && v != "0");
+            IEEE_ADD.store(1 + on as u8, Relaxed);
+            on
+        }
+        m => m == 2,
+    }
+}
+
+/// Sets the mode of [`ieee_add`] (for the programs started from now on).
+pub fn set_ieee_add(on: bool) {
+    IEEE_ADD.store(1 + on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The mode for QPUs started on this thread (a test's own, so tests in parallel keep theirs).
+    pub(crate) static IEEE_ADD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 0: not read yet, 1: the hardware's truncation, 2: IEEE rounding.
+static IEEE_ADD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`fadd`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`): the hardware's other rules kept.
+#[inline(always)]
+pub fn fadd_ieee(a: u32, b: u32) -> u32 {
+    let r = fo(ff(a) + ff(b) + 0.0);
+    let r = if is_nan(a) { a & 0xff80_0000 } else { r };
+    if is_nan(b) { b & 0xff80_0000 } else { r }
+}
+
+/// [`fsub`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+#[inline(always)]
+pub fn fsub_ieee(a: u32, b: u32) -> u32 { fadd_ieee(a, b ^ SIGN) }
+
+/// [`itof`] rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+#[inline(always)]
+pub fn itof_ieee(a: u32) -> u32 { (a as i32 as f32).to_bits() }
+
+/// The hardware's `fsub`: [`fadd`] with the second operand's sign flipped, its NaN too (measured:
+/// 1 - NaN = -Inf, 1 - -NaN = +Inf, NaN - NaN = -Inf).
+#[inline(always)]
+pub fn fsub(a: u32, b: u32) -> u32 { fadd(a, b ^ SIGN) }
+
+/// The hardware's `itof`: truncated toward zero (measured: 0x7fffffff gives 0x4effffff, IEEE's
+/// rounding 0x4f000000).
+#[inline(always)]
+pub fn itof(a: u32) -> u32 {
+    let m = (a as i32).unsigned_abs();
+    // the bits below the 24 a float keeps dropped first: then the conversion is exact
+    let k = 8u32.saturating_sub(m.leading_zeros());
+    ((m >> k << k) as f32).to_bits() | a & SIGN
+}
+
+/// The hardware's `ftoi`: toward zero; out of range (|x| of 2^31 and more), a NaN or an infinity
+/// gives 0 (measured: NaN, -NaN, 1.6e29 and -1.6e29 give 0); ±FLT_MAX gives 0x80000000 (not in
+/// the table: VC4C's emulator and its conversion tests, "somehow FLT_MIN and FLT_MAX are
+/// converted to INT_MIN", as they found it on a Pi). -2^31 gives 0x80000000: not in the table,
+/// and VC4C's emulator (0) and its conversion tests (INT_MIN) disagree; kept as before.
+#[inline(always)]
+pub fn ftoi(a: u32) -> u32 {
+    let m = a & ABS;
+    if m == 0x7f7f_ffff || a == 0xcf00_0000 {
+        0x8000_0000
+    } else if m >= 0x4f00_0000 {
+        0
+    } else {
+        ff(a) as i32 as u32
+    }
+}
+
+/// The regfile-A 32-bit saturating pack (pack 8) of an add-pipe result `r` of `a` and `b`: a
+/// signed overflow of `add` or `sub` gives 0x80000000 if the operation sets C ([`add_carry`]) and
+/// 0x7fffffff if not; anything else is `r`. The reference guide: "saturate (signed) 32-bit
+/// number (given overflow/carry flags)"; VC4C's table (its `resultSaturated`, all 72 overflows of
+/// its `add` and `sub` pairs) and emulator (`packLiteral`) the same. For `add` that is the clamp
+/// of the exact sum; `sub`'s C is its borrow, so its overflow goes to the other end:
+/// 0x80000000 - 1 gives 0x7fffffff, 0 - 0x80000000 gives 0x80000000.
+#[inline]
+pub fn sat32(o: u8, a: u32, b: u32, r: u32) -> u32 {
+    let over = match o {
+        op::ADD => (a as i32).overflowing_add(b as i32).1,
+        op::SUB => (a as i32).overflowing_sub(b as i32).1,
+        _ => false,
+    };
+    if !over {
+        r
+    } else if add_carry(o, a, b) {
+        0x8000_0000
+    } else {
+        0x7fff_ffff
+    }
 }
 
 pub fn add_op(o: u8, a: u32, b: u32) -> u32 {
     match o {
-        op::FADD => fo(ff(a) + ff(b)),
-        op::FSUB => fo(ff(a) - ff(b)),
+        op::FADD => fadd(a, b),
+        op::FSUB => fsub(a, b),
         op::FMIN => fmin(a, b),
         op::FMAX => fmax(a, b),
         op::FMINABS => fminabs(a, b),
         op::FMAXABS => fmaxabs(a, b),
-        op::FTOI => ff(a) as i32 as u32,
-        op::ITOF => fo(a as i32 as f32),
+        op::FTOI => ftoi(a),
+        op::ITOF => itof(a),
         op::ADD => a.wrapping_add(b),
         op::SUB => a.wrapping_sub(b),
         op::SHR => a >> (b & 31),
@@ -400,8 +552,8 @@ pub fn mul_op(o: u8, a: u32, b: u32) -> u32 {
 pub fn add_vec(o: u8, a: &V, b: &V) -> V {
     macro_rules! each { ($f:expr) => {{ let f = $f; let mut r = ZERO; for l in 0..16 { r[l] = f(a[l], b[l]); } r }} }
     match o {
-        op::FADD => each!(|x: u32, y: u32| fo(ff(x) + ff(y))),
-        op::FSUB => each!(|x: u32, y: u32| fo(ff(x) - ff(y))),
+        op::FADD => each!(fadd),
+        op::FSUB => each!(fsub),
         op::ADD => each!(|x: u32, y: u32| x.wrapping_add(y)),
         op::SUB => each!(|x: u32, y: u32| x.wrapping_sub(y)),
         op::AND => each!(|x: u32, y: u32| x & y),
@@ -413,6 +565,16 @@ pub fn add_vec(o: u8, a: &V, b: &V) -> V {
         op::MIN => each!(|x: u32, y: u32| (x as i32).min(y as i32) as u32),
         op::MAX => each!(|x: u32, y: u32| (x as i32).max(y as i32) as u32),
         _ => each!(|x, y| add_op(o, x, y)),
+    }
+}
+
+/// [`add_vec`] with `fadd`, `fsub` and `itof` rounding to nearest (`SBC_VC4_IEEE_ADD=1`).
+pub fn add_vec_ieee(o: u8, a: &V, b: &V) -> V {
+    match o {
+        op::FADD => std::array::from_fn(|l| fadd_ieee(a[l], b[l])),
+        op::FSUB => std::array::from_fn(|l| fsub_ieee(a[l], b[l])),
+        op::ITOF => std::array::from_fn(|l| itof_ieee(a[l])),
+        _ => add_vec(o, a, b),
     }
 }
 
@@ -459,13 +621,13 @@ pub fn unorm8(u: u32) -> u32 {
     (x * 255.0 + 0.5) as u32
 }
 
-/// Regfile-A pack (PM=0) of `v` into `old`; `wide` is the exact result of an integer add/sub
-/// (for the 32-bit saturating mode).
-pub fn pack_a(mode: u8, old: u32, v: u32, float_out: bool, wide: i64) -> u32 {
+/// Regfile-A pack (PM=0) of `v` into `old`; `v32` is `v` through the 32-bit saturating mode
+/// ([`sat32`]).
+pub fn pack_a(mode: u8, old: u32, v: u32, float_out: bool, v32: u32) -> u32 {
     let sat = mode >= 8;
     match mode {
         0 => v,
-        8 => wide.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32,
+        8 => v32,
         1 | 2 | 9 | 10 => {
             let h = if float_out { f32_to_f16(ff(v)) as u32 }
                     else if sat { (v as i32).clamp(-32768, 32767) as u32 & 0xffff } else { v & 0xffff };
@@ -676,6 +838,8 @@ pub struct Qpu {
     pub vdw: u32,
     pub vdw_stride: u32,
     pub insns: u64,
+    /// `fadd`, `fsub` and `itof` round to nearest ([`ieee_add`], taken when a program starts)
+    pub(crate) ieee_add: bool,
 }
 
 impl Default for Qpu { fn default() -> Self { Qpu::new() } }
@@ -683,7 +847,7 @@ impl Default for Qpu { fn default() -> Self { Qpu::new() } }
 impl Qpu {
     pub fn new() -> Qpu {
         Qpu { ra: [ZERO; 32], rb: [ZERO; 32], acc: [ZERO; 6], z: 0, n: 0, c: 0, pc: 0, unif: 0, num: 0, end: 0, br: None,
-              tmu: Default::default(), vrd: Default::default(), vwr: Default::default(), vdr: 0, vdr_pitch: 0, vdw: 0, vdw_stride: 0, insns: 0 }
+              tmu: Default::default(), vrd: Default::default(), vwr: Default::default(), vdr: 0, vdr_pitch: 0, vdw: 0, vdw_stride: 0, insns: 0, ieee_add: ieee_add() }
     }
 
     /// Start a program at `pc` with uniforms at `unif` (registers keep whatever the caller set).
@@ -692,6 +856,7 @@ impl Qpu {
         self.unif = unif;
         self.end = 0;
         self.br = None;
+        self.ieee_add = ieee_add();
         for t in self.tmu.iter_mut() { *t = Tmu::default(); }
     }
 
@@ -1015,7 +1180,7 @@ impl Qpu {
 
     /// Write an ALU (or load-immediate) result: packing, then the destination.
     #[allow(clippy::too_many_arguments)]
-    fn write_result(&mut self, w: u8, file_a: bool, v: &V, mask: u16, i: &Inst, float_out: bool, is_add: bool, wide: Option<&[i64; 16]>, mem: &mut Mem, env: &mut dyn Env) {
+    fn write_result(&mut self, w: u8, file_a: bool, v: &V, mask: u16, i: &Inst, float_out: bool, is_add: bool, sat: Option<&V>, mem: &mut Mem, env: &mut dyn Env) {
         if w == waddr::NOP || mask == 0 { return; }
         if i.pm {
             if !is_add && i.pack != 0 {
@@ -1025,7 +1190,7 @@ impl Qpu {
             }
         } else if i.pack != 0 && file_a && w < 32 {
             let old = self.ra[w as usize];
-            let p: V = std::array::from_fn(|l| pack_a(i.pack, old[l], v[l], float_out, wide.map_or(v[l] as i32 as i64, |w| w[l])));
+            let p: V = std::array::from_fn(|l| pack_a(i.pack, old[l], v[l], float_out, sat.map_or(v[l], |s| s[l])));
             return self.write(w, file_a, &p, mask, mem, env);
         }
         self.write(w, file_a, v, mask, mem, env)
@@ -1053,21 +1218,15 @@ impl Qpu {
                 std::array::from_fn(|l| unpack(i.unpack, raw[l], float_in))
             } else { raw }
         };
-        let sat32 = !i.pm && i.pack == 8;
+        let pack8 = !i.pm && i.pack == 8;
         let add_res = if i.op_add != op::A_NOP {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
-            let r = add_vec(i.op_add, &a, &b);
+            let r = if self.ieee_add { add_vec_ieee(i.op_add, &a, &b) } else { add_vec(i.op_add, &a, &b) };
             let carry: Option<V> = if !i.sf || add_flags_float(i.op_add) { None } else {
                 Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
             };
-            let wide: Option<[i64; 16]> = if !sat32 { None } else {
-                Some(match i.op_add {
-                    op::ADD => std::array::from_fn(|l| a[l] as i32 as i64 + b[l] as i32 as i64),
-                    op::SUB => std::array::from_fn(|l| a[l] as i32 as i64 - b[l] as i32 as i64),
-                    _ => std::array::from_fn(|l| r[l] as i32 as i64),
-                })
-            };
-            Some((r, carry, wide))
+            let sat: Option<V> = if !pack8 { None } else { Some(std::array::from_fn(|l| sat32(i.op_add, a[l], b[l], r[l]))) };
+            Some((r, carry, sat))
         } else { None };
         let mul_res = if i.op_mul != op::M_NOP {
             let (mut a, mut b) = (operand(self, i.mul_a, mf), operand(self, i.mul_b, mf));
@@ -1078,9 +1237,9 @@ impl Qpu {
             }
             Some(mul_vec(i.op_mul, &a, &b))
         } else { None };
-        if let Some((r, _, wide)) = &add_res {
+        if let Some((r, _, sat)) = &add_res {
             let m = self.cond_mask(i.cond_add);
-            self.write_result(i.waddr_add, !i.ws, r, m, i, add_float_out(i.op_add), true, wide.as_ref(), mem, env);
+            self.write_result(i.waddr_add, !i.ws, r, m, i, add_float_out(i.op_add), true, sat.as_ref(), mem, env);
         }
         if let Some(r) = &mul_res {
             let m = self.cond_mask(i.cond_mul);
@@ -1122,7 +1281,10 @@ impl Qpu {
             match i.raddr_b { r @ 0..=31 => self.rb[r as usize], raddr::NOP => ZERO, r => self.read(r, true, mem, env, &mut r5_vary) }
         };
         let (has_add, has_mul) = (i.op_add != op::A_NOP, i.op_mul != op::M_NOP);
-        let add = if has_add { add_vec(i.op_add, self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb)) } else { ZERO };
+        let add = if !has_add { ZERO } else {
+            let (a, b) = (self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb));
+            if self.ieee_add { add_vec_ieee(i.op_add, a, b) } else { add_vec(i.op_add, a, b) }
+        };
         let carry: Option<V> = if i.sf && has_add && !add_flags_float(i.op_add) {
             let (a, b) = (self.mux(i.add_a, &va, &vb), self.mux(i.add_b, &va, &vb));
             Some(std::array::from_fn(|l| add_carry(i.op_add, a[l], b[l]) as u32))
