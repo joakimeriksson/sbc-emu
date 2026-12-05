@@ -55,7 +55,7 @@ One command boots a board to a shell in your terminal (macOS or Linux, with
 
 ```sh
 git clone https://github.com/joakimeriksson/sbc-emu && cd sbc-emu
-scripts/quickstart.sh pi4b      # or orangepi5, orangepi-one, tinkerboard, orangepi-rv, jetson-nano, jetson-orin-nano-4gb, esp32s31
+scripts/quickstart.sh pi4b      # or orangepi5, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
 ```
 
 `Ctrl-A x` quits. **[Getting started](docs/getting-started.md)** has every board, the full

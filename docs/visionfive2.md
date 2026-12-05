@@ -1,7 +1,7 @@
 # StarFive VisionFive 2 (JH7110)
 
-`--board visionfive2` is a StarFive VisionFive 2, PCB revision v1.3B, with 4 GiB of RAM by
-default (`--ram-mb` changes it). It is the same StarFive JH7110 machine as the
+`--board visionfive2` is a StarFive VisionFive 2, PCB revision v1.3B, with 8 GiB of RAM by
+default, as on a real 8 GB v1.3B (`--ram-mb` changes it). It is the same StarFive JH7110 machine as the
 [Orange Pi RV](orangepi-rv.md): the four U74 harts, the clocks, the PLIC and CLINT, the microSD
 slot, HDMI, the VL805 USB 3.0 controller on PCIe0, the M.2 slot on PCIe1, the AXP15060 PMIC,
 the SPI NOR flash and the audio outputs are the same code. What differs is how the board is
@@ -19,7 +19,7 @@ Tested with the mainline kernel (Alpine `linux-stable` 7.1.5) and the mainline d
 | Serial shell | OpenSBI (`fw_dynamic`) and the kernel loaded as U-Boot would load them; `Machine model: StarFive VisionFive 2 v1.3B`, four harts, Sv39, 3.9 GiB free, four shell jobs in parallel | `scripts/visionfive2-shell.txt` |
 | microSD | the card's ext4 mounts; a 2 MiB file written by the guest verifies after dropping the page cache. The card detect (GPIO41) is active low on this board | `scripts/visionfive2-board.txt` |
 | Ethernet | both GMACs with a Motorcomm YT8531C each. The first port is on sbc-net's network (`--net`): `Link is Up - 1Gbps/Full`, a DHCP lease, an HTTP fetch through the NAT. The second has no cable: `carrier` 0 | `scripts/visionfive2-board.txt` |
-| USB 3.0 | the VL805 on PCIe0: keyboard, tablet and a `--usb-drive` stick, which mounts | `scripts/visionfive2-board.txt` |
+| USB 3.0 | the VL805 on PCIe0: a `--usb-drive` stick mounts | `scripts/visionfive2-board.txt` |
 | M.2 NVMe | `--nvme IMAGE` on PCIe1: the drive mounts | `scripts/visionfive2-board.txt` |
 | HDMI | the firmware framebuffer under `simpledrm`, 1280x720 | `scripts/visionfive2-board.txt` |
 | Boot chain | from the microSD card: the boot ROM loads U-Boot SPL 2026.10; SPL reads the board EEPROM and picks the v1.3B device tree by its product ID (`VF7110B1-…`); U-Boot prints `Model: StarFive VisionFive 2 v1.3B` and both Ethernet ports, and boots Linux from the card's `extlinux.conf`. Linux gets the EEPROM's MAC addresses on both ports | `scripts/visionfive2-uboot.txt` |
@@ -41,7 +41,7 @@ pointing at the v1.3B device tree.
 ## How it differs from the Orange Pi RV
 
 - **Board EEPROM** (24C04 on I2C5): vendor `StarFive Technology Co., Ltd.`, product ID
-  `VF7110B1-2253-D004E000-00000001` (`D004`: 4 GiB, from `--ram-mb`), PCB revision 0xb2,
+  `VF7110B1-2253-D008E000-00000001` (`D008`: 8 GiB, from `--ram-mb`), PCB revision 0xb2,
   MAC addresses 6c:cf:39:5f:de:ad and :ae. U-Boot SPL picks the device tree by the product
   ID's first seven characters.
 - **Second Ethernet port:** GMAC1 has a YT8531C at MDIO address 0 too. No network is behind it:
@@ -66,5 +66,8 @@ pointing at the v1.3B device tree.
 - The PowerVR GPU, audio and the SPI flash boot (`--spi-flash`): the same code as on the
   Orange Pi RV, not tested with this board's device tree.
 - Not on the browser page.
-- The real board's details beyond revision v1.3B (RAM size, a boot log, its EEPROM contents)
-  have not been compared yet: the EEPROM here follows U-Boot's format, not a dump.
+- Compared with a real 8 GB v1.3B running StarFive's Debian (its kernel log, memory map and
+  device tree): the product ID in its device tree has this EEPROM's format, with `D008` for its
+  8 GB, and the eMMC socket, the PHYs, the PCIe links, USB0's mode and the PMIC match. Not
+  compared yet: U-Boot's own output, and the EEPROM's other bytes (this one follows U-Boot's
+  format, not a dump).

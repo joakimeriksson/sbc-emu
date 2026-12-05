@@ -16,6 +16,7 @@ serial cat /sys/class/net/eth0/address /sys/class/net/eth1/address | sed 's/^/MA
 wait-serial MAC_6c:cf:39:5f:de:ad
 wait-serial MAC_6c:cf:39:5f:de:ae
 serial ip link set eth0 up; sleep 3; udhcpc -i eth0 -n -q -t 5 2>&1 | tail -1 | sed 's/ obtained.*/ DHCP_OK/'\n
+wait-serial lease of
 wait-serial DHCP_OK
 serial echo UBOOT_""DONE\n
 wait-serial UBOOT_DONE

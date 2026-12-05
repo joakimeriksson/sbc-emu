@@ -41,6 +41,14 @@ impl Board {
             Board::VisionFive2 => "VisionFive 2",
         }
     }
+    /// The board's RAM when `--ram-mb` doesn't say: the Orange Pi RV's 4 GiB, and the
+    /// VisionFive 2's 8 GiB, as on a real 8 GB v1.3B (`VF7110B1-2253-D008E000-…`).
+    pub fn default_ram(self) -> usize {
+        match self {
+            Board::OrangePiRv => RAM_SIZE,
+            Board::VisionFive2 => 8 << 30,
+        }
+    }
 }
 
 /// The board's two audio outputs.
@@ -550,6 +558,11 @@ impl Soc {
         &mut page[((addr & 0xfff) / 4) as usize]
     }
 
+    /// What `stub` holds, without creating its page.
+    fn stub_value(&self, addr: u64) -> u32 {
+        self.stubs.get(&(addr & !0xfff)).map_or(0, |p| p[((addr & 0xfff) / 4) as usize])
+    }
+
     fn dev_read(&mut self, a: u64, size: u8) -> Result<u64, ()> {
         self.dev_touched = true;
         let r32 = |v: u32| Ok(v as u64);
@@ -577,11 +590,12 @@ impl Soc {
             // USB0's OTG block: DID and RID of a DRD v1, and a status with the straps the glue
             // set, the ID pin high (no OTG adapter), no VBUS (no host on the port), and the
             // controller ready for the role the last command (latched by the stub) asked for
-            _ if a == USB0_OTG => r32(0x0004_024e),
-            _ if a == USB0_OTG + 4 => r32(0x200),
-            _ if a == USB0_OTG + 0x14 => {
-                let strap = (*self.stub(STG_USB_MODE) >> 16) & 7;
-                let cmd = *self.stub(USB0_OTG + 0x10);
+            // (VisionFive 2 only: the Orange Pi RV's block reads zeros, as before)
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG => r32(0x0004_024e),
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 4 => r32(0x200),
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x14 => {
+                let strap = (self.stub_value(STG_USB_MODE) >> 16) & 7;
+                let cmd = self.stub_value(USB0_OTG + 0x10);
                 let ready = (cmd & 1) << 27 | (cmd >> 1 & 1) << 26;
                 r32(strap << 12 | ready | 1)
             }
@@ -1179,8 +1193,11 @@ impl Machine {
         }
         let _ = nat;
         self.soc.net = Some(net);
-        // the Wi-Fi access point's network (isolated: DHCP, DNS and local services)
-        self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
+        // the Wi-Fi access point's network (isolated: DHCP, DNS and local services), on a
+        // board with a Wi-Fi module
+        if self.soc.sdio0.sdio.is_some() {
+            self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
+        }
         if let Some((_, phy)) = self.soc.gmac0.phy.as_mut() {
             phy.set_link(true);
         }
@@ -1340,6 +1357,7 @@ mod tests {
         let mut vf2 = Machine::with_board(Board::VisionFive2, 8 << 20);
         assert!(opi.soc.gmac1.phy.is_none() && vf2.soc.gmac1.phy.is_some());
         vf2.connect_network(false, false);
+        assert!(vf2.soc.wifi_net.is_none(), "no Wi-Fi module, no Wi-Fi network");
         // the PHYs' real-time link status (register 17, bit 10)
         assert!(vf2.soc.gmac0.phy.as_mut().unwrap().1.read(17) & 1 << 10 != 0, "GMAC0's port has the network");
         assert!(vf2.soc.gmac1.phy.as_mut().unwrap().1.read(17) & 1 << 10 == 0, "GMAC1's has no cable");
@@ -1353,6 +1371,10 @@ mod tests {
         assert_eq!((cd(&mut opi), cd(&mut vf2)), (1, 0));
         // USB0's OTG status: the strap the glue wrote (device), then ready once asked for it
         let sts = |m: &mut Machine| m.soc.dev_read(USB0_OTG + 0x14, 4).unwrap();
+        // (reading it creates no device state; the Orange Pi RV's reads zeros, as before)
+        assert_eq!(sts(&mut vf2), 1);
+        assert!(!vf2.soc.stubs.contains_key(&STG_SYSCON) && !vf2.soc.stubs.contains_key(&USB0_OTG));
+        assert_eq!((opi.soc.dev_read(USB0_OTG, 4).unwrap(), sts(&mut opi)), (0, 0));
         vf2.soc.dev_write(STG_USB_MODE, 4, 1 << 18).unwrap();
         assert_eq!(sts(&mut vf2) >> 12 & 7, 4);
         assert_eq!(sts(&mut vf2) & 1 << 27, 0);

@@ -200,7 +200,7 @@ fn execute(args: &[String], board: Board) -> Result<(), String> {
     };
     let initrd = arg(args, "--initrd").map(read).transpose()?;
     let cmdline = arg(args, "--append").unwrap_or(boot::DEFAULT_CMDLINE);
-    let ram = serial_board::ram_bytes(args, starfive_jh7110::RAM_SIZE >> 20)?;
+    let ram = serial_board::ram_bytes(args, board.default_ram() >> 20)?;
     if ram < (128 << 20) || ram > (16 << 30) {
         return Err("--ram-mb must be between 128 and 16384".into());
     }

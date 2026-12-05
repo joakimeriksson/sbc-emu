@@ -13,8 +13,8 @@ wait-serial CPUS_4
 wait-serial sv39
 serial free -m | head -2\n
 wait-serial Mem:
-serial for i in 1 2 3 4; do (n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; echo done$i) & done; wait; echo PAR_OK\n
+serial for i in 1 2 3 4; do (n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; echo done$i) & done; wait; echo PAR_""OK\n
 wait-serial PAR_OK
-serial echo SHELL_OK\n
+serial echo SHELL_""OK\n
 wait-serial SHELL_OK
 quit
