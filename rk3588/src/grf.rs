@@ -8,6 +8,10 @@ pub const VO1_GRF: u64 = 0xfd5a_8000;
 pub const HDPTXPHY0_GRF: u64 = 0xfd5e_0000;
 /// The PMU's registers, a syscon the VOP2 driver looks up (and does not use).
 pub const PMU: u64 = 0xfd8d_8000;
+/// The I/O controller (PMU1_IOC, PMU2_IOC, BUS_IOC, VCCIO_IOC...): pin multiplexing, pulls and
+/// drive strength, one syscon for Linux's pin controller (`rockchip,rk3588-ioc`).
+pub const IOC: u64 = 0xfd5f_0000;
+pub const IOC_SIZE: u64 = 0x1_0000;
 /// The GRFs: (base, size).
 pub const BLOCKS: [(u64, u64); 5] = [(SYS_GRF, 0x1000), (VOP_GRF, 0x2000), (VO1_GRF, 0x4000), (HDPTXPHY0_GRF, 0x100), (PMU, 0x400)];
 /// SYS_GRF SOC_STATUS1: HDMI0's hot-plug level (bit 16).

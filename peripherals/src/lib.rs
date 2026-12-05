@@ -15,6 +15,7 @@
 //! | `rtl8168` | Realtek RTL8111H Gigabit Ethernet (r8169 and Realtek's r8168): registers, PHY, rings, offloads, timer; `Rtl8111` puts it behind a PCI Express function with MSI and MSI-X | Jetson Nano, Jetson Orin Nano |
 //! | `dw_hdmi` | Synopsys DesignWare HDMI TX with a connected monitor: IDs, hot plug, DDC and PHY I²C masters, interrupts; the EDID (`Mode`, `edid`, `EdidEeprom`) | Allwinner H3, Rockchip RK3288 |
 //! | `pl330` | Arm DMA-330 DMA controller: the channel threads run the driver's microcode | Rockchip RK3288 (audio) |
+//! | `spi` | the device side of an SPI bus (`SpiDevice`) and a MOSI-to-MISO `Loopback` | Rockchip SPI (RK3588) |
 //! | `sdio` | an SDIO card: CMD5/52/53, CCCR, FBR, CIS; the functions behind a trait | any SD host controller |
 //! | `xhci` | xHCI 1.0 host controller core with configurable root ports | Jetson Nano |
 //! | `dma` | guest RAM as a bus-mastering device reaches it | `xhci`, Jetson Nano |
@@ -37,6 +38,7 @@ pub mod pl330;
 pub mod rk808;
 pub mod rtl8168;
 pub mod sdio;
+pub mod spi;
 pub mod syr82x;
 pub mod tegra_i2c;
 pub mod timebase;

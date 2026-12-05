@@ -22,10 +22,15 @@ pub struct Hardware {
     pub cpus: usize,
     /// the firmware's HDMI framebuffer (address, mode)
     pub framebuffer: Option<(u64, crate::display::Mode)>,
+    /// the devices on SPI0, SPI1 and SPI4, by chip select
+    pub spi: [[Option<crate::spi::OfNode>; crate::spi::CHIP_SELECTS]; 3],
+    /// the GPIOs that are SPI chip selects (`Soc::spi_cs_gpio`)
+    pub spi_cs_gpio: [[Option<(usize, u32)>; crate::spi::CHIP_SELECTS]; 3],
 }
 impl Hardware {
     pub fn of(m:&Machine)->Self {
-        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout}
+        let spi=std::array::from_fn(|k|std::array::from_fn(|n|m.soc.spi[k].devices[n].as_ref().map(|d|d.of_node())));
+        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout,spi,spi_cs_gpio:m.soc.spi_cs_gpio}
     }
 }
 
@@ -44,7 +49,14 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         BoardModel::RadxaCm5=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Radxa CM5 (sbc-emu reduced RK3588S DT)");}
     }
     f.cells("#address-cells",&[2]); f.cells("#size-cells",&[2]); f.cells("interrupt-parent",&[1]);
-    f.begin("aliases");f.str("serial2","/serial@feb50000");f.end();
+    f.begin("aliases");f.str("serial2","/serial@feb50000");
+    if !opi5 {
+        // the banks' numbers (the pin controller and the GPIO driver find a bank by its alias)
+        // and the buses' (Linux names a device spiN.CS after its controller's alias)
+        for (k,(base,_)) in crate::gpio::BANKS.iter().enumerate() {f.str(&format!("gpio{k}"),&format!("/pinctrl/gpio@{base:x}"));}
+        for (name,(base,_)) in crate::spi::NAMES.iter().zip(crate::spi::CONTROLLERS) {f.str(name,&format!("/spi@{base:x}"));}
+    }
+    f.end();
     f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path","serial2:1500000n8");
     if let Some((a,b))=initrd {f.cells("linux,initrd-start",&[(a>>32) as u32,a as u32]);f.cells("linux,initrd-end",&[(b>>32) as u32,b as u32]);}
     if let Some((addr,mode))=hw.framebuffer {
@@ -126,7 +138,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     f.begin("ethernet-phy@1"); f.cells("reg",&[1]); f.cells("phandle",&[3]); f.end(); f.end(); f.end();
     // The rest is the Orange Pi 5's: its USB-A port, M.2 slot, audio, HDMI and microSD. A CM5
     // carrier wires its own (the CM5's eMMC is not modelled).
-    if !opi5 { f.end(); return f.finish(); }
+    if !opi5 { pin_nodes(&mut f); spi_nodes(&mut f,hw); f.end(); return f.finish(); }
     // The USB 3.0 host (usb_host2_xhci): the board's USB-A port. Its DWC3 glue is left in
     // host mode by the firmware, so Linux sees a platform xHCI.
     f.begin("usb@fcd00000");f.str("compatible","generic-xhci");
@@ -155,6 +167,50 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
 }
 
 /// Phandles of the SCMI and display nodes.
+/// A 32-bit `reg` in the 2-cell address and size of the SoC's nodes.
+fn reg(f:&mut Fdt,base:u64,size:u64) { f.cells("reg",&[0,base as u32,0,size as u32]); }
+const PH_PINCTRL:u32=0x40; const PH_IOC:u32=0x41; const PH_GPIO:[u32;5]=[0x42,0x43,0x44,0x45,0x46]; const PH_SPICLK:u32=0x47;
+
+/// The pin controller and its five GPIO banks, as `rk3588-base.dtsi` has them, on the I/O
+/// controller's syscon. No pin groups: the firmware's multiplexing stands (the devices have no
+/// `pinctrl-0`). Bus and debounce clocks are the fixed 24 MHz one.
+fn pin_nodes(f:&mut Fdt) {
+    use crate::grf::{IOC,IOC_SIZE};
+    f.begin(&format!("syscon@{IOC:x}"));f.strs("compatible",&["rockchip,rk3588-ioc","syscon"]);reg(f,IOC,IOC_SIZE);f.cells("phandle",&[PH_IOC]);f.end();
+    f.begin("pinctrl");f.str("compatible","rockchip,rk3588-pinctrl");f.empty("ranges");f.cells("rockchip,grf",&[PH_IOC]);
+    f.cells("#address-cells",&[2]);f.cells("#size-cells",&[2]);f.cells("phandle",&[PH_PINCTRL]);
+    for (k,&(base,irq)) in crate::gpio::BANKS.iter().enumerate() {
+        f.begin(&format!("gpio@{base:x}"));f.str("compatible","rockchip,gpio-bank");reg(f,base,crate::gpio::SIZE);
+        f.cells("interrupts",&[0,(irq-32) as u32,4]);f.cells("clocks",&[2,2]);
+        f.empty("gpio-controller");f.cells("gpio-ranges",&[PH_PINCTRL,0,32*k as u32,32]);
+        f.empty("interrupt-controller");f.cells("#gpio-cells",&[2]);f.cells("#interrupt-cells",&[2]);f.cells("phandle",&[PH_GPIO[k]]);f.end();
+    }
+    f.end();
+}
+
+/// SPI0, SPI1 and SPI4, the controllers a CM5 carrier wires, with the devices the board put on
+/// them. No DMA channels: Linux moves the words itself.
+fn spi_nodes(f:&mut Fdt,hw:&Hardware) {
+    f.begin("spi-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[crate::spi::SPICLK_HZ]);f.cells("phandle",&[PH_SPICLK]);f.end();
+    for (k,&(base,irq)) in crate::spi::CONTROLLERS.iter().enumerate() {
+        f.begin(&format!("spi@{base:x}"));f.strs("compatible",&["rockchip,rk3588-spi","rockchip,rk3066-spi"]);reg(f,base,crate::spi::SIZE);
+        f.cells("interrupts",&[0,(irq-32) as u32,4]);f.cells("clocks",&[PH_SPICLK,2]);f.strs("clock-names",&["spiclk","apb_pclk"]);
+        f.cells("num-cs",&[crate::spi::CHIP_SELECTS as u32]);f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+        let gpios=hw.spi_cs_gpio[k];
+        if gpios.iter().any(Option::is_some) {
+            // <&gpioB pin GPIO_ACTIVE_LOW> per chip select; <0> keeps the controller's own
+            let cells:Vec<u32>=gpios.iter().flat_map(|g|match g {Some((b,p))=>vec![PH_GPIO[*b],*p,1],None=>vec![0]}).collect();
+            f.cells("cs-gpios",&cells);
+        }
+        for (cs,node) in hw.spi[k].iter().enumerate() {
+            let Some(node)=node else {continue};
+            f.begin(&format!("{}@{cs}",node.name));f.str("compatible",node.compatible);f.cells("reg",&[cs as u32]);
+            f.cells("spi-max-frequency",&[node.max_hz]);f.end();
+        }
+        f.end();
+    }
+}
+
 const PH_SCMI_SHMEM:u32=0x30; const PH_SCMI_CLK:u32=0x31; const PH_SCMI_RESET:u32=0x32;
 const PH_SYS_GRF:u32=0x33; const PH_VOP_GRF:u32=0x34; const PH_VO1_GRF:u32=0x35; const PH_HDPTX_GRF:u32=0x36; const PH_PMU:u32=0x37;
 const PH_HDPTX:u32=0x38; const PH_VOP_PORTS:u32=0x39; const PH_VP0_HDMI0:u32=0x3a; const PH_HDMI0_IN:u32=0x3b; const PH_HDMI0:u32=0x3c;

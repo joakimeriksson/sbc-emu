@@ -1,8 +1,10 @@
 # The Radxa CM5 boots to a shell (scripts/radxa-cm5-fixture.sh):
 #   sbc-emu run --board radxa-cm5 --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
-#     --script scripts/radxa-cm5-shell.txt
+#     --net local --spi-loopback spi0.0,spi4.1 --script scripts/radxa-cm5-shell.txt
 # Proves the console, the generated DT (the module's compatible), all eight cores, the timer, a
-# filesystem, the kernel modules the carriers need, Ethernet and a reboot.
+# filesystem, the kernel modules the carriers need, the GPIO banks (an input's falling edge
+# through the bank's interrupt), SPI (loopbacks on two controllers, through the FIFOs and their
+# interrupts), Ethernet and a reboot.
 wait-serial cm5#
 serial uname -a; cat /proc/device-tree/model; echo; tr '\0' ' ' < /proc/device-tree/compatible; echo\r
 wait-serial radxa,cm5 rockchip,rk3588s
@@ -14,6 +16,22 @@ serial echo rockchip-test > /tmp/probe; test "$(cat /tmp/probe)" = rockchip-test
 wait-serial FS_OK
 serial f=0; for m in spi-rockchip gpio-rockchip i2c-rk3x i2c-dev mcp251xfd can-raw vcan st_lsm6dsx_i2c dwmac-generic; do modprobe $m || f=1; done; lsmod | cut -d' ' -f1 | sort | tr '\n' ' '; echo; [ $f = 0 ] && printf 'MODULES_%s' OK; echo\r
 wait-serial MODULES_OK
+# the five GPIO banks; a falling edge on GPIO4_A2 (an MCP2518FD's interrupt line on a carrier)
+serial printf 'GPIO_BANKS_%s' $(gpiodetect | grep -c 'gpio[0-4]] (32 lines)'); echo\r
+wait-serial GPIO_BANKS_5
+serial gpiomon -c gpiochip4 -e falling -n 1 2 & sleep 1; printf 'ARM%s' ED; echo\r
+wait-serial ARMED
+gpio GPIO4_A2 0
+serial wait; gpioget -c gpiochip4 2; printf 'GPIO_EDGE_%s' OK; echo\r
+wait-serial "2"=inactive
+wait-serial GPIO_EDGE_OK
+gpio GPIO4_A2 float
+# SPI: a few bytes through SPI0 chip select 0, then 300 bytes (more than the 64-frame
+# FIFO) through SPI4 chip select 1
+serial printf 'SPI0_%s' OK | spi-pipe -d /dev/spidev0.0 -s 1000000 -b 7 -n 1; echo\r
+wait-serial SPI0_OK
+serial seq -s, 1000 | head -c 300 > /tmp/r; spi-pipe -d /dev/spidev4.1 -s 10000000 -b 300 -n 1 < /tmp/r > /tmp/back && cmp /tmp/r /tmp/back && printf 'SPI4_%s' OK; echo\r
+wait-serial SPI4_OK
 serial ip link add dev vcan0 type vcan && ip link set vcan0 up && printf 'VCAN_%s' OK; echo\r
 wait-serial VCAN_OK
 # the DWMAC probes, its PHY reports the emulated link (--net local or nat)

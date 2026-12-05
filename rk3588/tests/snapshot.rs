@@ -328,6 +328,16 @@ fn linux_boot() {
     eprintln!("{points} points");
 }
 
+/// A snapshot of the layout before the GPIO banks and SPI controllers (version 3) is refused
+/// by its version, not misread.
+#[test]
+fn an_older_layout_is_refused() {
+    let state = bare(2).state();
+    let old = emu_core::snap::pack("orangepi5", 3, &state);
+    let err = blank(2).restore(&old).unwrap_err();
+    assert!(err.contains("layout version 3"), "{err}");
+}
+
 /// A Radxa CM5's snapshot restores into a CM5, to the byte, and not into an Orange Pi 5 (whose
 /// guest was given another device tree), nor the other way round.
 #[test]

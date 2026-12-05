@@ -376,3 +376,81 @@ fn radxa_cm5_device_tree_is_the_module_alone() {
     for kept in ["usb@fcd00000","mmc@fe2c0000","analog-sound"] { assert!(child(&opi5,kept).is_some(),"{kept}"); }
     assert_eq!(child(&opi5,"ethernet@fe1c0000").unwrap().prop("phy-mode").unwrap(),b"rgmii-rxid\0");
 }
+
+#[test]
+fn radxa_cm5_device_tree_has_the_gpio_banks_and_spi_controllers() {
+    use emu_core::fdt::Node;
+    use rk3588::{boot::{device_tree_for, Hardware}, spi::{BusDevice, Loopback}, BoardModel};
+    fn child<'a>(n:&'a Node,name:&str)->&'a Node{n.children.iter().find(|c|c.name==name).unwrap_or_else(||panic!("no {name}"))}
+    let be=|v:&[u8]|v.chunks(4).map(|c|u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+    let mut hw=Hardware{board:BoardModel::RadxaCm5,cpus:8,..Default::default()};
+    hw.spi[0][0]=Some(Loopback.of_node());
+    hw.spi[2][1]=Some(Loopback.of_node());
+    hw.spi_cs_gpio[2]=[Some((4,7)),None];
+    let dt=Node::parse(&device_tree_for(1<<30,"",None,&hw)).unwrap();
+    // the banks under the pin controller, on the IOC syscon, numbered by their aliases
+    let pinctrl=child(&dt,"pinctrl");
+    assert_eq!(pinctrl.prop("compatible").unwrap(),b"rockchip,rk3588-pinctrl\0");
+    let ioc=child(&dt,"syscon@fd5f0000");
+    assert_eq!(be(pinctrl.prop("rockchip,grf").unwrap()),be(ioc.prop("phandle").unwrap()));
+    let aliases=child(&dt,"aliases");
+    for (k,base) in ["fd8a0000","fec20000","fec30000","fec40000","fec50000"].into_iter().enumerate() {
+        let bank=child(pinctrl,&format!("gpio@{base}"));
+        assert_eq!(bank.prop("compatible").unwrap(),b"rockchip,gpio-bank\0");
+        assert_eq!(be(bank.prop("interrupts").unwrap()),[0,277+k as u32,4]);
+        assert_eq!(be(bank.prop("gpio-ranges").unwrap())[1..],[0,32*k as u32,32]);
+        assert_eq!(aliases.prop(&format!("gpio{k}")).unwrap(),format!("/pinctrl/gpio@{base}\0").as_bytes());
+    }
+    // SPI0, SPI1, SPI4 by alias; the devices at their chip selects; a GPIO chip select
+    for (name,base,irq) in [("spi0","feb00000",326),("spi1","feb10000",327),("spi4","fecb0000",330)] {
+        let spi=child(&dt,&format!("spi@{base}"));
+        assert_eq!(spi.prop("compatible").unwrap(),b"rockchip,rk3588-spi\0rockchip,rk3066-spi\0");
+        assert_eq!(be(spi.prop("interrupts").unwrap()),[0,irq,4]);
+        assert!(spi.prop("dmas").is_none(),"no DMA: Linux uses the FIFOs");
+        assert_eq!(aliases.prop(name).unwrap(),format!("/spi@{base}\0").as_bytes());
+    }
+    let spi0=child(&dt,"spi@feb00000");
+    assert_eq!(child(spi0,"spidev@0").prop("compatible").unwrap(),b"rohm,dh2228fv\0");
+    assert!(child(&dt,"spi@feb10000").children.is_empty());
+    let spi4=child(&dt,"spi@fecb0000");
+    assert_eq!(be(child(spi4,"spidev@1").prop("reg").unwrap()),[1]);
+    let gpio4=be(child(pinctrl,"gpio@fec50000").prop("phandle").unwrap())[0];
+    assert_eq!(be(spi4.prop("cs-gpios").unwrap()),[gpio4,7,1,0]);
+    assert!(spi0.prop("cs-gpios").is_none());
+}
+
+#[test]
+fn a_gpio_chip_select_selects_its_spi_device_while_low() {
+    use rk3588::spi::{BusDevice, OfNode, SpiDevice};
+    use std::sync::{Arc, Mutex};
+    /// Logs its select changes and the bytes it sees.
+    struct Log(Arc<Mutex<Vec<String>>>);
+    impl SpiDevice for Log {
+        fn select(&mut self,active:bool){self.0.lock().unwrap().push(format!("select {active}"));}
+        fn transfer(&mut self,mosi:u8)->u8{self.0.lock().unwrap().push(format!("{mosi:#x}"));mosi^0xff}
+    }
+    impl emu_core::snap::Snap for Log {
+        fn save(&self,_:&mut emu_core::snap::W){}
+        fn load(&mut self,_:&mut emu_core::snap::R)->Result<(),emu_core::snap::SnapError>{Ok(())}
+    }
+    impl BusDevice for Log { fn of_node(&self)->OfNode{OfNode{name:"log",compatible:"test,log",max_hz:1}} }
+    let log=Arc::new(Mutex::new(Vec::new()));
+    let mut m=Machine::new(128<<20).unwrap();
+    // SPI4 chip select 0 is GPIO4_A0 (bank 4, pin 0), as `cs-gpios` would make it
+    m.soc.spi[2].devices[0]=Some(Box::new(Log(log.clone())));
+    m.soc.spi_cs_gpio[2][0]=Some((4,0));
+    let (gpio4,spi4)=(0xfec5_0000u64,0xfecb_0000u64);
+    // gpiolib: pin 0 an output driving high (inactive), then low
+    m.soc.write32(gpio4,0x0001_0001).unwrap();
+    m.soc.write32(gpio4+0x08,0x0001_0001).unwrap();
+    // the controller: 8-bit frames, enabled; its own SER bit 0 set as spi-rockchip does with a GPIO
+    m.soc.write32(spi4,1).unwrap();
+    m.soc.write32(spi4+0x0c,1).unwrap();
+    m.soc.write32(spi4+0x08,1).unwrap();
+    m.soc.write32(spi4+0x400,0x11).unwrap();
+    assert_eq!(m.soc.read32(spi4+0x20).unwrap(),0,"the GPIO is high: nothing selected, nothing shifted");
+    m.soc.write32(gpio4,0x0001_0000).unwrap();
+    assert_eq!(m.soc.read32(spi4+0x800).unwrap(),0xee);
+    m.soc.write32(gpio4,0x0001_0001).unwrap();
+    assert_eq!(*log.lock().unwrap(),["select true","0x11","select false"]);
+}
