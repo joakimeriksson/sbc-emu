@@ -583,3 +583,70 @@ fn ieee_add_switch() {
     }
     set(None);
 }
+
+/// The QPU JIT leaves the NaN rules of `fadd`, `fsub` and `fmul` out for operands it knows
+/// cannot be NaNs (`jit.rs`, `Lower::known`); it must not claim too much. In one block: a sum of
+/// a constant without the rules, then the same register loaded with a NaN uniform and summed
+/// and squared again (an infinity), a register a conditional write gives a -NaN in some lanes,
+/// and the per-element load immediate's -1 (0xffffffff, a NaN as a float). With the JIT and
+/// without, against the hardware's results.
+#[test]
+fn jit_known_not_nan_does_not_overclaim() {
+    use crate::qpu::{raddr, waddr};
+    let (r1, r2, r3) = (waddr::R0 + 1, waddr::R0 + 2, waddr::R0 + 3);
+    let one = 0x3f80_0000;
+    let prog = [
+        ldi(r1, one),
+        nop().add(op::FADD, 5, R1, R1),
+        nop().add(op::OR, r1, A, A).ra(raddr::UNIF),
+        nop().add(op::FADD, 6, R1, R1),
+        nop().mul(op::FMUL, 7, R1, R1),
+        ldi(r2, one),
+        nop().add(op::OR, r2, A, A).ra(raddr::UNIF).cond_add(COND_ZS),
+        nop().add(op::FSUB, 8, R2, R2),
+        // signed per element: lanes 0..7 -1, 8..15 0
+        I(ldi(r3, 0x00ff_00ff).0 | 1 << 57),
+        nop().add(op::FADD, 9, R3, R3),
+        nop().mul(op::FMUL, 10, R3, R2),
+    ];
+    let mut p = prog.to_vec();
+    p.extend_from_slice(&end());
+    let code_bytes = bytes(&p);
+    let _switch = crate::jit::SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut got = Vec::new();
+    for jit in [false, true] {
+        crate::jit::set_enabled(jit);
+        let mut ram = vec![0u8; 0x1_0000];
+        ram[CODE as usize..CODE as usize + code_bytes.len()].copy_from_slice(&code_bytes);
+        for (k, u) in [0x7fc0_0000u32, 0xffc0_0001].iter().enumerate() {
+            ram[0x8000 + 4 * k..0x8000 + 4 * k + 4].copy_from_slice(&u.to_le_bytes());
+        }
+        let runs = crate::jit::runs();
+        let mut q = Qpu::new();
+        q.z = 0x5555;
+        q.start(CODE, 0x8000);
+        let mut code = Code::default();
+        assert_eq!(q.run(&mut code, &mut Mem::new(&mut ram), &mut NoEnv, 100), Stop::End);
+        drop(code);
+        if jit && crate::jit::enabled() {
+            assert!(crate::jit::runs() > runs, "the JIT did not run");
+        }
+        got.push((q.ra[5], q.ra[6], q.rb[7], q.ra[8], q.ra[9], q.rb[10]));
+    }
+    crate::jit::set_enabled(true);
+    let lanes = |f: &dyn Fn(usize) -> u32| -> [u32; 16] { std::array::from_fn(f) };
+    let (inf, ninf) = (0x7f80_0000, 0xff80_0000);
+    let want = (
+        [0x4000_0000; 16],
+        [inf; 16],
+        [inf; 16],
+        // 1 - 1 = +0; -NaN - -NaN: the second operand's NaN, flipped: +Inf
+        lanes(&|l| if l % 2 == 0 { inf } else { 0 }),
+        // -NaN + -NaN = -Inf; 0 + 0 = +0
+        lanes(&|l| if l < 8 { ninf } else { 0 }),
+        // -NaN x -NaN = +Inf, -NaN x 1 = -Inf; 0 x anything = +0
+        lanes(&|l| if l >= 8 { 0 } else if l % 2 == 0 { inf } else { ninf }),
+    );
+    assert_eq!(got[0], want, "interpreter");
+    assert_eq!(got[1], want, "JIT");
+}

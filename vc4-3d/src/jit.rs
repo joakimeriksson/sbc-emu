@@ -142,6 +142,28 @@ struct Lower {
     /// `fadd`, `fsub` and `itof` round to nearest (`SBC_VC4_IEEE_ADD=1`,
     /// [`crate::qpu::ieee_add`])
     ieee_add: bool,
+    /// What is known of each IR value (by `Id`, `NOT_NAN` and `FINITE` bits; unknown values 0):
+    /// the NaN rules of `fadd`, `fsub` and `fmul` are left out for operands that cannot be NaN
+    known: Vec<u8>,
+    /// the same for the registers' current values (RA, RB, the accumulators), through the
+    /// block's writes; a register not written in the block is unknown
+    regs: [u8; NREGS],
+}
+
+/// Known of a value: no lane is a NaN; no lane is a NaN or an infinity.
+const NOT_NAN: u8 = 1;
+const FINITE: u8 = 2;
+/// Known of a lane mask (a condition): every lane; no lane.
+const ALL_LANES: u8 = 4;
+const NO_LANES: u8 = 8;
+
+/// What a constant word is known to be.
+fn known_of(x: u32) -> u8 {
+    match x & 0x7f80_0000 {
+        0x7f80_0000 if x & 0x7f_ffff != 0 => 0,
+        0x7f80_0000 => NOT_NAN,
+        _ => NOT_NAN | FINITE,
+    }
 }
 
 /// What a write outside the QPU may change and a fetch reads: the uniform stream (and memory),
@@ -189,7 +211,43 @@ pub struct Effect {
 
 impl Lower {
     fn new(ieee_add: bool) -> Self {
-        Lower { b: Builder::new(), fetch: Vec::new(), nargs: 0, ninputs: 0, qpu_num: None, effects: Vec::new(), blocked: 0, ieee_add }
+        Lower { b: Builder::new(), fetch: Vec::new(), nargs: 0, ninputs: 0, qpu_num: None, effects: Vec::new(), blocked: 0, ieee_add, known: Vec::new(), regs: [0; NREGS] }
+    }
+    /// What is known of value `v` (`NOT_NAN`, `FINITE`).
+    fn kn(&self, v: Id) -> u8 {
+        self.known.get(v as usize).copied().unwrap_or(0)
+    }
+    fn set_kn(&mut self, v: Id, k: u8) {
+        if self.known.len() <= v as usize {
+            self.known.resize(v as usize + 1, 0);
+        }
+        self.known[v as usize] = k;
+    }
+    /// A constant, and what it is known to be.
+    fn konst(&mut self, x: u32) -> Id {
+        let v = self.b.imm(x);
+        self.set_kn(v, known_of(x));
+        v
+    }
+    /// A read of register `r` (its current value), with what is known of it.
+    fn rd(&mut self, r: u16) -> Id {
+        let v = self.b.reg(r);
+        self.set_kn(v, self.regs[r as usize]);
+        v
+    }
+    /// A write of register `r` in the lanes of `mask` (a lane mask): what is
+    /// known of it after, of the value and (lanes kept) of the old value.
+    fn st(&mut self, r: u16, v: Id, mask: Id) {
+        let m = self.kn(mask);
+        if m & NO_LANES == 0 {
+            let v = self.kn(v) & (NOT_NAN | FINITE);
+            self.regs[r as usize] = if m & ALL_LANES != 0 { v } else { v & self.regs[r as usize] };
+        }
+        self.b.store(r, v, mask);
+    }
+    fn st_all(&mut self, r: u16, v: Id) {
+        self.regs[r as usize] = self.kn(v);
+        self.b.store_all(r, v);
     }
     /// A fetch: none after a write outside the QPU that may change what it fetches (it is
     /// fetched before the block runs, the write done after).
@@ -220,8 +278,8 @@ impl Lower {
     /// [`crate::qpu::fadd`] (and `fsub`: the second operand's sign flipped first). The IEEE
     /// sum (rounded to nearest) and its rounding error, exactly (TwoSum); where it rounded away
     /// from zero, one step back; a -0 to +0, denormals flushed; then the NaN operands.
-    fn fadd(&mut self, a: Id, b: Id, sub: bool) -> Id {
-        let b = if sub { self.b.bin_imm(Bin::Xor, b, 0x8000_0000) } else { b };
+    fn fadd(&mut self, a: Id, b0: Id, sub: bool) -> Id {
+        let b = if sub { self.b.bin_imm(Bin::Xor, b0, 0x8000_0000) } else { b0 };
         let (x, y) = (self.ftz(a), self.ftz(b));
         let s = self.b.bin(Bin::FAdd, x, y);
         let zero = self.b.imm(0);
@@ -242,17 +300,27 @@ impl Lower {
             self.b.bin(Bin::Add, s, away)
         };
         let r = self.b.bin(Bin::FAdd, r, zero);
-        let fix_nan = |l: &mut Lower, v: Id, r: Id| {
-            let m = l.b.bin_imm(Bin::And, v, 0x7fff_ffff);
-            let n = l.is_nan(m);
+        // (the NaN test on the operand as it was read, `b0` not `b`: so one value's test is
+        // made once in the block however its readers flip its sign)
+        let fix_nan = |l: &mut Lower, v0: Id, v: Id, r: Id| {
+            // (not a NaN: equal to itself, one float compare)
+            let ok = l.b.bin(Bin::FEq, v0, v0);
             let inf = l.b.bin_imm(Bin::And, v, 0xff80_0000);
-            l.b.sel(n, inf, r)
+            l.b.sel(ok, r, inf)
         };
-        let r = fix_nan(self, a, r);
-        let r = fix_nan(self, b, r);
+        let (ka, kb) = (self.kn(a), self.kn(b0));
+        let r = if ka & NOT_NAN != 0 { r } else { fix_nan(self, a, a, r) };
+        // (`x + x`: the first test decided it)
+        let r = if kb & NOT_NAN != 0 || (b0 == a && !sub) { r } else { fix_nan(self, b0, b, r) };
         // the flush last (an infinity passes it): so the IR sees the result flushed, and the
         // operations that read it flush it no more
-        self.ftz(r)
+        let r = self.ftz(r);
+        // not a NaN: of two values neither of them a NaN, one of them finite (only Inf + -Inf
+        // makes one; a NaN operand gives an infinity, which may also come of an overflow)
+        if ka & kb & NOT_NAN != 0 && (ka | kb) & FINITE != 0 {
+            self.set_kn(r, NOT_NAN);
+        }
+        r
     }
     /// [`crate::qpu::sat32`] of an add (a subtract: `sub`) of `a` and `b` with result `r`: on a
     /// signed overflow 0x80000000 where C is set, else 0x7fffffff.
@@ -340,8 +408,16 @@ impl Lower {
     }
     fn cond(&mut self, c: u8) -> Id {
         match c {
-            0 => self.b.simm(0),
-            1 => self.b.simm(0xffff),
+            0 => {
+                let m = self.b.simm(0);
+                self.set_kn(m, NO_LANES);
+                m
+            }
+            1 => {
+                let m = self.b.simm(0xffff);
+                self.set_kn(m, ALL_LANES);
+                m
+            }
             _ => {
                 let f = self.b.flag([FZ, FN, FC][(c as usize - 2) / 2]);
                 if c % 2 == 1 {
@@ -356,7 +432,7 @@ impl Lower {
     /// A read of port A or B: the value, and the C coefficient of a varying.
     fn read(&mut self, r: u8, b: bool) -> Option<(Id, Option<Id>)> {
         Some(match r {
-            0..=31 => (self.b.reg(if b { RB } else { RA } + r as u16), None),
+            0..=31 => (self.rd(if b { RB } else { RA } + r as u16), None),
             raddr::UNIF => (self.arg(Fetch::Unif)?, None),
             raddr::VARY => {
                 let v = self.input(Fetch::Vary)?;
@@ -539,12 +615,22 @@ impl Lower {
                 let (x, y) = (self.ftz(a), self.ftz(b));
                 let r = self.b.bin(Bin::FMul, x, y);
                 // a NaN operand: an infinity of the product's sign (a NaN product otherwise
-                // comes only of Inf x 0, which the zero below decides)
-                let ok = self.b.bin(Bin::FEq, r, r);
-                let sx = self.b.bin(Bin::Xor, a, b);
-                let sx = self.b.bin_imm(Bin::And, sx, 0x8000_0000);
-                let inf = self.b.bin_imm(Bin::Or, sx, 0x7f80_0000);
-                let r = self.b.sel(ok, r, inf);
+                // comes only of Inf x 0, which the zero below decides); not needed where
+                // neither operand can be a NaN
+                let r = if self.kn(a) & self.kn(b) & NOT_NAN != 0 {
+                    r
+                } else {
+                    let ok = self.b.bin(Bin::FEq, r, r);
+                    // (a square's is +Inf)
+                    let inf = if a == b {
+                        self.b.imm(0x7f80_0000)
+                    } else {
+                        let sx = self.b.bin(Bin::Xor, a, b);
+                        let sx = self.b.bin_imm(Bin::And, sx, 0x8000_0000);
+                        self.b.bin_imm(Bin::Or, sx, 0x7f80_0000)
+                    };
+                    self.b.sel(ok, r, inf)
+                };
                 // (flushed after the select: the IR then sees the result flushed)
                 let r = self.ftz(r);
                 let ax = self.b.bin_imm(Bin::And, x, 0x7fff_ffff);
@@ -552,7 +638,11 @@ impl Lower {
                 let m = self.b.bin(Bin::UMin, ax, ay);
                 let zero = self.b.imm(0);
                 let is0 = self.b.bin(Bin::IEq, m, zero);
-                self.b.sel(is0, zero, r)
+                let r = self.b.sel(is0, zero, r);
+                // never a NaN ([`crate::qpu::fmul`]); an infinity of an overflow or an infinite
+                // operand
+                self.set_kn(r, NOT_NAN);
+                r
             }
             op::MUL24 => {
                 let x = self.b.bin_imm(Bin::And, a, 0xff_ffff);
@@ -638,8 +728,8 @@ impl Lower {
     /// cannot have it.
     fn write(&mut self, w: u8, file_a: bool, v: Id, mask: Id) -> Option<()> {
         match w {
-            0..=31 => self.b.store(if file_a { RA } else { RB } + w as u16, v, mask),
-            waddr::R0..=waddr::R3 => self.b.store(ACC + (w - waddr::R0) as u16, v, mask),
+            0..=31 => self.st(if file_a { RA } else { RB } + w as u16, v, mask),
+            waddr::R0..=waddr::R3 => self.st(ACC + (w - waddr::R0) as u16, v, mask),
             waddr::TMU_NOSWAP | waddr::NOP | waddr::QUAD_XY => {}
             waddr::MS_FLAGS if !file_a => {}
             waddr::SFU_RECIP..=waddr::SFU_LOG => {
@@ -658,7 +748,7 @@ impl Lower {
                     _ => self.b.un(Un::Log2, x),
                 };
                 let y = self.ftz(y);
-                self.b.store(ACC + 4, y, mask);
+                self.st(ACC + 4, y, mask);
             }
             // r5's replication moves data between lanes: not in blocks
             waddr::R5 => return None,
@@ -729,7 +819,7 @@ impl Lower {
         }
         let (va, r5a) = if i.raddr_a != raddr::NOP { self.read(i.raddr_a, false)? } else { (self.b.imm(0), None) };
         let (vb, r5b) = if small {
-            (self.b.imm(small_imm(i.raddr_b)), None)
+            (self.konst(small_imm(i.raddr_b)), None)
         } else if i.raddr_b != raddr::NOP {
             self.read(i.raddr_b, true)?
         } else {
@@ -739,7 +829,7 @@ impl Lower {
         let (af, mf) = (add_float_in(i.op_add), i.op_mul == op::FMUL);
         let operand = |l: &mut Lower, mux: u8, float_in: bool| -> Id {
             let raw = match mux {
-                0..=5 => l.b.reg(ACC + mux as u16),
+                0..=5 => l.rd(ACC + mux as u16),
                 6 => va,
                 _ => vb,
             };
@@ -753,6 +843,13 @@ impl Lower {
         let add = if i.op_add != op::A_NOP {
             let (a, b) = (operand(self, i.add_a, af), operand(self, i.add_b, af));
             let r = self.add_op(i.op_add, a, b);
+            // what is known of the result, beyond fadd/fsub's own: itof's is a finite float; a
+            // move (`or x, x`, `and x, x`, `fmin`/`fmax x, x`: x as it is) keeps x's
+            match i.op_add {
+                op::ITOF => self.set_kn(r, NOT_NAN | FINITE),
+                op::OR | op::AND | op::FMIN | op::FMAX if a == b && r != a => self.set_kn(r, self.kn(a)),
+                _ => {}
+            }
             let carry = if !i.sf || add_flags_float(i.op_add) { None } else { Some(self.add_carry(i.op_add, a, b, r)) };
             let sat = if sat32 && (i.op_add == op::ADD || i.op_add == op::SUB) { Some(self.sat32(i.op_add == op::SUB, a, b, r)) } else { None };
             Some((r, carry, sat))
@@ -766,7 +863,12 @@ impl Lower {
                 a = self.b.rotate(a, n);
                 b = self.b.rotate(b, n);
             }
-            Some(self.mul_op(i.op_mul, a, b))
+            let r = self.mul_op(i.op_mul, a, b);
+            // (`v8min x, x` and `v8max x, x` move x)
+            if matches!(i.op_mul, op::V8MIN | op::V8MAX) && a == b && r != a {
+                self.set_kn(r, self.kn(a));
+            }
+            Some(r)
         } else {
             None
         };
@@ -779,7 +881,7 @@ impl Lower {
             self.write_result(i, i.waddr_mul, i.ws, r, mm, i.op_mul == op::FMUL, false, None)?;
         }
         if let Some(c) = r5 {
-            self.b.store_all(ACC + 5, c);
+            self.st_all(ACC + 5, c);
         }
         if i.sf {
             if let Some((r, carry, _)) = add {
@@ -792,14 +894,17 @@ impl Lower {
     }
 
     fn ldi(&mut self, i: &Inst, mode: u8) -> Option<()> {
-        let v = match mode {
-            1 => self.b.vconst(std::array::from_fn(|l| {
+        let lanes: [u32; 16] = match mode {
+            1 => std::array::from_fn(|l| {
                 let x = (i.imm >> (16 + l) & 1) << 1 | (i.imm >> l & 1);
                 ((x as i32) << 30 >> 30) as u32
-            })),
-            3 => self.b.vconst(std::array::from_fn(|l| (i.imm >> (16 + l) & 1) << 1 | (i.imm >> l & 1))),
-            _ => self.b.imm(i.imm),
+            }),
+            3 => std::array::from_fn(|l| (i.imm >> (16 + l) & 1) << 1 | (i.imm >> l & 1)),
+            _ => [i.imm; 16],
         };
+        let v = self.b.vconst(lanes);
+        // (as floats: the per-element signed -1 and -2 are NaNs, 0xffffffff and 0xfffffffe)
+        self.set_kn(v, lanes.iter().fold(NOT_NAN | FINITE, |k, &x| k & known_of(x)));
         let ma = self.cond(i.cond_add);
         let mm = self.cond(i.cond_mul);
         self.write_result(i, i.waddr_add, !i.ws, v, ma, false, true, None)?;
@@ -812,11 +917,14 @@ impl Lower {
 
     /// One instruction, or None (and nothing of it) if blocks cannot have it.
     fn mark(&self) -> LMark {
-        (self.b.mark(), self.fetch.len(), self.nargs, self.ninputs, self.qpu_num, self.effects.len(), self.blocked)
+        (self.b.mark(), self.fetch.len(), self.nargs, self.ninputs, self.qpu_num, self.effects.len(), self.blocked, self.regs)
     }
     fn reset(&mut self, m: LMark) {
-        let (mark, nf, na, ni, q, ne, bl) = m;
+        let (mark, nf, na, ni, q, ne, bl, regs) = m;
         self.b.reset(mark);
+        // (ids from here on are made again: what was known of them goes)
+        self.known.truncate(self.b.len());
+        self.regs = regs;
         self.fetch.truncate(nf);
         self.effects.truncate(ne);
         (self.nargs, self.ninputs, self.qpu_num, self.blocked) = (na, ni, q, bl);
@@ -867,7 +975,7 @@ impl Lower {
         };
         if let Some(f) = r4 {
             let v = self.input(f)?;
-            self.b.store_all(ACC + 4, v);
+            self.st_all(ACC + 4, v);
         }
         Some(())
     }
@@ -880,7 +988,7 @@ pub fn lower(words: &[u64]) -> (usize, simd_jit::Block, Vec<Fetch>) {
     (n, l.b.finish(), l.fetch)
 }
 
-type LMark = (simd_jit::Mark, usize, u16, u16, Option<u16>, usize, u8);
+type LMark = (simd_jit::Mark, usize, u16, u16, Option<u16>, usize, u8, [u8; NREGS]);
 
 /// The lowering of the longest run of instructions blocks can have (`word(k)`: the k-th from
 /// the start), at most `MAX_INSNS`: how many, and whether the program ends with them. A program

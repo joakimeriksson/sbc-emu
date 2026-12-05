@@ -436,10 +436,39 @@ pairs (host load 12–14; the times are higher than in the table, the ratios are
 | shading (phong) | 1693, 1699 ms | 2362, 2279 ms (+37%) | 1930, 2057 ms (+18%) |
 | bump (high-poly) | 2098, 2126 ms | 2634, 2622 ms (+24%) | 2350, 2367 ms (+12%) |
 
-What stays is the NaN rules' cost, which the switch keeps: about 5 IR operations on each `fmul`
-and 9 on each `fadd`/`fsub` (phong's fragment shader: 623 IR nodes on main, 1479 by default, 1200
-with the switch). With the switch the GLES 2 scenes' frames and the GLES2 compositor's (the
-desktop capture) are the same as before the hardware rules, pixel for pixel.
+What stays is the NaN rules' cost, which the switch keeps. With the switch the GLES 2 scenes'
+frames and the GLES2 compositor's (the desktop capture) are the same as before the hardware rules,
+pixel for pixel.
+
+**Fewer NaN rules.** The lowering (`jit.rs`, `Lower::known`) keeps, for each IR value and each
+register through the block's writes, whether it can be a NaN (and whether it can be an
+infinity), and leaves the NaN rule out for an operand that cannot: an `fmul` result (never a NaN
+under these rules), an `itof` result, a constant, small immediate or load immediate that is no
+NaN (the per-element signed ones are not: -1 is 0xffffffff), a move of such a value (`or x, x`,
+`fmax x, x`, `v8min x, x`), and an `fadd`/`fsub` of two values that are no NaN, one of them
+finite. Everything else is unknown: what a block reads from registers it did not write,
+uniforms, varyings, the TMU's and the SFU's results, tile-buffer loads, any unpack or pack; a
+conditional write keeps only what both values have in common. `fold` already makes each value's
+NaN test once per block; the test is now one float compare (`x == x`), made on the operand as
+read (also for `fsub`, which flips the sign after), a square's infinity is +Inf, and `x + x`
+tests x once. `jit_known_not_nan_does_not_overclaim` checks a register known clean and then
+loaded with a NaN uniform, a conditional NaN write and the per-element -1 (the random program
+check found that one). Phong's fragment shader: 623 IR nodes on main; with the hardware's rules
+1479 before this, 1315 with the analysis, 1229 with the shared tests, 1210 with the one-compare
+test (931 with the switch, 1200 before). What remains is the truncation itself (about 10 IR
+operations on each `fadd`/`fsub`: TwoSum, the step back, the +0) and the NaN rules on operands
+that come from varyings, uniforms or the SFU (34 of phong's 60 `fmul` keep theirs). One thread,
+two pairs (host load 7–9), the means:
+
+| Scene | main | hardware rules, before | after | `SBC_VC4_IEEE_ADD=1`, after |
+|---|---|---|---|---|
+| shading (phong) | 955 ms | 1337 ms (+40%) | 1251 ms (+31%) | 1079 ms (+13%) |
+| bump (high-poly) | 1180 ms | 1429 ms (+21%) | 1379 ms (+17%) | 1263 ms (+7%) |
+| refract | 1808 ms | 2143 ms (+19%) | 2065 ms (+14%) | 1929 ms (+7%) |
+| terrain | 5950 ms | 6342 ms (+7%) | 6307 ms (+6%) | 6013 ms (+1%) |
+
+The frames are the same as before the analysis, with the JIT and without, and with the switch
+the same as main's (every capture above, pixel for pixel).
 
 ## Results in the guest
 
