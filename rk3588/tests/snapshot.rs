@@ -327,3 +327,18 @@ fn linux_boot() {
     assert!(console.contains("orangepi5#"), "{}", &console[console.len().saturating_sub(300)..]);
     eprintln!("{points} points");
 }
+
+/// A Radxa CM5's snapshot restores into a CM5, to the byte, and not into an Orange Pi 5 (whose
+/// guest was given another device tree), nor the other way round.
+#[test]
+fn board_is_part_of_the_snapshot() {
+    let cm5 = |mut m: Machine| { m.board = rk3588::BoardModel::RadxaCm5; m };
+    let mut m = cm5(bare(2));
+    run(&mut m, 20_000);
+    check(&mut m, cm5(blank(2)), 50_000, "CM5 into CM5");
+    let file = m.save().unwrap();
+    let err = blank(2).restore(&file).unwrap_err();
+    assert!(err.contains("radxa-cm5"), "{err}");
+    let opi5 = bare(2).save().unwrap();
+    assert!(cm5(blank(2)).restore(&opi5).is_err());
+}
