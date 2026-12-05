@@ -1,0 +1,27 @@
+# The Radxa CM5 boots to a shell (scripts/radxa-cm5-fixture.sh):
+#   sbc-emu run --board radxa-cm5 --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
+#     --script scripts/radxa-cm5-shell.txt
+# Proves the console, the generated DT (the module's compatible), all eight cores, the timer, a
+# filesystem, the kernel modules the carriers need, Ethernet and a reboot.
+wait-serial cm5#
+serial uname -a; cat /proc/device-tree/model; echo; tr '\0' ' ' < /proc/device-tree/compatible; echo\r
+wait-serial radxa,cm5 rockchip,rk3588s
+serial printf 'CPUS_%s' $(grep -c ^processor /proc/cpuinfo); echo\r
+wait-serial CPUS_8
+serial sleep 1; printf 'TIMER_%s' OK; echo\r
+wait-serial TIMER_OK
+serial echo rockchip-test > /tmp/probe; test "$(cat /tmp/probe)" = rockchip-test && printf 'FS_%s' OK; echo\r
+wait-serial FS_OK
+serial f=0; for m in spi-rockchip gpio-rockchip i2c-rk3x i2c-dev mcp251xfd can-raw vcan st_lsm6dsx_i2c dwmac-generic; do modprobe $m || f=1; done; lsmod | cut -d' ' -f1 | sort | tr '\n' ' '; echo; [ $f = 0 ] && printf 'MODULES_%s' OK; echo\r
+wait-serial MODULES_OK
+serial ip link add dev vcan0 type vcan && ip link set vcan0 up && printf 'VCAN_%s' OK; echo\r
+wait-serial VCAN_OK
+# the DWMAC probes, its PHY reports the emulated link (--net local or nat)
+serial ip link set eth0 up; sleep 3; printf 'ETH_%s_%s' $(cat /sys/class/net/eth0/operstate) $(cat /sys/class/net/eth0/carrier); echo\r
+wait-serial ETH_up_1
+serial reboot -f\r
+wait-serial Booting Linux on physical CPU
+wait-serial cm5#
+serial printf 'REBOOT_%s' OK; echo\r
+wait-serial REBOOT_OK
+serial poweroff -f\r

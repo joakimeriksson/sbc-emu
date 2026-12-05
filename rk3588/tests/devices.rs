@@ -350,3 +350,29 @@ fn hdmi_display_chain_for_rockchipdrm() {
     // until Linux drives VOP2, the monitor shows the firmware's framebuffer
     assert_eq!(m.soc.shown_size(),Some((1280,720)));
 }
+
+#[test]
+fn radxa_cm5_device_tree_is_the_module_alone() {
+    use emu_core::fdt::Node;
+    use rk3588::{boot::{device_tree_for, Hardware}, BoardModel};
+    let hw=|board|Hardware{board,cpus:8,sd:true,..Default::default()};
+    let parse=|dt:Vec<u8>|Node::parse(&dt).unwrap();
+    fn child<'a>(n:&'a Node,name:&str)->Option<&'a Node>{n.children.iter().find(|c|c.name==name)}
+    let cm5=parse(device_tree_for(1<<30,"",None,&hw(BoardModel::RadxaCm5)));
+    let names:Vec<&str>=cm5.children.iter().map(|c|c.name.as_str()).collect();
+    // mainline rk3588s-radxa-cm5.dtsi's compatible; the module's GMAC1 as rgmii-id
+    assert_eq!(cm5.prop("compatible").unwrap(),b"radxa,cm5\0rockchip,rk3588s\0");
+    let eth=child(&cm5,"ethernet@fe1c0000").expect("the CM5's Ethernet");
+    assert_eq!(eth.prop("phy-mode").unwrap(),b"rgmii-id\0");
+    assert!(child(&cm5,"serial@feb50000").is_some());
+    // none of the Orange Pi 5's board devices, even with a card in its (absent) slot
+    for gone in ["usb@fcd00000","mmc@fe2c0000","analog-sound","hdmi0-sound"] {
+        assert!(!names.contains(&gone),"{gone} in the CM5's DT: {names:?}");
+    }
+    assert!(!names.iter().any(|n|n.starts_with("pcie@")),"{names:?}");
+    // the Orange Pi 5 keeps all of them
+    let opi5=parse(device_tree_for(1<<30,"",None,&hw(BoardModel::OrangePi5)));
+    assert_eq!(opi5.prop("compatible").unwrap(),b"xunlong,orangepi-5\0rockchip,rk3588s\0");
+    for kept in ["usb@fcd00000","mmc@fe2c0000","analog-sound"] { assert!(child(&opi5,kept).is_some(),"{kept}"); }
+    assert_eq!(child(&opi5,"ethernet@fe1c0000").unwrap().prop("phy-mode").unwrap(),b"rgmii-rxid\0");
+}

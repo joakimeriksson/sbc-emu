@@ -1,6 +1,7 @@
 //! Linux arm64 direct boot with a reduced RK3588S DT, not the vendor firmware chain.
+//! The DT follows the board (`BoardModel`): the Orange Pi 5's devices, or the Radxa CM5's.
 use emu_core::fdt::Fdt;
-use crate::Machine;
+use crate::{BoardModel, Machine};
 
 pub const DEFAULT_CMDLINE:&str="console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfeb50000 8250.nr_uarts=3 rdinit=/init loglevel=7";
 pub const DTB:u64=0x03f0_0000;
@@ -11,6 +12,8 @@ pub const INITRD:u64=0x0400_0000;
 /// What the reduced DT describes besides the fixed devices.
 #[derive(Clone, Debug, Default)]
 pub struct Hardware {
+    /// the board, which decides the root compatible and the board-level devices
+    pub board: BoardModel,
     /// a microSD card is in the slot (the DW MMC node)
     pub sd: bool,
     /// the Mali-G610 node (`--gpu probe`)
@@ -22,7 +25,7 @@ pub struct Hardware {
 }
 impl Hardware {
     pub fn of(m:&Machine)->Self {
-        Self{sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout}
+        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout}
     }
 }
 
@@ -33,8 +36,13 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     let (sd,gpu,cpus)=(hw.sd,hw.gpu,hw.cpus);
     let mut f=Fdt::default();
     f.begin("");
-    f.strs("compatible", &["xunlong,orangepi-5","rockchip,rk3588s"]);
-    f.str("model","Orange Pi 5 (sbc-emu reduced RK3588S DT)");
+    let opi5=hw.board==BoardModel::OrangePi5;
+    match hw.board {
+        BoardModel::OrangePi5=>{f.strs("compatible", &["xunlong,orangepi-5","rockchip,rk3588s"]);f.str("model","Orange Pi 5 (sbc-emu reduced RK3588S DT)");}
+        // the module itself, as mainline's rk3588s-radxa-cm5.dtsi (Linux 7.0) has it; carriers
+        // add their own compatible in front
+        BoardModel::RadxaCm5=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Radxa CM5 (sbc-emu reduced RK3588S DT)");}
+    }
     f.cells("#address-cells",&[2]); f.cells("#size-cells",&[2]); f.cells("interrupt-parent",&[1]);
     f.begin("aliases");f.str("serial2","/serial@feb50000");f.end();
     f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path","serial2:1500000n8");
@@ -113,9 +121,12 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     f.cells("reg",&[0,0xfe1c0000,0,0x10000]); f.cells("interrupts",&[0,234,4]);
     f.str("interrupt-names","macirq"); f.cells("clocks",&[2,2]); f.strs("clock-names",&["stmmaceth","pclk"]);
     f.prop("local-mac-address",&[0x52,0x54,0x00,0x12,0x34,0x56]);
-    f.str("phy-mode","rgmii-rxid"); f.cells("phy-handle",&[3]);
+    f.str("phy-mode",if opi5 {"rgmii-rxid"} else {"rgmii-id"}); f.cells("phy-handle",&[3]);
     f.begin("mdio"); f.str("compatible","snps,dwmac-mdio"); f.cells("#address-cells",&[1]); f.cells("#size-cells",&[0]);
     f.begin("ethernet-phy@1"); f.cells("reg",&[1]); f.cells("phandle",&[3]); f.end(); f.end(); f.end();
+    // The rest is the Orange Pi 5's: its USB-A port, M.2 slot, audio, HDMI and microSD. A CM5
+    // carrier wires its own (the CM5's eMMC is not modelled).
+    if !opi5 { f.end(); return f.finish(); }
     // The USB 3.0 host (usb_host2_xhci): the board's USB-A port. Its DWC3 glue is left in
     // host mode by the firmware, so Linux sees a platform xHCI.
     f.begin("usb@fcd00000");f.str("compatible","generic-xhci");

@@ -7,7 +7,6 @@
 use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
-const BOARD: &str = "orangepi5";
 /// Of the layout: raise it when what is saved changes.
 const VERSION: u32 = 3;
 
@@ -73,13 +72,14 @@ impl Machine {
     /// that writes through to its image).
     pub fn save(&self) -> Result<Vec<u8>, String> {
         snap::check_disk(self.soc.mmc.card.disk.as_deref())?;
-        Ok(snap::pack(BOARD, VERSION, &self.state()))
+        // the board's id is the snapshot's board: an Orange Pi 5's does not restore into a CM5
+        Ok(snap::pack(self.board.id(), VERSION, &self.state()))
     }
 
     /// The state in a snapshot, unpacked.
     pub fn state(&self) -> Vec<u8> {
         let Self {
-            cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, multi: _,
+            board: _, cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, multi: _,
             #[cfg(not(target_arch = "wasm32"))]
             mt: _,
             irqs, exceptions, breakpoints: _,
@@ -108,7 +108,7 @@ impl Machine {
             self.soc.usb.storage.as_ref().map_or(0, |s| s.disk.sectors()),
         ];
         let limit = snap::limit(self.soc.ram.len(), disks.iter().sum());
-        self.load_state(&snap::unpack(BOARD, VERSION, limit, file).map_err(|e| e.0)?).map_err(|e| e.0)
+        self.load_state(&snap::unpack(self.board.id(), VERSION, limit, file).map_err(|e| e.0)?).map_err(|e| e.0)
     }
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), SnapError> {
