@@ -174,14 +174,16 @@ pub fn boot_linux(m: &mut Machine, opensbi: &[u8], kernel: &[u8], stock_dtb: &[u
 }
 
 /// The board's 24C04 EEPROM in StarFive's HAT-style format, which U-Boot reads to tell the
-/// board (`XOPIRV`) and its DRAM size: a header (`SFVF`), the vendor atom with the product
+/// board (its SPL picks the device tree by the product ID: `XOPIRV`, or `VF7110B` for the
+/// VisionFive 2 v1.3B) and its DRAM size: a header (`SFVF`), the vendor atom with the product
 /// string, and the custom atom with the PCB revision and MAC addresses, each with U-Boot's
 /// CRC-16. The rest reads as erased.
-pub fn board_eeprom(ram_bytes: u64) -> [u8; 512] {
+pub fn board_eeprom(board: crate::Board, ram_bytes: u64) -> [u8; 512] {
     let mut e = [0xffu8; 512];
     // U-Boot knows the board's DRAM sizes only (2, 4, 8 or 16 GiB): the largest that fits
     let gib = eeprom_ram_gib(ram_bytes);
-    let pstr = format!("XOPIRVA1-2450-D{gib:03X}E000-00000001");
+    let vf2 = board == crate::Board::VisionFive2;
+    let pstr = if vf2 { format!("VF7110B1-2253-D{gib:03X}E000-00000001") } else { format!("XOPIRVA1-2450-D{gib:03X}E000-00000001") };
     let mut out = Vec::new();
     // header: signature, format version (2, as U-Boot writes it), reserved, number of
     // atoms, total length
@@ -196,7 +198,7 @@ pub fn board_eeprom(ram_bytes: u64) -> [u8; 512] {
     a1.extend_from_slice(&0u16.to_le_bytes());
     a1.extend_from_slice(&[32, 32]);
     let mut vstr = [0u8; 32];
-    let vendor = b"Shenzhen Xunlong Software Co.";
+    let vendor: &[u8] = if vf2 { b"StarFive Technology Co., Ltd." } else { b"Shenzhen Xunlong Software Co." };
     vstr[..vendor.len()].copy_from_slice(vendor);
     a1.extend_from_slice(&vstr);
     let mut p = [0u8; 32];
@@ -205,9 +207,10 @@ pub fn board_eeprom(ram_bytes: u64) -> [u8; 512] {
     // atom 4, custom data: format version, PCB and BOM revision, MAC0/MAC1, Wi-Fi/BT module
     let mut a4 = Vec::new();
     a4.extend_from_slice(&2u16.to_le_bytes());
-    a4.extend_from_slice(&[0xa1, b'A']);
-    a4.extend_from_slice(&[0x6c, 0xcf, 0x39, 0x6c, 0xde, 0xad]);
-    a4.extend_from_slice(&[0x6c, 0xcf, 0x39, 0x6c, 0xde, 0xae]);
+    let (pcb, mac) = if vf2 { (0xb2, 0x5f) } else { (0xa1, 0x6c) };
+    a4.extend_from_slice(&[pcb, b'A']);
+    a4.extend_from_slice(&[0x6c, 0xcf, 0x39, mac, 0xde, 0xad]);
+    a4.extend_from_slice(&[0x6c, 0xcf, 0x39, mac, 0xde, 0xae]);
     a4.extend_from_slice(&[1, 0]);
     for (ty, count, data) in [(1u16, 1u16, a1), (4, 2, a4)] {
         let start = out.len();
@@ -390,16 +393,19 @@ mod tests {
 
     #[test]
     fn eeprom_identifies_the_board() {
-        let e = board_eeprom(4 << 30);
-        assert_eq!(&e[0..4], b"SFVF");
-        // atom 1's product string starts at 12 + 8 + 16 + 2 + 2 + 2 + 32
-        let pstr = &e[74..74 + 31];
-        assert!(pstr.starts_with(b"XOPIRV"));
-        // U-Boot's DDR size: hex digits at pstr[14..], bits 23:16
-        let hex = std::str::from_utf8(&pstr[14..22]).unwrap();
-        assert_eq!((u32::from_str_radix(hex, 16).unwrap() >> 16) & 0xff, 4);
-        // each atom's CRC-16 covers its header and data
-        assert_eq!(u16::from_le_bytes([e[106], e[107]]), crc16(&e[12..106]));
-        assert_eq!(u16::from_le_bytes([e[134], e[135]]), crc16(&e[108..134]));
+        // U-Boot SPL's device tree for each: the product ID's prefix
+        for (board, id) in [(crate::Board::OrangePiRv, &b"XOPIRV"[..]), (crate::Board::VisionFive2, b"VF7110B")] {
+            let e = board_eeprom(board, 4 << 30);
+            assert_eq!(&e[0..4], b"SFVF");
+            // atom 1's product string starts at 12 + 8 + 16 + 2 + 2 + 2 + 32
+            let pstr = &e[74..74 + 31];
+            assert!(pstr.starts_with(id));
+            // U-Boot's DDR size: hex digits at pstr[14..], bits 23:16
+            let hex = std::str::from_utf8(&pstr[14..22]).unwrap();
+            assert_eq!((u32::from_str_radix(hex, 16).unwrap() >> 16) & 0xff, 4);
+            // each atom's CRC-16 covers its header and data
+            assert_eq!(u16::from_le_bytes([e[106], e[107]]), crc16(&e[12..106]));
+            assert_eq!(u16::from_le_bytes([e[134], e[135]]), crc16(&e[108..134]));
+        }
     }
 }

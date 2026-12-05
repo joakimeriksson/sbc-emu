@@ -1,9 +1,9 @@
-//! Orange Pi RV (StarFive JH7110) serial bring-up adapter: OpenSBI `fw_dynamic` and a
-//! RISC-V Linux `Image` with the distribution's device tree, loaded as the board's U-Boot
-//! would load them.
+//! Orange Pi RV and VisionFive 2 (StarFive JH7110) serial bring-up adapter: OpenSBI
+//! `fw_dynamic` and a RISC-V Linux `Image` with the distribution's device tree, loaded as the
+//! board's U-Boot would load them, or the board's own firmware.
 use crate::{arg, serial_board::{self, RunConfig, SerialBoard}, vnc::Screen};
 use sbc_machine::Machine as HostMachine;
-use starfive_jh7110::{boot, display::{Display, Mode}, AudioSource, HartState, Machine};
+use starfive_jh7110::{boot, display::{Display, Mode}, AudioSource, Board, HartState, Machine};
 use std::process::ExitCode;
 
 impl SerialBoard for Machine {
@@ -83,8 +83,10 @@ impl SerialBoard for Machine {
         if self.soc.display.frames > 0 {
             eprintln!("[{tag}] HDMI: {} frames", self.soc.display.frames);
         }
-        if self.soc.gmac0.tx_frames + self.soc.gmac0.rx_frames > 0 {
-            eprintln!("[{tag}] Ethernet: {} frames sent, {} received", self.soc.gmac0.tx_frames, self.soc.gmac0.rx_frames);
+        for (k, g) in [&self.soc.gmac0, &self.soc.gmac1].into_iter().enumerate() {
+            if g.tx_frames + g.rx_frames > 0 {
+                eprintln!("[{tag}] Ethernet (GMAC{k}): {} frames sent, {} received", g.tx_frames, g.rx_frames);
+            }
         }
         if self.soc.sec.ops > 0 {
             eprintln!("[{tag}] PKA: {} operations", self.soc.sec.ops);
@@ -112,7 +114,10 @@ impl Screen for Machine {
         self.soc.render(out)
     }
     fn name(&self) -> &'static str {
-        "sbc-emu: Orange Pi RV"
+        match self.soc.board {
+            Board::OrangePiRv => "sbc-emu: Orange Pi RV",
+            Board::VisionFive2 => "sbc-emu: VisionFive 2",
+        }
     }
     fn key(&mut self, usage: u8, down: bool) {
         self.soc.usb.kbd.key(usage, down);
@@ -125,17 +130,17 @@ impl Screen for Machine {
     }
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    match execute(args) {
+pub(crate) fn run(args: &[String], board: Board) -> ExitCode {
+    match execute(args, board) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("[orangepi-rv] {e}");
+            eprintln!("[{}] {e}", board.id());
             ExitCode::FAILURE
         }
     }
 }
 
-fn execute(args: &[String]) -> Result<(), String> {
+fn execute(args: &[String], board: Board) -> Result<(), String> {
     // --smp N (1-4) starts N of the four U74 harts; the shared validation allows only 1.
     let smp: usize = arg(args, "--smp").map_or(Ok(4), |s| s.parse().map_err(|_| "--smp 1|2|3|4"))?;
     if !(1..=4).contains(&smp) {
@@ -175,7 +180,10 @@ fn execute(args: &[String]) -> Result<(), String> {
     let (kernel, dtb, firmware) = if direct {
         (
             read(arg(args, "--kernel").unwrap())?,
-            read(arg(args, "--dtb").ok_or("--dtb jh7110-orangepi-rv.dtb is required with --kernel")?)?,
+            read(arg(args, "--dtb").ok_or(match board {
+                Board::OrangePiRv => "--dtb jh7110-orangepi-rv.dtb is required with --kernel",
+                Board::VisionFive2 => "--dtb jh7110-starfive-visionfive-2-v1.3b.dtb is required with --kernel",
+            })?)?,
             read(arg(args, "--firmware").ok_or("--firmware fw_dynamic.bin (OpenSBI, generic platform) is required with --kernel")?)?,
         )
     } else {
@@ -204,7 +212,7 @@ fn execute(args: &[String]) -> Result<(), String> {
     if !direct && can_boot && !restore {
         uboot_ram()?;
     }
-    let config = RunConfig::from_args("orangepi-rv", args)?;
+    let config = RunConfig::from_args(board.id(), args)?;
     // The microSD card survives guest reboots (one disk shared by the successive machines).
     let persist = args.iter().any(|a| a == "--sd-persist");
     let disk = arg(args, "--sd")
@@ -220,7 +228,7 @@ fn execute(args: &[String]) -> Result<(), String> {
     // the machine restored into is not booted first; when the guest reboots, a new one is
     let restored = std::cell::Cell::new(false);
     let make_machine = || -> Result<Machine, String> {
-        let mut m = Machine::new(ram);
+        let mut m = Machine::with_board(board, ram);
         m.set_jit(jit);
         if let Some(path) = usb_drive {
             let d = crate::disk::CowFile::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -263,9 +271,15 @@ fn execute(args: &[String]) -> Result<(), String> {
         let blob = boot::prepare_device_tree(&dtb, ram as u64, cmdline, range, fb)?;
         std::fs::write(path, blob).map_err(|e| format!("{path}: {e}"))?;
     }
+    let board_devices = match board {
+        Board::OrangePiRv => "Gigabit Ethernet (GMAC0 + YT8531C), HDMI (DC8200 + Inno HDMI), USB 3.0 (PCIe + VL805 xHCI: keyboard, tablet, --usb-drive), M.2 NVMe (--nvme), Wi-Fi and Bluetooth (AP6256)",
+        Board::VisionFive2 => "two Gigabit Ethernet ports (GMAC0 + YT8531C on --net; GMAC1 + YT8531C, no cable), HDMI (DC8200 + Inno HDMI), USB 3.0 (PCIe + VL805 xHCI: keyboard, tablet, --usb-drive), M.2 NVMe (--nvme), an empty eMMC socket",
+    };
     eprintln!(
-        "[orangepi-rv] experimental StarFive JH7110: {} (RV64GC, Sv39, {}), CLINT, PLIC, UART0, \
-         clock/reset generators, microSD (DW MMC), Gigabit Ethernet (GMAC0 + YT8531C), HDMI (DC8200 + Inno HDMI), USB 3.0 (PCIe + VL805 xHCI: keyboard, tablet, --usb-drive), M.2 NVMe (--nvme), Wi-Fi and Bluetooth (AP6256), audio (PWM DAC and HDMI I2S, --audio-out), I2C, PKA; OpenSBI from --firmware, or the boot ROM, U-Boot SPL and U-Boot from --sd; other devices are stubs",
+        "[{}] experimental StarFive JH7110 ({}): {} (RV64GC, Sv39, {}), CLINT, PLIC, UART0, \
+         clock/reset generators, microSD (DW MMC), {board_devices}, audio (PWM DAC and HDMI I2S, --audio-out), I2C, PKA; OpenSBI from --firmware, or the boot ROM, U-Boot SPL and U-Boot from --sd; other devices are stubs",
+        board.id(),
+        board.name(),
         // a restored machine's harts are the snapshot's; --smp applies when the guest reboots
         if restore { "the snapshot's U74 harts".to_string() } else { format!("{smp} of 4 U74 harts") },
         crate::cpu_backend(jit)

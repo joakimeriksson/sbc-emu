@@ -1,0 +1,70 @@
+# StarFive VisionFive 2 (JH7110)
+
+`--board visionfive2` is a StarFive VisionFive 2, PCB revision v1.3B, with 4 GiB of RAM by
+default (`--ram-mb` changes it). It is the same StarFive JH7110 machine as the
+[Orange Pi RV](orangepi-rv.md): the four U74 harts, the clocks, the PLIC and CLINT, the microSD
+slot, HDMI, the VL805 USB 3.0 controller on PCIe0, the M.2 slot on PCIe1, the AXP15060 PMIC,
+the SPI NOR flash and the audio outputs are the same code. What differs is how the board is
+wired, and that is all this board adds (`starfive_jh7110::Board::VisionFive2`).
+
+Experimental.
+
+## What works
+
+Tested with the mainline kernel (Alpine `linux-stable` 7.1.5) and the mainline device tree
+`jh7110-starfive-visionfive-2-v1.3b.dtb`, both unmodified:
+
+| What | How it was tested | Script |
+|---|---|---|
+| Serial shell | OpenSBI (`fw_dynamic`) and the kernel loaded as U-Boot would load them; `Machine model: StarFive VisionFive 2 v1.3B`, four harts, Sv39, 3.9 GiB free, four shell jobs in parallel | `scripts/visionfive2-shell.txt` |
+| microSD | the card's ext4 mounts; a 2 MiB file written by the guest verifies after dropping the page cache. The card detect (GPIO41) is active low on this board | `scripts/visionfive2-board.txt` |
+| Ethernet | both GMACs with a Motorcomm YT8531C each. The first port is on sbc-net's network (`--net`): `Link is Up - 1Gbps/Full`, a DHCP lease, an HTTP fetch through the NAT. The second has no cable: `carrier` 0 | `scripts/visionfive2-board.txt` |
+| USB 3.0 | the VL805 on PCIe0: keyboard, tablet and a `--usb-drive` stick, which mounts | `scripts/visionfive2-board.txt` |
+| M.2 NVMe | `--nvme IMAGE` on PCIe1: the drive mounts | `scripts/visionfive2-board.txt` |
+| HDMI | the firmware framebuffer under `simpledrm`, 1280x720 | `scripts/visionfive2-board.txt` |
+| Boot chain | from the microSD card: the boot ROM loads U-Boot SPL 2026.10; SPL reads the board EEPROM and picks the v1.3B device tree by its product ID (`VF7110B1-…`); U-Boot prints `Model: StarFive VisionFive 2 v1.3B` and both Ethernet ports, and boots Linux from the card's `extlinux.conf`. Linux gets the EEPROM's MAC addresses on both ports | `scripts/visionfive2-uboot.txt` |
+
+```sh
+scripts/visionfive2-fixture.sh        # the kernel, OpenSBI and initramfs are the Orange Pi RV's
+F=cache/visionfive2
+sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $F/Image \
+    --dtb $F/jh7110-starfive-visionfive-2-v1.3b.dtb --initrd $F/initramfs.cpio.gz
+```
+
+The initramfs is the Orange Pi RV's, so its prompt reads `orangepi-rv#`.
+
+For the boot chain, `scripts/orangepi-rv-uboot.sh` builds U-Boot (its
+`starfive_visionfive2_defconfig` knows both boards), and `scripts/visionfive2-uboot.sh` makes
+a VisionFive 2 card from the Orange Pi RV's: the same SPL and U-Boot, with `extlinux.conf`
+pointing at the v1.3B device tree.
+
+## How it differs from the Orange Pi RV
+
+- **Board EEPROM** (24C04 on I2C5): vendor `StarFive Technology Co., Ltd.`, product ID
+  `VF7110B1-2253-D004E000-00000001` (`D004`: 4 GiB, from `--ram-mb`), PCB revision 0xb2,
+  MAC addresses 6c:cf:39:5f:de:ad and :ae. U-Boot SPL picks the device tree by the product
+  ID's first seven characters.
+- **Second Ethernet port:** GMAC1 has a YT8531C at MDIO address 0 too. No network is behind it:
+  its link stays down, as with no cable, and what it sends is dropped.
+- **SDIO0** is the eMMC socket, empty: Linux reports `mmc0: Failed to initialize a
+  non-removable card`, as on a board without an eMMC module. The Orange Pi RV has its Wi-Fi
+  module there; the VisionFive 2 has no Wi-Fi or Bluetooth.
+- **microSD card detect** (GPIO41) is active low.
+- **USB0**, the Cadence USB 3.0 dual-role controller behind the USB-C port, is enabled in the
+  device tree as a USB device (`dr_mode = "peripheral"`). Its OTG registers are modelled
+  enough for the driver's probe: the mode straps the glue driver writes to the STG syscon,
+  and the controller ready for the role asked for. Alpine's kernel has the controller's host
+  driver but not its device driver, so it refuses the device strap (`Incorrect DRD
+  configuration`), as it would on the board.
+
+## Known not to work, not tried
+
+- Canonical's Ubuntu 24.04.5 image, whose own `loader1`/`loader2` know the VisionFive 2: not
+  tried yet. Nor StarFive's Debian images or their 6.6 BSP kernel.
+- eMMC: the socket is always empty.
+- USB device mode on the USB-C port: no device controller model (the registers read back).
+- The PowerVR GPU, audio and the SPI flash boot (`--spi-flash`): the same code as on the
+  Orange Pi RV, not tested with this board's device tree.
+- Not on the browser page.
+- The real board's details beyond revision v1.3B (RAM size, a boot log, its EEPROM contents)
+  have not been compared yet: the EEPROM here follows U-Boot's format, not a dump.

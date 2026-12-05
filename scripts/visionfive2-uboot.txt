@@ -1,0 +1,22 @@
+# VisionFive 2 v1.3B booting from its microSD card through the real boot chain: the boot ROM
+# loads U-Boot SPL into the L2 LIM; SPL reads the board EEPROM (product ID VF7110B1-...),
+# loads OpenSBI and U-Boot with the v1.3B device tree; U-Boot finds both Ethernet ports and
+# the card's extlinux.conf, and boots mainline Linux, giving it the EEPROM's MAC addresses.
+#   scripts/visionfive2-uboot.sh; sbc-emu run --board visionfive2 --sd cache/visionfive2/uboot/sdcard.img \
+#       --script scripts/visionfive2-uboot.txt
+wait-serial U-Boot SPL 2026.10
+wait-serial Trying to boot from MMC2
+wait-serial Model: StarFive VisionFive 2 v1.3B
+wait-serial eth1: ethernet@16040000
+wait-serial Retrieving file: /boot/jh7110-starfive-visionfive-2-v1.3b.dtb
+wait-serial Starting kernel
+wait-serial Machine model: StarFive VisionFive 2 v1.3B
+wait-serial JH7110_BOOT_OK
+serial cat /sys/class/net/eth0/address /sys/class/net/eth1/address | sed 's/^/MAC_/'\n
+wait-serial MAC_6c:cf:39:5f:de:ad
+wait-serial MAC_6c:cf:39:5f:de:ae
+serial ip link set eth0 up; sleep 3; udhcpc -i eth0 -n -q -t 5 2>&1 | tail -1 | sed 's/ obtained.*/ DHCP_OK/'\n
+wait-serial DHCP_OK
+serial echo UBOOT_""DONE\n
+wait-serial UBOOT_DONE
+quit
