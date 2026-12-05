@@ -157,8 +157,15 @@ describes the AArch64 backend.
   enter the write micro-TLB, so every store to them (from any core) takes the slow path and
   drops their blocks on all cores; the SD controller's DMA and image loads report the RAM
   they write.
-- TLB maintenance by MVA drops one page (or the whole MiB if it came from a section) instead
-  of the whole TLB, which the interpreter benefits from too.
+- TLB maintenance by MVA drops one page (or the whole MiB if it came from a section, everything
+  if a supersection is cached) instead of the whole TLB, which the interpreter benefits from
+  too. Inner-shareable maintenance reaches the other cores as what it is: a TLBIMVAIS drops
+  that page there too, not their whole TLBs (Linux issues about 2 million of them in
+  `scripts/orangepi-one-shell.txt`; flushing three TLBs for each took 60% of the host time). A
+  full flush rewrites only the entries filled since the last one (of the TLB and the
+  micro-TLBs), and invalidation by MVA looks at one TLB slot unless a section of that MiB may be
+  cached. The TLB is not tagged with ASIDs: TLBIASID, CONTEXTIDR and TTBR writes drop
+  everything (`arm-a32/tests/tlb.rs`).
 
 `arm-a32/tests/jit_diff.rs` runs random A32 and Thumb blocks (every operand form and
 condition, IT blocks, all load/store forms) once interpreted and once compiled from the same

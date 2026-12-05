@@ -1,4 +1,4 @@
-use crate::mmu::{Access, TlbEntry, Utlb, TLB_ENTRIES, UT};
+use crate::mmu::{Access, Tlb, TlbOp, Utlb, UT};
 use crate::model::{CpuModel, CORTEX_A7};
 use emu_core::{Bus, Core, Trap};
 
@@ -34,8 +34,8 @@ pub struct Cpu {
     /// addresses are computed from these in both instruction sets.
     pub(crate) cur_pc: u32,
     pub(crate) cur_size: u32,
-    /// Set by inner-shareable TLB maintenance; the machine flushes the other cores' TLBs
-    /// and clears it.
+    /// Set by inner-shareable TLB maintenance; the machine applies it to the other cores'
+    /// TLBs (`take_tlb_broadcast`, `tlb_apply`), which clears it.
     pub tlb_broadcast: bool,
     /// Set by any PC write while executing a Thumb instruction.
     pub(crate) pc_written: bool,
@@ -89,7 +89,8 @@ pub struct Cpu {
     pub csselr: u32,
     pub teecr: u32,
     pub teehbr: u32,
-    pub(crate) tlb: Vec<TlbEntry>,
+    /// The main TLB, and the bookkeeping that keeps flushes cheap (see `mmu::Tlb`).
+    pub(crate) tlb: Box<Tlb>,
     pub vfp: crate::vfp::Vfp,
     /// Take the architectural undefined-instruction exception for encodings the
     /// emulator does not implement (Linux), instead of stopping with `Trap::Unimplemented`.
@@ -214,7 +215,7 @@ impl Cpu {
             csselr: 0,
             teecr: 0,
             teehbr: 0,
-            tlb: vec![TlbEntry::INVALID; TLB_ENTRIES],
+            tlb: Tlb::new(),
             vfp: Default::default(),
             undef_to_guest: false,
             last_undef: None,
@@ -1190,11 +1191,11 @@ impl Cpu {
                     // by MVA (TLBIMVA, TLBIMVAA): this page only
                     (0, 8, 3, 1 | 3) => {
                         self.tlb_invalidate_page(value);
-                        self.tlb_broadcast = true;
+                        self.tlb_broadcast_op(TlbOp::Page(value));
                     }
                     (0, 8, 3, _) => {
                         self.tlb_flush();
-                        self.tlb_broadcast = true;
+                        self.tlb_broadcast_op(TlbOp::All);
                     }
                     (0, 8, 5 | 6 | 7, 1 | 3) => self.tlb_invalidate_page(value),
                     (0, 8, 5 | 6 | 7, _) => self.tlb_flush(),
@@ -1835,7 +1836,7 @@ emu_core::snap_struct!(Cpu {
     jit_front, el1, el0_exit, mt, watch,
 } after |c| {
     c.interp_run = false;
-    c.tlb_flush();
+    c.tlb_flush_everything();
     c.code_changed(None);
     c.jit_restart_insns();
     Ok(())

@@ -25,6 +25,7 @@ mod vfp;
 pub use model::{CpuModel, CORTEX_A12, CORTEX_A7};
 pub use vfp::Vfp;
 pub use jit::CodeWatch;
+pub use mmu::TlbOp;
 pub use el0::{Cp15, El0Access, El0Event, El0Exit, El1Host};
 
 pub use cpu::{Cpu, MODE_ABT, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_SYS, MODE_UND, MODE_USR};

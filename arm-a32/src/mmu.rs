@@ -20,9 +20,79 @@ pub(crate) struct TlbEntry {
     xn: bool,
     pxn: bool,
     section: bool,
+    /// A 16 MiB supersection (`section` is set too).
+    supersection: bool,
 }
 
 pub(crate) const TLB_ENTRIES: usize = 1024;
+
+/// How many filled slots `Tlb` remembers for a flush (more: the whole table is rewritten).
+const TLB_LOG: usize = 64;
+const UTLB_LOG: usize = 96;
+
+/// TLB maintenance an inner-shareable operation broadcasts to the other cores
+/// (`Cpu::take_tlb_broadcast`, `Cpu::tlb_apply`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TlbOp {
+    /// Every entry (TLBIALLIS, TLBIASIDIS: entries are not tagged with an ASID).
+    All,
+    /// The entries of one virtual address (TLBIMVAIS, TLBIMVAAIS).
+    Page(u32),
+}
+
+/// The main TLB and what makes flushing it cheap. Linux on four cores issues millions of
+/// inner-shareable TLBIMVAs, each one reaching every other core, whose TLBs are mostly
+/// empty: a flush rewrites only the slots filled since the last one (of this table and of
+/// the micro-TLBs), and invalidation by address looks at one slot unless a section is cached
+/// in that MiB.
+pub(crate) struct Tlb {
+    pub(crate) e: [TlbEntry; TLB_ENTRIES],
+    /// Slots of `e` filled since the last flush (`n` > `TLB_LOG`: too many to list).
+    fills: [u16; TLB_LOG],
+    n: usize,
+    /// The same for the micro-TLBs (`Cpu::utlb`).
+    ufills: [u16; UTLB_LOG],
+    un: usize,
+    /// A bit per MiB of virtual addresses: a translation from a section there may be cached
+    /// (in `e` or in the micro-TLBs). Clear: no entry of that MiB covers more than its page.
+    sections: [u64; 64],
+    any_section: bool,
+    /// A translation from a supersection may be cached (it covers 16 MiB: any invalidation
+    /// by address flushes everything).
+    supersection: bool,
+    /// The operation `tlb_broadcast` stands for (None after a snapshot: everything).
+    broadcast: Option<TlbOp>,
+}
+
+impl Tlb {
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self {
+            e: [TlbEntry::INVALID; TLB_ENTRIES],
+            fills: [0; TLB_LOG],
+            n: 0,
+            ufills: [0; UTLB_LOG],
+            un: 0,
+            sections: [0; 64],
+            any_section: false,
+            supersection: false,
+            broadcast: None,
+        })
+    }
+
+    fn insert(&mut self, slot: usize, entry: TlbEntry) {
+        self.e[slot] = entry;
+        if self.n < TLB_LOG {
+            self.fills[self.n] = slot as u16;
+        }
+        self.n = self.n.saturating_add(1);
+        if entry.section {
+            let mib = (entry.tag >> 8) as usize;
+            self.sections[mib / 64] |= 1 << (mib % 64);
+            self.any_section = true;
+            self.supersection |= entry.supersection;
+        }
+    }
+}
 
 impl TlbEntry {
     pub(crate) const INVALID: Self = Self {
@@ -33,6 +103,7 @@ impl TlbEntry {
         xn: false,
         pxn: false,
         section: false,
+        supersection: false,
     };
 }
 
@@ -66,25 +137,60 @@ pub(crate) fn utlb_table(privileged: bool, kind: usize) -> usize {
 impl Cpu {
     /// Drop every cached translation (TLB maintenance, TTBR/TTBCR/SCTLR/CONTEXTIDR writes).
     pub fn tlb_flush(&mut self) {
-        self.tlb.fill(TlbEntry::INVALID);
+        let t = &mut *self.tlb;
+        if t.n > TLB_LOG {
+            t.e.fill(TlbEntry::INVALID);
+        } else {
+            for &slot in &t.fills[..t.n] {
+                t.e[slot as usize] = TlbEntry::INVALID;
+            }
+        }
+        t.n = 0;
+        if t.any_section {
+            t.sections = [0; 64];
+            t.any_section = false;
+        }
+        t.supersection = false;
         self.utlb_flush();
+    }
+
+    /// `tlb_flush` that rewrites every entry (the tables' contents are not known: a snapshot
+    /// was restored).
+    pub(crate) fn tlb_flush_everything(&mut self) {
+        self.tlb.n = usize::MAX;
+        self.tlb.un = usize::MAX;
+        self.tlb.any_section = true;
+        self.tlb_flush();
     }
 
     /// TLB maintenance by virtual address: the cached translations of `va`'s page, and of
     /// every page of its MiB if they came from a section (the guest may be changing it).
     pub(crate) fn tlb_invalidate_page(&mut self, va: u32) {
-        let page = va >> 12;
-        let mut section = false;
-        for p in page & !0xff..(page & !0xff) + 256 {
-            let e = &mut self.tlb[p as usize % TLB_ENTRIES];
-            if e.tag == p && (p == page || e.section) {
-                section |= e.section;
-                *e = TlbEntry::INVALID;
-            }
+        let t = &mut *self.tlb;
+        if t.supersection {
+            self.tlb_flush();
+            return;
         }
-        if section {
+        let page = va >> 12;
+        let mib = (va >> 20) as usize;
+        if t.sections[mib / 64] & 1 << (mib % 64) != 0 {
+            // A section of this MiB may be cached: drop its entries from every page of the
+            // MiB, and the micro-TLBs (which may hold translations from a section whose
+            // entry here was replaced since).
+            for p in page & !0xff..(page & !0xff) + 256 {
+                let e = &mut t.e[p as usize % TLB_ENTRIES];
+                if e.tag == p && (p == page || e.section) {
+                    *e = TlbEntry::INVALID;
+                }
+            }
+            t.sections[mib / 64] &= !(1 << (mib % 64));
             self.utlb_flush();
             return;
+        }
+        // no section here: only this page's own slot can hold it
+        let e = &mut t.e[page as usize % TLB_ENTRIES];
+        if e.tag == page {
+            *e = TlbEntry::INVALID;
         }
         for t in 0..6 {
             let e = &mut self.utlb[t * UT + page as usize % UT];
@@ -94,9 +200,40 @@ impl Cpu {
         }
     }
 
+    /// Inner-shareable TLB maintenance (`op`) to pass on to the other cores.
+    pub(crate) fn tlb_broadcast_op(&mut self, op: TlbOp) {
+        let pending = if self.tlb_broadcast { self.tlb.broadcast } else { Some(op) };
+        // two operations before the machine looked: everything
+        self.tlb.broadcast = if pending == Some(op) { Some(op) } else { Some(TlbOp::All) };
+        self.tlb_broadcast = true;
+    }
+
+    /// The inner-shareable TLB maintenance this core did (`tlb_broadcast`), which the machine
+    /// applies to every other core with `tlb_apply`; clears `tlb_broadcast`.
+    pub fn take_tlb_broadcast(&mut self) -> TlbOp {
+        self.tlb_broadcast = false;
+        self.tlb.broadcast.take().unwrap_or(TlbOp::All)
+    }
+
+    /// TLB maintenance broadcast by another core.
+    pub fn tlb_apply(&mut self, op: TlbOp) {
+        match op {
+            TlbOp::All => self.tlb_flush(),
+            TlbOp::Page(va) => self.tlb_invalidate_page(va),
+        }
+    }
+
     /// Drop the micro-TLBs (also needed when DACR changes: permissions were checked at fill).
     pub(crate) fn utlb_flush(&mut self) {
-        self.utlb.fill(Utlb::INVALID);
+        let t = &mut *self.tlb;
+        if t.un > UTLB_LOG {
+            self.utlb.fill(Utlb::INVALID);
+        } else {
+            for &slot in &t.ufills[..t.un] {
+                self.utlb[slot as usize] = Utlb::INVALID;
+            }
+        }
+        t.un = 0;
     }
 
     /// Drop the write micro-TLBs (a page became code: its stores must take the slow path).
@@ -153,8 +290,13 @@ impl Cpu {
             return;
         }
         let host = self.ram as u64 + (pa & !0xfff).wrapping_sub(self.ram_phys);
-        self.utlb[utlb_table(self.privileged(), kind) * UT + (va >> 12) as usize % UT] =
-            Utlb { tag: (va & !0xfff) as u64, delta: host.wrapping_sub((va & !0xfff) as u64) };
+        let slot = utlb_table(self.privileged(), kind) * UT + (va >> 12) as usize % UT;
+        self.utlb[slot] = Utlb { tag: (va & !0xfff) as u64, delta: host.wrapping_sub((va & !0xfff) as u64) };
+        let t = &mut *self.tlb;
+        if t.un < UTLB_LOG {
+            t.ufills[t.un] = slot as u16;
+        }
+        t.un = t.un.saturating_add(1);
     }
 
     /// A store reached physical `pa` through the slow path: drop compiled code there.
@@ -237,6 +379,7 @@ impl Cpu {
                     xn: l1 & (1 << 4) != 0,
                     pxn: l1 & 1 != 0,
                     section: true,
+                    supersection: l1 & (1 << 18) != 0,
                 })
             }
             _ => {
@@ -255,6 +398,7 @@ impl Cpu {
                     xn,
                     pxn: l1 & (1 << 2) != 0,
                     section: false,
+                    supersection: false,
                 })
             }
         }
@@ -279,11 +423,11 @@ impl Cpu {
             return Ok(va as u64);
         }
         let slot = (va >> 12) as usize % TLB_ENTRIES;
-        let entry = if self.tlb[slot].tag == va >> 12 {
-            self.tlb[slot]
+        let entry = if self.tlb.e[slot].tag == va >> 12 {
+            self.tlb.e[slot]
         } else {
             let entry = self.walk(bus, va).map_err(|status| (va, status))?;
-            self.tlb[slot] = entry;
+            self.tlb.insert(slot, entry);
             entry
         };
         self.check(&entry, access).map_err(|status| (va, status))?;
