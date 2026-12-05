@@ -39,6 +39,7 @@ emulated Jetson Nano's GPU, and the music was played by MilkyTracker on the emul
 | Orange Pi 5 | Rockchip RK3588S, 4× Cortex-A76 + 4× A55 | Armbian to its login prompt on eight cores; HDMI, USB 3.0, NVMe, Ethernet, audio; the Mali-G610 GPU (`--gpu probe`) with Mesa's Panfrost: kmscube and glmark2 on HDMI. Also in the browser. | [orangepi5.md](docs/orangepi5.md) |
 | Orange Pi One | Allwinner H3, 4× Cortex-A7 | Armbian to its login prompt; HDMI, USB, Ethernet; the Mali-400 GPU. Also in the browser. | [orangepi-one.md](docs/orangepi-one.md) |
 | Orange Pi RV | StarFive JH7110, 4× SiFive U74 (RISC-V) | the board's own boot chain from its SPI flash or SD card to Alpine, Xunlong's kernel or Canonical's Ubuntu 24.04.5, unmodified; Wi-Fi, NVMe; the PowerVR GPU with Vulkan. Also in the browser. | [orangepi-rv.md](docs/orangepi-rv.md) |
+| StarFive VisionFive 2 v1.3B | StarFive JH7110, 4× SiFive U74 (RISC-V) | the Orange Pi RV's machine wired as this board: mainline Alpine, directly or through U-Boot from the SD card; both Ethernet ports, microSD, USB 3.0, NVMe. Experimental. | [visionfive2.md](docs/visionfive2.md) |
 | ASUS Tinker Board S | Rockchip RK3288, 4× Cortex-A12 | Armbian from SD or eMMC to a login on HDMI; the Mali-T760 GPU with Panfrost. Also in the browser. | [tinkerboard.md](docs/tinkerboard.md) |
 | NVIDIA Jetson Nano | Tegra X1, 4× Cortex-A57 | Debian 13 from the microSD card with Debian's own kernel; Ethernet, USB, HDMI; the Maxwell GPU through nouveau and Mesa (OpenGL ES 3.2). Also in the browser. | [jetson-nano.md](docs/jetson-nano.md) |
 | NVIDIA Jetson Orin Nano 4GB | Tegra234, 6× Cortex-A78AE | Direct Linux boot to an Alpine shell, with a separate UART A byte link, USB (a drive, a webcam), the onboard Ethernet (RTL8111 on PCIe) and Wi-Fi; NVIDIA's nvgpu drives the GA10B GPU: CUDA kernels, EGL/GLES 2 and 3, and the copy engine. | [jetson-orin-nano.md](docs/jetson-orin-nano.md) |
@@ -54,7 +55,7 @@ One command boots a board to a shell in your terminal (macOS or Linux, with
 
 ```sh
 git clone https://github.com/joakimeriksson/sbc-emu && cd sbc-emu
-scripts/quickstart.sh pi4b      # or orangepi5, orangepi-one, tinkerboard, orangepi-rv, jetson-nano, jetson-orin-nano-4gb, esp32s31
+scripts/quickstart.sh pi4b      # or orangepi5, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
 ```
 
 `Ctrl-A x` quits. **[Getting started](docs/getting-started.md)** has every board, the full
@@ -114,7 +115,7 @@ More in [how the boards share code](docs/architecture.md).
 - The boards: [Raspberry Pi 4](docs/raspberry-pi-4.md) (with a comparison with QEMU's `raspi4b`),
   [Raspberry Pi 3](docs/raspberry-pi-3.md),
   [Orange Pi 5](docs/orangepi5.md), [Orange Pi One](docs/orangepi-one.md),
-  [Orange Pi RV](docs/orangepi-rv.md), [Tinker Board S](docs/tinkerboard.md),
+  [Orange Pi RV](docs/orangepi-rv.md), [VisionFive 2](docs/visionfive2.md), [Tinker Board S](docs/tinkerboard.md),
   [Jetson Nano](docs/jetson-nano.md), [ESP32-S31](docs/esp32s31.md)
 - The GPUs: [V3D](docs/gpu.md) (Raspberry Pi 4), [Mali-G610](docs/orangepi5-gpu.md),
   [Mali-400](docs/orangepi-one.md#the-gpu), [Mali-T760](docs/mali-t760.md),

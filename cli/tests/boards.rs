@@ -18,7 +18,7 @@ fn lists_support_honestly_and_rejects_before_opening_images() {
     assert!(listing
         .lines()
         .any(|l| l.starts_with("orangepi-one") && l.contains("experimental")));
-    for board in ["pi4b", "pi3b", "orangepi5", "orangepi-one", "tinkerboard", "orangepi-rv", "esp32s31", "jetson-nano"] {
+    for board in ["pi4b", "pi3b", "orangepi5", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
         assert!(listing.lines().any(|l| l.split_whitespace().next() == Some(board)), "{board} missing: {listing}");
     }
     for (board, error) in [

@@ -4,7 +4,7 @@
 # Raspberry Pi packages (the board's fixture script), or for the ESP32-S31 its mask ROM and
 # Espressif's Linux flash image. Later runs reuse them. Ctrl-A x quits.
 #   scripts/quickstart.sh BOARD [sbc-emu run options...]
-#   BOARD: pi4b orangepi5 orangepi-one tinkerboard orangepi-rv jetson-nano jetson-orin-nano-4gb esp32s31
+#   BOARD: pi4b orangepi5 orangepi-one tinkerboard orangepi-rv visionfive2 jetson-nano jetson-orin-nano-4gb esp32s31
 # The files go to the repository's cache/ (ignored by git); options with relative paths
 # (--screenshot, --sd, --restore) are relative to where you run it. Full operating systems
 # (Raspberry Pi OS, Armbian, Ubuntu, Debian) are in docs/getting-started.md.
@@ -17,7 +17,7 @@ usage() { sed -n 's/^#   //p' "$SELF" >&2; exit 2; }
 BOARD=$1
 shift
 case $BOARD in
-  pi4b|orangepi5|orangepi-one|tinkerboard|orangepi-rv|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
+  pi4b|orangepi5|orangepi-one|tinkerboard|orangepi-rv|visionfive2|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
   *) echo "unknown board '$BOARD'" >&2; usage ;;
 esac
 
@@ -98,6 +98,11 @@ open(sys.argv[2], "wb").write(t.extractfile("bin/busybox.static").read())' "$D/b
     D=$C/orangepi-rv
     exec "$BIN" run --board orangepi-rv --firmware "$D/fw_dynamic.bin" --kernel "$D/Image" \
       --dtb "$D/jh7110-orangepi-rv.dtb" --initrd "$D/initramfs.cpio.gz" "$@" ;;
+  visionfive2)
+    fixture scripts/visionfive2-fixture.sh cache/visionfive2 fw_dynamic.bin Image jh7110-starfive-visionfive-2-v1.3b.dtb initramfs.cpio.gz
+    D=$C/visionfive2
+    exec "$BIN" run --board visionfive2 --firmware "$D/fw_dynamic.bin" --kernel "$D/Image" \
+      --dtb "$D/jh7110-starfive-visionfive-2-v1.3b.dtb" --initrd "$D/initramfs.cpio.gz" "$@" ;;
   jetson-nano)
     fixture scripts/jetson-nano-fixture.sh cache/jetson-nano vmlinuz tegra210-p3450-0000.dtb initramfs.cpio.gz
     D=$C/jetson-nano
