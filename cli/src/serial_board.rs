@@ -2,7 +2,7 @@
 //! Orange Pi One): option validation, `--script` automation, host stdin with the
 //! Ctrl-A x escape, wall-clock pacing of idle time and guest reset/power-off, and for
 //! boards with a display `--screenshot`, `--vnc` and the `screenshot FILE` script command.
-use crate::{arg, gdb::{self, Gdb}, vnc::{Screen, Vnc}};
+use crate::{arg, events::Events, gdb::{self, Gdb}, vnc::{Screen, Vnc}};
 use sbc_machine::{Machine as HostMachine, Stop};
 use std::{
     collections::VecDeque,
@@ -129,9 +129,9 @@ fn anchored(now: u64) -> Instant {
 /// Options every serial board accepts; `extra` lists board-specific valued options. A board
 /// that lists `--smp` there checks its core count itself; the others run one core.
 pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), String> {
-    const COMMON: [&str; 10] = [
+    const COMMON: [&str; 11] = [
         "--board", "--kernel", "--initrd", "--append", "--script", "--timeout", "--max-insns",
-        "--ram-mb", "--smp", "--gdb",
+        "--ram-mb", "--smp", "--gdb", "--events",
     ];
     let mut index = 1;
     while index < args.len() {
@@ -179,6 +179,8 @@ pub(crate) struct RunConfig {
     /// `--fast-time` (or `SBC_IDLE=fast-time`): an idle wait does not sleep off the guest's lead
     /// over the wall clock (`crate::pacing`).
     pub fast_time: bool,
+    /// The console and script as NDJSON on the guest's clock (`--events`, see events.rs).
+    pub events: Option<String>,
 }
 
 impl RunConfig {
@@ -210,7 +212,8 @@ impl RunConfig {
         let restore = arg(args, "--restore").map(str::to_owned);
         let snapshot = arg(args, "--snapshot").map_or_else(|| format!("{tag}.snap"), str::to_owned);
         let fast_time = crate::pacing::fast_time(args);
-        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time })
+        let events = arg(args, "--events").map(str::to_owned);
+        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, events })
     }
 }
 
@@ -256,6 +259,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         Some(_) => return Err("--hdmi-audio-out: this board has no separate HDMI audio output".into()),
         None => None,
     };
+    let mut events = config.events.as_deref().map(Events::create).transpose()?;
     let mut gdb = match config.gdb {
         Some(port) => Some(Gdb::listen(port).map_err(|e| format!("--gdb {port}: {e}"))?),
         None => None,
@@ -377,6 +381,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                     true
                 }
                 "reset" => {
+                    if let Some(e) = events.as_mut() {
+                        e.reset(m.now()).map_err(|e| format!("--events: {e}"))?;
+                    }
                     m = make_machine()?;
                     owed = None; // it was the old machine's
                     if std::mem::take(&mut save_asked) {
@@ -483,6 +490,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 next_pixel_check = 0;
                 // guest time and host time since the run started, as the Pi 4's runner prints them
                 eprintln!("[{tag} script] t={:.1}s wall={:.1}s {line}", m.now() as f64 / 1e9, start.elapsed().as_secs_f64());
+                if let Some(e) = events.as_mut() {
+                    e.script(m.now(), &line).map_err(|e| format!("--events: {e}"))?;
+                }
                 script.pop_front();
                 searched = 0;
                 if cmd == "wait-serial" {
@@ -565,6 +575,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             output.write_all(&bytes).map_err(|e| e.to_string())?;
             output.flush().map_err(|e| e.to_string())?;
             crate::script::append_serial(&mut serial, &bytes);
+            if let Some(e) = events.as_mut() {
+                e.serial(m.now(), &bytes).map_err(|e| format!("--events: {e}"))?;
+            }
         }
         // a debugger looks at its own stops and at those that would end the run
         if let Some(g) = gdb.as_mut().filter(|g| g.connected()) {
@@ -619,6 +632,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 if std::mem::take(&mut save_asked) {
                     eprintln!("\r[{tag}] no snapshot: the guest has reset\r");
                 }
+                if let Some(e) = events.as_mut() {
+                    if let Err(e) = e.reset(m.now()) {
+                        break Err(format!("--events: {e}"));
+                    }
+                }
                 m = match make_machine() {
                     Ok(m) => m,
                     Err(e) => break Err(e),
@@ -651,6 +669,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     if save_asked {
         if let Err(e) = save(&m, tag, &config.snapshot, pending.len()) {
             eprintln!("[{tag}] no snapshot: {e}");
+        }
+    }
+    if let Some(e) = events.as_mut() {
+        if let Err(e) = e.finish(m.now()) {
+            eprintln!("[{tag}] --events: {e}");
         }
     }
     m.report(tag);

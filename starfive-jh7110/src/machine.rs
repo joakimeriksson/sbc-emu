@@ -15,6 +15,42 @@ use peripherals::Uart;
 use riscv64::{irq, Bus, Hart, Identity};
 use std::collections::BTreeMap;
 
+/// The boards built on the JH7110, as far as the machine differs between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Board {
+    /// Xunlong Orange Pi RV: a PHY on GMAC0 only, the AP6256 Wi-Fi/Bluetooth module on SDIO0
+    /// and UART1, the microSD card detect active high
+    #[default]
+    OrangePiRv,
+    /// StarFive VisionFive 2 v1.3B: a PHY on each GMAC, the eMMC socket on SDIO0 (empty), the
+    /// microSD card detect active low
+    VisionFive2,
+}
+
+impl Board {
+    /// The CLI's board ID, also the snapshots' board name.
+    pub fn id(self) -> &'static str {
+        match self {
+            Board::OrangePiRv => "orangepi-rv",
+            Board::VisionFive2 => "visionfive2",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Board::OrangePiRv => "Orange Pi RV",
+            Board::VisionFive2 => "VisionFive 2",
+        }
+    }
+    /// The board's RAM when `--ram-mb` doesn't say: the Orange Pi RV's 4 GiB, and the
+    /// VisionFive 2's 8 GiB, as on a real 8 GB v1.3B (`VF7110B1-2253-D008E000-…`).
+    pub fn default_ram(self) -> usize {
+        match self {
+            Board::OrangePiRv => RAM_SIZE,
+            Board::VisionFive2 => 8 << 30,
+        }
+    }
+}
+
 /// The board's two audio outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioSource {
@@ -55,6 +91,14 @@ pub const IRQ_SEC: usize = 28;
 /// The STG syscon: the PCIe ports' link status (DATA_LINK_ACTIVE, bit 5) lives here.
 pub const STG_SYSCON: u64 = 0x1024_0000;
 const STG_PCIE_LNKSTA: [u64; 2] = [0x48 + 0x170, 0x1f8 + 0x170];
+/// USB0, the Cadence USB 3.0 dual-role controller behind the VisionFive 2's USB-C port: its
+/// OTG registers (DRD v1). The rest of it (the xHCI and the device controller) reads back.
+pub const USB0_OTG: u64 = 0x1010_0000;
+/// USB0's OTGSTS ready bits: DEV_READY (27) and XHCI_READY (26).
+const USB0_READY: u32 = 3 << 26;
+/// The STG syscon word with USB0's mode straps (bits 18:16), which the glue driver
+/// (`cdns3-starfive`) sets from the device tree's `dr_mode`.
+const STG_USB_MODE: u64 = STG_SYSCON + 4;
 pub const IRQ_TEMP: usize = 81;
 pub const TEMP: u64 = 0x120e_0000;
 /// The true random number generator and its interrupt.
@@ -72,7 +116,8 @@ pub const IRQ_SDIO1: usize = 75;
 pub const SEC: u64 = 0x1600_0000;
 pub const SDIO0: u64 = 0x1601_0000;
 pub const SDIO1: u64 = 0x1602_0000;
-/// The microSD slot's card-detect input (`cd-gpios = <&sysgpio 41 GPIO_ACTIVE_HIGH>`).
+/// The microSD slot's card-detect input (`cd-gpios = <&sysgpio 41 ..>`: active high on the
+/// Orange Pi RV, active low on the VisionFive 2).
 pub const SD_CD_GPIO: u64 = 41;
 /// The AP6256's WL_HOST_WAKE (out-of-band Wi-Fi interrupt) input.
 pub const WIFI_WAKE_GPIO: u64 = 21;
@@ -118,6 +163,8 @@ pub enum HartState {
 }
 
 pub struct Soc {
+    /// which board's wiring this is
+    pub board: Board,
     pub ram: FlatRam,
     /// the L2 LIM (U-Boot SPL's code, data and stack)
     pub sram: FlatRam,
@@ -127,7 +174,8 @@ pub struct Soc {
     pub clint: Clint,
     pub plic: Plic,
     pub uart: Uart,
-    /// UART1 with the AP6256's Bluetooth controller on it
+    /// UART1 with the AP6256's Bluetooth controller on it (the Orange Pi RV; nothing reaches
+    /// it on the VisionFive 2, which has no driver for it)
     pub uart1: Uart,
     pub bt: crate::bluetooth::Bluetooth,
     pub syscrg: Crg,
@@ -157,7 +205,8 @@ pub struct Soc {
     pub trng: Trng,
     /// the DC8200 display controller and the Inno HDMI transmitter with its monitor
     pub display: Display,
-    /// GMAC0 with the YT8531C PHY (MDIO address 0) and GMAC1 (no PHY on this board)
+    /// GMAC0 with the YT8531C PHY (MDIO address 0) and GMAC1 (the VisionFive 2: a YT8531C,
+    /// with no cable; the Orange Pi RV: no PHY)
     pub gmac0: Gmac,
     pub gmac1: Gmac,
     /// the network GMAC0's port is plugged into (None: no cable)
@@ -194,7 +243,12 @@ pub struct Soc {
 
 impl Soc {
     pub fn new(ram_size: usize) -> Self {
+        Self::with_board(Board::OrangePiRv, ram_size)
+    }
+
+    pub fn with_board(board: Board, ram_size: usize) -> Self {
         Soc {
+            board,
             ram: FlatRam::new(RAM_BASE, ram_size),
             sram: FlatRam::new(SRAM_BASE, SRAM_SIZE),
             dmc_status_reads: 0,
@@ -222,7 +276,7 @@ impl Soc {
                 let mut bus = DwI2c::default();
                 if k == 5 {
                     bus.attach(PMIC_ADDR, Box::new(Axp15060::default()));
-                    let (lo, hi) = At24c04::pair(crate::boot::board_eeprom(ram_size as u64));
+                    let (lo, hi) = At24c04::pair(crate::boot::board_eeprom(board, ram_size as u64));
                     bus.attach(EEPROM_ADDR, Box::new(lo));
                     bus.attach(EEPROM_ADDR + 1, Box::new(hi));
                 }
@@ -256,16 +310,18 @@ impl Soc {
             trng: Trng::default(),
             display: Display::new(Mode::MODES[0]),
             gmac0: Gmac::new(Some((0, Yt8531::default()))),
-            gmac1: Gmac::new(None),
+            gmac1: Gmac::new((board == Board::VisionFive2).then(|| (0, Yt8531::default()))),
             net: None,
             wifi_net: None,
             net_next: 0,
             sdio0: {
-                // the AP6256 Wi-Fi module (BCM43456)
+                // the Orange Pi RV's AP6256 Wi-Fi module (BCM43456); the VisionFive 2's eMMC socket, empty
                 let mut host = DwMmc::new(SDIO0, IRQ_SDIO0, 32);
-                let mut chip = crate::wifi::Bcm43456::new();
-                crate::sdio::SdioCard::set_trace(&mut chip, std::env::var_os("SBC_WIFI_TRACE").is_some());
-                host.sdio = Some(Box::new(chip));
+                if board == Board::OrangePiRv {
+                    let mut chip = crate::wifi::Bcm43456::new();
+                    crate::sdio::SdioCard::set_trace(&mut chip, std::env::var_os("SBC_WIFI_TRACE").is_some());
+                    host.sdio = Some(Box::new(chip));
+                }
                 host
             },
             sdio1: DwMmc::new(SDIO1, IRQ_SDIO1, 32),
@@ -343,6 +399,11 @@ impl Soc {
     /// fills the receive FIFO.
     /// Returns whether any byte reached UART1's receive FIFO.
     fn bt_pump(&mut self) -> bool {
+        if self.board != Board::OrangePiRv {
+            // nothing on the VisionFive 2's UART1 (no Wi-Fi/Bluetooth module): bytes go nowhere
+            self.uart1.out.clear();
+            return false;
+        }
         if !self.uart1.out.is_empty() {
             let b = std::mem::take(&mut self.uart1.out);
             self.bt.receive(&b);
@@ -360,6 +421,9 @@ impl Soc {
 
     /// Bluetooth time (LE advertising reports); returns the next deadline.
     pub fn bt_tick(&mut self) -> u64 {
+        if self.board != Board::OrangePiRv {
+            return u64::MAX;
+        }
         self.bt.tick(self.now);
         if !self.bt.tx.is_empty() && self.bt_pump() {
             self.update_devices();
@@ -448,7 +512,8 @@ impl Soc {
     /// The GPIO inputs the board wires: the SD card-detect switch and the Wi-Fi host wake.
     fn gpio_inputs(&self) -> u64 {
         let wake = self.sdio0.sdio.as_ref().is_some_and(|c| c.oob_irq());
-        (self.sdio1.card.present() as u64) << SD_CD_GPIO | (wake as u64) << WIFI_WAKE_GPIO
+        let cd = self.sdio1.card.present() != (self.board == Board::VisionFive2);
+        (cd as u64) << SD_CD_GPIO | (wake as u64) << WIFI_WAKE_GPIO
     }
 
     /// A 64-bit GPIO interrupt register pair (low word at `off`, high word at `off + 4`).
@@ -503,6 +568,11 @@ impl Soc {
         &mut page[((addr & 0xfff) / 4) as usize]
     }
 
+    /// What `stub` holds, without creating its page.
+    fn stub_value(&self, addr: u64) -> u32 {
+        self.stubs.get(&(addr & !0xfff)).map_or(0, |p| p[((addr & 0xfff) / 4) as usize])
+    }
+
     fn dev_read(&mut self, a: u64, size: u8) -> Result<u64, ()> {
         self.dev_touched = true;
         let r32 = |v: u32| Ok(v as u64);
@@ -527,6 +597,16 @@ impl Soc {
             return r32(*self.stub(a) | link);
         }
         match a {
+            // USB0's OTG block: DID and RID of a DRD v1, and a status with the straps the glue
+            // set, the ID pin high (no OTG adapter), no VBUS (no host on the port), and the
+            // controller ready for the role OTGCMD asked for (latched in OTGSTS's own word)
+            // (VisionFive 2 only: the Orange Pi RV's block reads zeros, as before)
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG => r32(0x0004_024e),
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 4 => r32(0x200),
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x14 => {
+                let strap = (self.stub_value(STG_USB_MODE) >> 16) & 7;
+                r32(strap << 12 | self.stub_value(a) & USB0_READY | 1)
+            }
             _ if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u64).contains(&a) => {
                 let o = (a - SRAM_BASE) as usize;
                 let n = (size as usize).min(SRAM_SIZE - o);
@@ -679,6 +759,16 @@ impl Soc {
                 self.dmc_status_reads = 0;
                 *self.stub(a) = v32;
             }
+            // USB0's OTGCMD on the VisionFive 2: DEV_BUS_REQ (bit 0) and HOST_BUS_REQ (1) make
+            // the controller ready as a device (OTGSTS bit 27) or a host (26); DEV_BUS_DROP (8)
+            // and HOST_BUS_DROP (9) take that back; other commands leave it. OTGSTS is read-only.
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x10 => {
+                *self.stub(a) = v32;
+                let sts = self.stub(USB0_OTG + 0x14);
+                *sts &= !((v32 >> 8 & 1) << 27 | (v32 >> 9 & 1) << 26);
+                *sts |= (v32 & 1) << 27 | (v32 >> 1 & 1) << 26;
+            }
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x14 => {}
             _ if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u64).contains(&a) => {
                 let o = (a - SRAM_BASE) as usize;
                 let n = (size as usize).min(SRAM_SIZE - o);
@@ -910,9 +1000,14 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// An Orange Pi RV.
     pub fn new(ram_size: usize) -> Self {
+        Self::with_board(Board::OrangePiRv, ram_size)
+    }
+
+    pub fn with_board(board: Board, ram_size: usize) -> Self {
         let harts = (0..HARTS as u64).map(|h| Hart::new(Identity::sifive_u74(h))).collect();
-        Machine { harts, state: [HartState::Off; HARTS], soc: Soc::new(ram_size), rr: 0, jit: None, breakpoints: Default::default() }
+        Machine { harts, state: [HartState::Off; HARTS], soc: Soc::with_board(board, ram_size), rr: 0, jit: None, breakpoints: Default::default() }
     }
 
     pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), String> {
@@ -1116,8 +1211,11 @@ impl Machine {
         }
         let _ = nat;
         self.soc.net = Some(net);
-        // the Wi-Fi access point's network (isolated: DHCP, DNS and local services)
-        self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
+        // the Wi-Fi access point's network (isolated: DHCP, DNS and local services), on a
+        // board with a Wi-Fi module
+        if self.soc.sdio0.sdio.is_some() {
+            self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
+        }
         if let Some((_, phy)) = self.soc.gmac0.phy.as_mut() {
             phy.set_link(true);
         }
@@ -1171,7 +1269,7 @@ emu_core::snap_struct!(Soc {
     ram, sram, dmc_status_reads, clint, plic, uart, uart1, bt, syscrg, aoncrg, stgcrg, ispcrg, voutcrg, sys_syscon, pmu, i2c, sec,
     dmac, pwmdac, i2s, pcie, usb, temp, gpu, trng, display, gmac0, gmac1, net_next, sdio0, sdio1, gpio_reset, gpio_prev,
     gpio_edges, gpio_cfg, stubs, qspi, boot_mode, now, cur, irq_dirty, dev_touched,
-} fitted { net: "a network (--net)", wifi_net: "a network (--net)" } skip { audio_source }
+} fitted { net: "a network (--net)", wifi_net: "a network (--net)" } skip { board, audio_source }
 after |s| {
     if s.cur >= HARTS { return Err(emu_core::snap::SnapError(format!("hart {} of {HARTS}", s.cur))); }
     if s.stubs.iter().any(|(&at, page)| page.len() != 1024 || at & 0xfff != 0) { return Err(emu_core::snap::SnapError("a device page of another size".into())); }
@@ -1204,7 +1302,6 @@ pub(crate) fn refused(spoil: impl FnOnce(&mut Machine)) -> String {
 /// Snapshots: harts, devices, virtual time, what was written to the disks and the flash, and RAM.
 /// See `docs/snapshots.md`.
 impl Machine {
-    const BOARD: &'static str = "orangepi-rv";
     /// Of the layout: raise it when what is saved changes.
     const VERSION: u32 = 1;
 
@@ -1220,14 +1317,14 @@ impl Machine {
     /// that writes through to its image).
     pub fn save(&self) -> Result<Vec<u8>, String> {
         for d in self.disks() { emu_core::snap::check_disk(d)?; }
-        Ok(emu_core::snap::pack(Self::BOARD, Self::VERSION, &self.state()))
+        Ok(emu_core::snap::pack(self.soc.board.id(), Self::VERSION, &self.state()))
     }
 
     /// Continue from a snapshot made by `save`. After an error the machine is in pieces.
     pub fn restore(&mut self, file: &[u8]) -> Result<(), String> {
         let sectors = self.disks().iter().flatten().map(|d| d.sectors()).sum();
         let limit = emu_core::snap::limit(self.soc.ram.mem.len(), sectors);
-        let state = emu_core::snap::unpack(Self::BOARD, Self::VERSION, limit, file).map_err(|e| e.0)?;
+        let state = emu_core::snap::unpack(self.soc.board.id(), Self::VERSION, limit, file).map_err(|e| e.0)?;
         self.load_state(&state).map_err(|e| e.0)
     }
 
@@ -1267,5 +1364,55 @@ mod tests {
     fn a_snapshot_with_an_impossible_clock_is_refused() {
         Machine::new(8 << 20).restore(&Machine::new(8 << 20).save().unwrap()).unwrap();
         assert!(refused(|m| m.soc.now = u64::MAX - 1).contains("virtual time"));
+    }
+
+    /// The VisionFive 2 as it is wired: a PHY on GMAC1 too (no cable), no Wi-Fi module on
+    /// SDIO0, the microSD card detect active low, USB0 strapped as the glue driver sets it; and
+    /// its snapshots are its own.
+    #[test]
+    fn the_visionfive_2_is_wired_as_the_board() {
+        let mut opi = Machine::new(8 << 20);
+        let mut vf2 = Machine::with_board(Board::VisionFive2, 8 << 20);
+        assert!(opi.soc.gmac1.phy.is_none() && vf2.soc.gmac1.phy.is_some());
+        vf2.connect_network(false, false);
+        assert!(vf2.soc.wifi_net.is_none(), "no Wi-Fi module, no Wi-Fi network");
+        // the PHYs' real-time link status (register 17, bit 10)
+        assert!(vf2.soc.gmac0.phy.as_mut().unwrap().1.read(17) & 1 << 10 != 0, "GMAC0's port has the network");
+        assert!(vf2.soc.gmac1.phy.as_mut().unwrap().1.read(17) & 1 << 10 == 0, "GMAC1's has no cable");
+        assert!(opi.soc.sdio0.sdio.is_some() && vf2.soc.sdio0.sdio.is_none());
+        // GPIO41 (GPIOIN's high word, bit 9): an empty slot, then a card
+        let cd = |m: &mut Machine| m.soc.dev_read(SYSGPIO + 0x11c, 4).unwrap() >> (SD_CD_GPIO - 32) & 1;
+        assert_eq!((cd(&mut opi), cd(&mut vf2)), (0, 1));
+        for m in [&mut opi, &mut vf2] {
+            m.soc.sdio1.insert(Some(Box::new(emu_core::disk::MemDisk::new(2048))));
+        }
+        assert_eq!((cd(&mut opi), cd(&mut vf2)), (1, 0));
+        // USB0's OTG status: the strap the glue wrote (device), then ready once asked for it
+        let sts = |m: &mut Machine| m.soc.dev_read(USB0_OTG + 0x14, 4).unwrap();
+        // (reading it creates no device state; the Orange Pi RV's reads zeros, as before)
+        assert_eq!(sts(&mut vf2), 1);
+        assert!(!vf2.soc.stubs.contains_key(&STG_SYSCON) && !vf2.soc.stubs.contains_key(&USB0_OTG));
+        assert_eq!((opi.soc.dev_read(USB0_OTG, 4).unwrap(), sts(&mut opi)), (0, 0));
+        vf2.soc.dev_write(STG_USB_MODE, 4, 1 << 18).unwrap();
+        assert_eq!(sts(&mut vf2) >> 12 & 7, 4);
+        assert_eq!(sts(&mut vf2) & 1 << 27, 0);
+        vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 | 1 << 3).unwrap();
+        assert_ne!(sts(&mut vf2) & 1 << 27, 0);
+        vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 << 2).unwrap();
+        assert_ne!(sts(&mut vf2) & 1 << 27, 0, "another command (OTG_EN) leaves the role");
+        vf2.soc.dev_write(USB0_OTG + 0x14, 4, 0).unwrap();
+        assert_ne!(sts(&mut vf2) & 1 << 27, 0, "OTGSTS is read-only");
+        vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 << 8).unwrap();
+        assert_eq!(sts(&mut vf2) & 3 << 26, 0, "DEV_BUS_DROP");
+        // nothing answers on UART1 (no Bluetooth): an HCI_Reset gets no reply
+        for b in [1, 3, 0x0c, 0] {
+            vf2.soc.dev_write(UART1, 4, b).unwrap();
+        }
+        assert_eq!(vf2.soc.bt_tick(), u64::MAX);
+        assert!(vf2.soc.bt.tx.is_empty() && vf2.soc.uart1.out.is_empty());
+        // a VisionFive 2 snapshot restores into a VisionFive 2 only
+        let file = Machine::with_board(Board::VisionFive2, 8 << 20).save().unwrap();
+        Machine::with_board(Board::VisionFive2, 8 << 20).restore(&file).unwrap();
+        assert!(Machine::new(8 << 20).restore(&file).unwrap_err().contains("'visionfive2', not 'orangepi-rv'"));
     }
 }

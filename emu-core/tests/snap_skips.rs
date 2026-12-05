@@ -41,7 +41,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("starfive-jh7110", "Machine", "breakpoints jit"),      // the debugger's; the JIT
     ("starfive-jh7110", "Port", "apb cfg irq"),             // constants of the board
     ("starfive-jh7110", "Pwmdac", "capture"),               // --audio-out, what was recorded
-    ("starfive-jh7110", "Soc", "audio_source"),             // --audio-out, which output it records
+    ("starfive-jh7110", "Soc", "audio_source board"),       // --audio-out, which output it records; the board (the snapshot's board name)
     ("starfive-jh7110", "Xhci", "trace"),                   // debugging output
     ("sbc-net", "VirtualNet", "log nat"),                   // debugging output; host sockets
 ];

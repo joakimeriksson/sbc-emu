@@ -18,6 +18,7 @@ pub enum Machine<'a> {
     OrangePi5(&'a mut rk3588::Machine),
     OrangePiOne(&'a mut allwinner_h3::Machine),
     TinkerBoard(&'a mut rockchip_rk3288::Machine),
+    /// the Orange Pi RV and the VisionFive 2 (`starfive_jh7110::Board`)
     OrangePiRv(&'a mut starfive_jh7110::Machine),
     Esp32S31(&'a mut esp32s31::Machine),
     JetsonNano(&'a mut tegra210::Machine),
