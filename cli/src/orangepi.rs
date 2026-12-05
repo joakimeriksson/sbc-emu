@@ -19,6 +19,12 @@ impl SerialBoard for rk3588::Machine {
     fn take_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s1; (i.rate, std::mem::take(&mut i.out)) }
     fn capture_hdmi_audio(&mut self) -> bool { self.soc.audio.capture(false, true); true }
     fn take_hdmi_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s5; (i.rate, std::mem::take(&mut i.out)) }
+    // the RK3588's banks by Rockchip name (GPIO4_A2)
+    fn set_gpio(&mut self, pin: &str, level: Option<bool>) -> Result<(), String> {
+        let (bank, n) = rk3588::gpio::parse_pin(pin).ok_or_else(|| format!("{pin}: not a pin (GPIO0_A0 to GPIO4_D7)"))?;
+        self.soc.set_gpio_input(bank, n, level);
+        Ok(())
+    }
     fn report(&self, tag: &str) {
         let m = self;
         let pcs: Vec<String> = m.cpus.iter().zip(&m.state).map(|(c, s)| format!("{:#x}{}", c.pc, if *s == rk3588::CoreState::Off { "(off)" } else { "" })).collect();
@@ -142,8 +148,9 @@ pub(crate) fn run_cm5(args:&[String])->ExitCode {
 /// `--initrd`) on the debug UART (UART2, 1.5 Mbaud) and the module's Ethernet. Its eMMC is not
 /// modelled; carriers (the Asimov 1's motion control board) build on this.
 fn execute_cm5(args:&[String])->Result<(),String> {
-    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot"])?;
+    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"])?;
     let (multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
+    let loopbacks=spi_loopbacks(arg(args,"--spi-loopback"))?;
     let restore=arg(args,"--restore").is_some();
     let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
     if kernel.is_none() && !restore { return Err("provide --kernel Image (the CM5's eMMC is not modelled)".into()); }
@@ -157,6 +164,7 @@ fn execute_cm5(args:&[String])->Result<(),String> {
         let mut m=rk3588::Machine::with_cpus(ram,smp)?;
         m.board=rk3588::BoardModel::RadxaCm5;
         m.multi=multi;
+        for &(k,cs) in &loopbacks { m.soc.spi[k].devices[cs]=Some(Box::new(rk3588::spi::Loopback)); }
         if net != "none" { m.connect_network(net == "nat", false); }
         if restore && !restored.replace(true) {
             // nothing: the snapshot has it all
@@ -177,6 +185,19 @@ fn execute_cm5(args:&[String])->Result<(),String> {
     serial_board::run(config, make_machine)
 }
 
+/// `--spi-loopback spi0.0,spi4.1`: the chip selects that get a loopback (MOSI wired to MISO,
+/// a spidev in Linux): (index in `Soc::spi`, chip select).
+fn spi_loopbacks(list:Option<&str>)->Result<Vec<(usize,usize)>,String> {
+    let Some(list)=list else {return Ok(Vec::new())};
+    list.split(',').map(|item|{
+        let bad=||format!("--spi-loopback {item}: give BUS.CS, BUS one of {} and CS 0 or 1",rk3588::spi::NAMES.join(", "));
+        let (bus,cs)=item.trim().split_once('.').ok_or_else(bad)?;
+        let k=rk3588::spi::NAMES.iter().position(|n|*n==bus).ok_or_else(bad)?;
+        let cs:usize=cs.parse().ok().filter(|c|*c<rk3588::spi::CHIP_SELECTS).ok_or_else(bad)?;
+        Ok((k,cs))
+    }).collect()
+}
+
 /// For SD image boots keep the image's root and console settings and append extra options.
 fn image_cmdline(base: &str, extra: Option<&str>) -> String {
     match extra.map(str::trim).filter(|s| !s.is_empty()) {
@@ -193,5 +214,12 @@ mod tests {
         assert_eq!(super::image_cmdline(base, Some("  loglevel=7  ")), format!("{base} loglevel=7"));
         assert_eq!(super::image_cmdline(base, Some("  ")), base);
         assert_eq!(super::image_cmdline(base, None), base);
+    }
+
+    #[test]
+    fn spi_loopbacks_name_a_bus_and_chip_select() {
+        assert_eq!(super::spi_loopbacks(Some("spi0.0,spi4.1")), Ok(vec![(0, 0), (2, 1)]));
+        assert_eq!(super::spi_loopbacks(None), Ok(vec![]));
+        for bad in ["spi2.0", "spi0.2", "spi0", "spi1.x"] { assert!(super::spi_loopbacks(Some(bad)).is_err(), "{bad}") }
     }
 }
