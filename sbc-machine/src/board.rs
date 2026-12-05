@@ -10,14 +10,15 @@ pub enum Board {
     OrangePiOne,
     TinkerBoard,
     OrangePiRv,
+    VisionFive2,
     Esp32S31,
     JetsonNano,
     JetsonOrinNano,
 }
 
 impl Board {
-    pub const ALL: [Self; 11] =
-        [Self::Pi4, Self::Pi3, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
+    pub const ALL: [Self; 12] =
+        [Self::Pi4, Self::Pi3, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Board {
             Self::OrangePiOne => "orangepi-one",
             Self::TinkerBoard => "tinkerboard",
             Self::OrangePiRv => "orangepi-rv",
+            Self::VisionFive2 => "visionfive2",
             Self::Esp32S31 => "esp32s31",
             Self::JetsonNano => "jetson-nano",
             Self::JetsonOrinNano => "jetson-orin-nano-4gb",
@@ -45,6 +47,7 @@ impl Board {
             Self::OrangePiOne => "experimental: Orange Pi One / Allwinner H3 (4x Cortex-A7): Armbian from SD, or a kernel and initramfs; HDMI, USB, Ethernet, Mali-400 GPU",
             Self::TinkerBoard => "experimental: ASUS Tinker Board S / RK3288 (4x Cortex-A12): Armbian from SD or eMMC, or a kernel and initramfs; HDMI, Mali-T760 GPU",
             Self::OrangePiRv => "experimental: Orange Pi RV / StarFive JH7110 (4x RV64GC U74): U-Boot from SPI flash or SD to Ubuntu, or OpenSBI and a kernel; Ethernet, Wi-Fi, NVMe, PowerVR GPU",
+            Self::VisionFive2 => "experimental: StarFive VisionFive 2 v1.3B / JH7110 (4x RV64GC U74): OpenSBI and a kernel, or U-Boot from SD; two Ethernet ports, USB 3.0, NVMe",
             Self::Esp32S31 => "experimental: ESP32-S31-Function-CoreBoard-1 (2x RV32IMAC): the mask ROM and Espressif's Linux flash image",
             Self::JetsonOrinNano => "experimental: NVIDIA Jetson Orin Nano 4GB / Tegra234 (6x Cortex-A78AE): direct Linux boot over serial",
             Self::JetsonNano => "experimental: NVIDIA Jetson Nano / Tegra X1 (4x Cortex-A57): a kernel and initramfs, Debian's root on the microSD card; Ethernet, USB, HDMI, Maxwell GPU",
@@ -52,7 +55,7 @@ impl Board {
     }
 
     pub fn require_implemented(self) -> Result<(), String> {
-        if matches!(self, Self::Pi4 | Self::Pi3 | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
+        if matches!(self, Self::Pi4 | Self::Pi3 | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
             Ok(())
         } else {
             Err(format!(
