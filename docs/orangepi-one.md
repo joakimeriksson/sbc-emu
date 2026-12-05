@@ -142,7 +142,8 @@ describes the AArch64 backend.
   counts are kept per core in 8,192 sets of two entries, indexed by a multiplicative hash of
   the virtual PC, and follow the 64-bit JIT's rules ([jit.md](jit.md#the-a64-jit-on-aarch64-hosts);
   `count_hot` in `arm-a32/src/jit.rs` is a copy of arm-a64's): a block that is not in its set
-  starts at 1 in a free or compiled block's entry, else in the entry with the lower count; an
+  starts at 1 in a free entry, else in a compiled block's entry, else in the entry with the
+  lower count; an
   aging step every 9 to 24 newcomers to the set (pseudo-random) lowers the entry that stays by
   one; counts stop at `hot`; a compiled block that is dropped by a code write and runs again
   is compiled again at once. Up to about 16 evenly used uncompiled blocks per set get compiled,

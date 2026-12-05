@@ -76,8 +76,8 @@ pub struct SysRegs {
     /// come from the floored counter while the timer's interrupt line follows the core's own
     /// clock, so ISTATUS can read 1 up to about one turn before the interrupt is raised. 0: no
     /// floor. Not saved; a machine sets it before each turn with `set_counter_floor`. A floor set
-    /// in one-thread turns (under a debugger, say) stays in effect after a switch to a thread per
-    /// core, for at most about one turn's time.
+    /// in one-thread turns (under a debugger, say) stays after a switch to a thread per core, but
+    /// does nothing there: the threaded clock starts at or after it (`threaded_start_ns`).
     pub counter_floor_ns: u64,
     /// The latest time (ns) this core accessed a counter or timer register at (any CRn 14
     /// register: CNTFRQ and CNTKCTL too, which only makes the other cores' floors a little later
@@ -145,6 +145,14 @@ pub fn counter_reads_after_restore(cpus: &mut [Cpu], now: u64) {
     for c in cpus.iter_mut() { (c.sys.counter_read_ns, c.sys.counter_floor_ns) = (latest, latest); }
 }
 
+/// Where the clock of a threaded run starts, on a machine whose cores took turns on one thread
+/// until now (machine time `now`): at the furthest any core's own clock has reached. A core that
+/// finished its turn is up to a turn ahead of `now` and may have read the counter there, and its
+/// own reads are not in its floor; no read is later than that bound (see
+/// `counter_reads_after_restore`), so started there, no core reads the counter behind a read made
+/// before the switch, its own included, and no core's clock runs backwards.
+pub fn threaded_start_ns(cpus: &[Cpu], now: u64) -> u64 { cpus.iter().map(|c| c.now_ns()).fold(now, u64::max) }
+
 /// Tests of the boards' counter floor: a loop for two cores, entered with x0 = this core's
 /// 8-byte slot, 16-byte aligned for core 0 and 8 past that for core 1 (the other's slot is
 /// `x0 ^ 8`, and the count is at the pair's base + 16). Each pass loads the other core's last
@@ -207,7 +215,8 @@ impl Cpu {
             // 40-bit PA, 16-bit ASID, 4 KiB granule only (16K and 64K not supported)
             ID_AA64MMFR0_EL1 => 0x0f00_0022 | (0xf << 24),
             CTR_EL0 => 0x8444_c004,
-            DCZID_EL0 => 4,
+            // block size 64 bytes; DZP = 1 where DC ZVA traps (SCTLR_EL1.DZE = 0 at EL0)
+            DCZID_EL0 => 4 | (self.el0_zva_prohibited() as u64) << 4,
             CLIDR_EL1 => 0x0a20_0023,
             CCSIDR_EL1 => 0x701f_e01a,
             SCTLR_EL1 => self.sctlr[1],

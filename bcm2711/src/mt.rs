@@ -419,6 +419,9 @@ impl Machine {
             let _g = sh.guard();
             sh.soc.store(&mut self.soc as *mut Soc, SeqCst);
             sh.cpus.store(self.cpus.as_mut_ptr(), SeqCst);
+            // the clock starts where the furthest core's own clock is: a core that finished its turn
+            // may have read the counter up to a turn ahead of `now`, and no read may come out behind it
+            self.now = arm_a64::sysreg::threaded_start_ns(&self.cpus, self.now);
             let off = self.now as i64 - sh.t0.elapsed().as_nanos() as i64;
             sh.offset.store(off, SeqCst);
             for c in self.cpus.iter_mut() { c.wall_clock = Some((sh.t0, off)); }

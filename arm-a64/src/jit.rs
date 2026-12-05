@@ -252,7 +252,8 @@ const FRONT: usize = 1 << 16;
 const HOT_SETS: usize = 1 << 15;
 const HOT_WAYS: usize = 2;
 /// the count of a block that was compiled: it compiles again at once if it is invalidated and
-/// runs again, and it is the first entry of its set to make room for another block
+/// runs again, and after a free entry it is the first of its set to make room for another
+/// block
 const HOT_DONE: u32 = u32::MAX;
 /// a set's aging step: when its newcomer count reaches `HOT_AGE`, the entry that stays loses
 /// one, and the count starts again at a pseudo-random 0..=15 (so a step comes every 9 to 24
@@ -280,8 +281,8 @@ impl Jit {
     /// Count one execution of block `k` (not compiled); true once it is hot.
     ///
     /// A set holds `HOT_WAYS` (2) blocks with their own counts. A block that is not in its set
-    /// starts at 1 in a free or compiled block's entry, else in the entry with the lower count
-    /// (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
+    /// starts at 1 in a free entry (or one aged to 0), else in a compiled block's entry, else in
+    /// the entry with the lower count (way 0 on a tie), so the entry ahead stays while newcomers take turns in the other one,
     /// and a block that runs once never gets a count it did not earn. Aging steps, every 9 to
     /// 24 newcomers to the set (16.5 on average, pseudo-random: see `HOT_AGE`), lower the entry
     /// that stays by one. What holds:
@@ -305,7 +306,8 @@ impl Jit {
             }
             None => {
                 let eff = |c: u32| if c == HOT_DONE { 0 } else { c };
-                let i = (0..HOT_WAYS).min_by_key(|&i| eff(set[i].2)).unwrap_or(0);
+                // a free entry (or one aged to 0) before a compiled block's: its marker stays
+                let i = (0..HOT_WAYS).min_by_key(|&i| (eff(set[i].2), set[i].2 == HOT_DONE)).unwrap_or(0);
                 set[i] = (k.0, k.1, 1);
                 let m = &mut self.hot_miss[si];
                 *m += 1;
@@ -487,7 +489,13 @@ fn code_hash(cpu: &Cpu, pa: u64) -> u64 {
     h
 }
 
-fn key(pa: u64, el: u8, spsel: bool, fpen: u64) -> u64 { pa | ((el as u64) << 56) | ((spsel as u64) << 58) | ((fpen & 3) << 59) }
+/// A block's key beyond its virtual pc: the physical pc and the state its code was compiled
+/// for (EL, SPSel, CPACR_EL1.FPEN, and at EL0 whether DC ZVA traps: SCTLR_EL1.DZE = 0 hands
+/// it to the interpreter, which takes the trap, so such blocks differ from those that zero
+/// natively). All of these change only through instructions that end the chain.
+fn key(pa: u64, cpu: &Cpu) -> u64 {
+    pa | ((cpu.el as u64) << 56) | ((cpu.spsel as u64) << 58) | (((cpu.sys.cpacr_el1 >> 20) & 3) << 59) | ((cpu.el0_zva_prohibited() as u64) << 61)
+}
 
 // ---------------------------------------------------------------------- host encodings
 const X_CPU: u32 = 19; // callee-saved: the Cpu pointer
@@ -1056,7 +1064,7 @@ impl Cpu {
             }
         };
         let pa = self.utlb[0][ti].1 | (self.pc & 0xfff);
-        let k = (self.pc, key(pa, self.el, self.spsel, (self.sys.cpacr_el1 >> 20) & 3));
+        let k = (self.pc, key(pa, self));
         let jit = self.jit.as_mut()?;
         let slot = ((self.pc ^ (self.pc >> 14)) as usize >> 2) & (FRONT - 1);
         let f: BlockFn = if jit.front[slot].0 == k.0 && jit.front[slot].1 == k.1 {
@@ -1156,7 +1164,7 @@ impl Cpu {
         if self.pc & 3 != 0 { return None; }
         let e = self.utlb[0][crate::cpu::uti(self.pc)];
         if e.0 != crate::cpu::utag(self.pc, self.el as u64) { return None; }
-        let kk = key(e.1 | (self.pc & 0xfff), self.el, self.spsel, (self.sys.cpacr_el1 >> 20) & 3);
+        let kk = key(e.1 | (self.pc & 0xfff), self);
         let jit = self.jit.as_ref()?;
         let fe = jit.front[((self.pc ^ (self.pc >> 14)) as usize >> 2) & (FRONT - 1)];
         // SAFETY: front entries are only filled from `blocks`, which hold published code
@@ -1272,7 +1280,7 @@ impl Cpu {
         #[allow(unreachable_code)]
         let c = ctx();
         let sp_slot = c.off_sp + 8 * if self.spsel { self.el as usize } else { 0 };
-        let chain = self.jit.as_ref().is_some_and(|j| !j.verify).then(|| (key(0, self.el, self.spsel, (self.sys.cpacr_el1 >> 20) & 3) >> 48) as u32);
+        let chain = self.jit.as_ref().is_some_and(|j| !j.verify).then(|| (key(0, self) >> 48) as u32);
         let mut e = Emit { out: Vec::with_capacity(512), c: &c, sp_slot, pending_native: 0, chain, page: self.pc >> 12, links: Vec::new(), fetch: Box::new(self.utlb[0]), el: self.el as u64, lits: Vec::new(), ra: [Slot::default(); CACHE.len()], va: [Slot::default(); VCACHE.len()], tick: 0, slow_paths: Vec::new(), sb, side_exits: Vec::new() };
         let ram_ok = !self.ram.is_null() && pa + 4 <= self.ram_len;
         if !ram_ok { return None; }
@@ -2136,6 +2144,8 @@ impl Cpu {
     /// fast path of a store and the interpreter as the slow path.
     fn emit_dc_zva(&self, e: &mut Emit, i: u32, pc: u64) -> bool {
         if self.jit.as_ref().is_some_and(|j| j.verify) { return false; } // verify mode logs stores in the interpreter
+        // SCTLR_EL1.DZE = 0 at EL0: the interpreter takes the trap (the block key holds this)
+        if self.el0_zva_prohibited() { return false; }
         let rt = i & 31;
         let (vreg, tmp) = (13u32, 14u32);
         e.count_pending();

@@ -158,6 +158,12 @@ impl Cpu {
         }
     }
 
+    /// SCTLR_EL1.DZE = 0 at EL0: DC ZVA traps to EL1 (EC 0x18) and DCZID_EL0.DZP reads 1.
+    /// HCR_EL2 (TGE, TDZ) and SCTLR_EL2.DZE are not modelled: no board runs EL0 in an EL2&0
+    /// regime (no FEAT_VHE) or under a hypervisor that sets TDZ. Linux sets DZE.
+    #[inline]
+    pub(crate) fn el0_zva_prohibited(&self) -> bool { self.el == 0 && self.sctlr[1] & (1 << 14) == 0 }
+
     // ------------------------------------------------------------------ memory
     fn abort(&mut self, va: u64, write: bool, fsc: u32, fetch: bool) -> Trap {
         let lower = self.el == 0;
@@ -849,6 +855,12 @@ impl Cpu {
                     // SCTLR_EL1.UCI = 0: IC IVAU and DC CVAU, CVAC, CIVAC trap to EL1 (before
                     // any fault their address would give). Linux sets UCI.
                     if op2 == 1 && matches!(crm, 5 | 10 | 11 | 14) && self.sctlr[1] & (1 << 26) == 0 {
+                        let iss = 1 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1;
+                        return Err(self.sync_exception(Exc::SYSREG, iss, self.pc, None));
+                    }
+                    // SCTLR_EL1.DZE = 0: DC ZVA traps to EL1 the same way (EC 0x18, ISS = the
+                    // encoding, direction 0), before any fault its address would give
+                    if op2 == 1 && crm == 4 && self.el0_zva_prohibited() {
                         let iss = 1 << 20 | op2 << 17 | op1 << 14 | crn << 10 | rt << 5 | crm << 1;
                         return Err(self.sync_exception(Exc::SYSREG, iss, self.pc, None));
                     }

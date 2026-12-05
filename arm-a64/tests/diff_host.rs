@@ -179,6 +179,7 @@ fn integer_snippets_match_host() {
     cpu.ram_len = ram.mem.len() as u64;
             cpu.el = 0;
             cpu.sys.cpacr_el1 = 3 << 20; // FP/SIMD on (the FMOV snippet)
+            cpu.sctlr[1] |= 1 << 14; // DZE, as Linux sets it: EL0 may use DC ZVA
             cpu.pc = common::LOAD;
             cpu.sp[0] = 0x30_0000;
             cpu.x[0] = state;

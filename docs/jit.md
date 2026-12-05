@@ -49,18 +49,22 @@ thread: the core that keeps the shared JIT flushes it, and each core its 32-bit 
 on one thread has no host barriers for DSB/DMB and no acquire/release for LDAR/STLR). A
 loop that cleans a page line by line passes it on once, not 64 times (with a thread per core:
 until the other cores have applied the first). With SCTLR_EL1.UCT = 0, EL0's CTR_EL0 reads
-trap. Not modelled: SCTLR_EL1.DZE = 0 (DC ZVA at EL0 always zeroes, and DCZID_EL0.DZP reads 0:
-the three JITs zero natively, and an SCTLR write does not drop compiled code), HCR_EL2's
-cache-maintenance traps (TPU, TOCU, TPCP), and cache-maintenance encodings the cores lack (the
-MTE `DC G*VA` forms), which are no-ops instead of UNDEFINED. Every CPU test runs with it too:
+trap. With SCTLR_EL1.DZE = 0, EL0's DC ZVA traps too (EC 0x18) and DCZID_EL0.DZP reads 1 there;
+the native backends zero natively only in blocks compiled with DZE set (whether EL0's DC ZVA
+traps is part of the block key, so clearing DZE selects other blocks, and they hand DC ZVA to
+the interpreter, as the WebAssembly backend always does). Not modelled: HCR_EL2.TDZ and TGE
+(and SCTLR_EL2.DZE: no FEAT_VHE), HCR_EL2's cache-maintenance traps (TPU, TOCU, TPCP), and
+cache-maintenance encodings the cores lack (the MTE `DC G*VA` forms), which are no-ops instead of
+UNDEFINED. Every CPU test runs with it too:
 `SBC_JIT=1 cargo test -p arm-a64`. `--no-jit` turns it off.
 
 A block is compiled once it has run `hot` times in the interpreter (8 natively, 1024 in the
 browser; `SBC_JIT_HOT=n` sets it). This counting is shared by all three back ends (AArch64,
 x86-64, WebAssembly). The counts live in a fixed table of 32,768 sets of two entries, indexed by
 a multiplicative hash of the virtual PC; each entry holds one block and its own count, which
-stops at `hot`. A block that is not in its set starts at 1 in a free or compiled block's entry,
-else in the entry with the lower count (the first on a tie), so code that runs once never gets
+stops at `hot`. A block that is not in its set starts at 1 in a free entry (or one aged to 0),
+else in a compiled block's entry (that block, invalidated and run again, then has to earn `hot`
+runs again), else in the entry with the lower count (the first on a tie), so code that runs once never gets
 a count it did not earn. The entry ahead stays while newcomers take turns in the other one. An
 aging step lowers the entry that stays by one every 9 to 24 newcomers to the set (16.5 on
 average; where each step falls is pseudo-random, so it cannot fall into step with a periodic
@@ -90,7 +94,8 @@ alone in their slot. It reset a count on every collision: two busybox functions 
 apart, run in turn by a shell loop, then reset each other for good and stayed in the
 interpreter. `arm-a64/tests/jit_hot.rs` checks colliding blocks (up to 16 in one set), a block
 that stopped running (at hot 8 and 1024, in the full table), a compiled block's entry,
-recompiling an invalidated block at once, working sets of up to 150,000 evenly used blocks,
+recompiling an invalidated block at once (also after a newcomer, when the set has a free
+entry), working sets of up to 150,000 evenly used blocks,
 one-off code next to a loop, and a block with a periodic stream of one-off blocks in its set
 in every phase.
 
@@ -300,4 +305,3 @@ the interpreter for one instruction. The block interpreter stays the reference:
 `riscv-rv32/tests/blocks_differential.rs` runs random programs (self-modifying code, device
 accesses, traps, interrupts) with compiled blocks and stepping, and compares the whole state.
 `RV32_JIT=0` turns it off. The ESP32-S31's time goes mostly to its device models, so the JIT
-changes less there than on the other boards ([esp32s31.md](esp32s31.md)).
