@@ -14,6 +14,7 @@ pub use emu_core::Stop;
 pub enum Machine<'a> {
     Pi4(&'a mut bcm2711::Machine),
     Pi3(&'a mut bcm2837::Machine),
+    /// an RK3588S machine: the Orange Pi 5 or the Radxa CM5 (`rk3588::BoardModel`)
     OrangePi5(&'a mut rk3588::Machine),
     OrangePiOne(&'a mut allwinner_h3::Machine),
     TinkerBoard(&'a mut rockchip_rk3288::Machine),

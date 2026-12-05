@@ -1,4 +1,5 @@
-//! Native serial-only RK3588S bring-up adapter. Unsupported Pi options fail explicitly.
+//! Native RK3588S adapters: the Orange Pi 5 and the Radxa CM5 (`run_cm5`). Unsupported
+//! options fail explicitly.
 use crate::{arg, serial_board::{self, RunConfig, SerialBoard}, vnc::Screen};
 use sbc_machine::Machine as HostMachine;
 use std::process::ExitCode;
@@ -26,8 +27,11 @@ impl SerialBoard for rk3588::Machine {
         let mut sys: Vec<u32> = m.cpus.iter().flat_map(|c| c.sys.unknown.iter().copied()).collect();
         sys.sort_unstable(); sys.dedup();
         if !sys.is_empty(){eprintln!("[{tag}] unmodelled system registers: {:x?}",sys);}
-        let usb: Vec<String> = m.soc.xhci.attached().iter().map(|d| format!("{d:?}")).collect();
-        eprintln!("[{tag}] USB: {}", usb.join(", "));
+        // the CM5 alone has no USB host in its DT (the Orange Pi 5's xHCI is there, unused)
+        if m.board == rk3588::BoardModel::OrangePi5 {
+            let usb: Vec<String> = m.soc.xhci.attached().iter().map(|d| format!("{d:?}")).collect();
+            eprintln!("[{tag}] USB: {}", usb.join(", "));
+        }
         if let Some(n) = m.soc.pcie.nvme.as_ref() { eprintln!("[{tag}] NVMe (M.2): {} reads, {} writes", n.reads, n.writes); }
         if m.soc.display.frames.get() > 0 { eprintln!("[{tag}] HDMI (firmware framebuffer): {} frames shown", m.soc.display.frames.get()); }
         if m.soc.vop2.frames > 0 { eprintln!("[{tag}] HDMI (VOP2): {} frames, {} shown, mode {:?}, EDID bytes read {}, SCMI calls {}", m.soc.vop2.frames, m.soc.vop2.shown.get(), m.soc.vop2.size(), m.soc.hdmi.ddc_reads, m.soc.scmi.calls); }
@@ -42,7 +46,7 @@ impl Screen for rk3588::Machine {
     fn shown_size(&self) -> Option<(u32, u32)> { self.soc.shown_size() }
     fn display_size(&self) -> (u32, u32) { self.soc.shown_size().unwrap_or((1280, 720)) }
     fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> { self.soc.render(out) }
-    fn name(&self) -> &'static str { "sbc-emu: Orange Pi 5" }
+    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5" } }
     fn key(&mut self, usage: u8, down: bool) { self.soc.usb.kbd.key(usage, down); self.soc.dirty = true; }
     fn type_byte(&mut self, b: u8) { self.soc.usb.kbd.type_byte(b); self.soc.dirty = true; }
     fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { self.soc.usb.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
@@ -53,9 +57,7 @@ pub(crate) fn run(args:&[String])->ExitCode {
 }
 fn execute(args:&[String])->Result<(),String> {
     serial_board::validate_options(args, &["--threads", "--dump-dtb", "--sd", "--gpu", "--net", "--smp", "--hdmi-mode", "--vnc", "--screenshot", "--usb-drive", "--nvme", "--audio-out", "--hdmi-audio-out", "--restore", "--snapshot"])?;
-    // --threads multi: a host thread per core (faster, not repeatable); single (default): turns
-    let multi=match arg(args,"--threads") { None|Some("single")=>false, Some("multi")=>true, Some(_)=>return Err("--threads single|multi".into()) };
-    let smp=arg(args,"--smp").map_or(Ok(rk3588::MAX_CPUS),|s|s.parse::<usize>().ok().filter(|n|(1..=rk3588::MAX_CPUS).contains(n)).ok_or(format!("--smp takes 1..{}",rk3588::MAX_CPUS)))?;
+    let (multi,smp)=(threads(args)?,smp(args)?);
     // HDMI: the firmware's framebuffer at the monitor's preferred mode, unless --no-display
     if arg(args,"--hdmi-mode").is_some() && args.iter().any(|a|a=="--no-display") {return Err("--hdmi-mode and --no-display contradict each other".into());}
     let hdmi=match arg(args,"--hdmi-mode") {
@@ -68,8 +70,7 @@ fn execute(args:&[String])->Result<(),String> {
     };
     let gpu=arg(args,"--gpu").unwrap_or("none");
     if !["none","probe"].contains(&gpu) {return Err("--gpu accepts none (the default) or probe: the experimental Mali-G610 for Panthor and Mesa's Panfrost (GLES rendering, kmscube and glmark2 on HDMI)".into());}
-    let net=arg(args,"--net").unwrap_or("nat");
-    if !["none","local","nat"].contains(&net) {return Err("--net must be none, local or nat".into());}
+    let net=net(args)?;
     let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
     // a snapshot has the kernel in its RAM
     let restore=arg(args,"--restore").is_some();
@@ -118,6 +119,61 @@ fn execute(args:&[String])->Result<(),String> {
         std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
     }
     eprintln!("[orangepi5] experimental RK3588S: {} core(s) ({} Cortex-A55, {} Cortex-A76), GICv3, UART2, microSD, Ethernet, USB (keyboard, tablet{}), HDMI ({}), audio (headphones, HDMI); emulated firmware, reduced DT",smp,smp.min(4),smp.saturating_sub(4),if arg(args,"--usb-drive").is_some() {", stick"} else {""},hdmi.map_or("off".to_string(),|m|format!("{}x{} framebuffer",m.width,m.height)));
+    serial_board::run(config, make_machine)
+}
+
+/// --threads multi: a host thread per core (faster, not repeatable); single (default): turns
+fn threads(args:&[String])->Result<bool,String> {
+    match arg(args,"--threads") { None|Some("single")=>Ok(false), Some("multi")=>Ok(true), Some(_)=>Err("--threads single|multi".into()) }
+}
+/// --smp N: the first N cores (cores 0..3 are the A55s); all eight by default
+fn smp(args:&[String])->Result<usize,String> {
+    arg(args,"--smp").map_or(Ok(rk3588::MAX_CPUS),|s|s.parse::<usize>().ok().filter(|n|(1..=rk3588::MAX_CPUS).contains(n)).ok_or(format!("--smp takes 1..{}",rk3588::MAX_CPUS)))
+}
+fn net(args:&[String])->Result<&str,String> {
+    let net=arg(args,"--net").unwrap_or("nat");
+    if ["none","local","nat"].contains(&net) {Ok(net)} else {Err("--net must be none, local or nat".into())}
+}
+
+pub(crate) fn run_cm5(args:&[String])->ExitCode {
+    match execute_cm5(args) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[radxa-cm5] {e}");ExitCode::FAILURE}}
+}
+/// The Radxa CM5 as a module on a carrier that adds nothing: Linux from `--kernel` (and
+/// `--initrd`) on the debug UART (UART2, 1.5 Mbaud) and the module's Ethernet. Its eMMC is not
+/// modelled; carriers (the Asimov 1's motion control board) build on this.
+fn execute_cm5(args:&[String])->Result<(),String> {
+    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot"])?;
+    let (multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
+    let restore=arg(args,"--restore").is_some();
+    let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
+    if kernel.is_none() && !restore { return Err("provide --kernel Image (the CM5's eMMC is not modelled)".into()); }
+    if kernel.is_none() && arg(args,"--initrd").is_some() { return Err("--initrd requires --kernel".into()); }
+    let initrd=arg(args,"--initrd").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
+    let cmdline=arg(args,"--append").unwrap_or(rk3588::boot::DEFAULT_CMDLINE);
+    let ram=serial_board::ram_bytes(args, 1024)?;
+    let config=RunConfig::from_args("radxa-cm5", args)?;
+    let restored=std::cell::Cell::new(false);
+    let make_machine=||->Result<rk3588::Machine,String>{
+        let mut m=rk3588::Machine::with_cpus(ram,smp)?;
+        m.board=rk3588::BoardModel::RadxaCm5;
+        m.multi=multi;
+        if net != "none" { m.connect_network(net == "nat", false); }
+        if restore && !restored.replace(true) {
+            // nothing: the snapshot has it all
+        } else if let Some(kernel)=kernel.as_ref() {
+            rk3588::boot::boot_linux(&mut m,kernel,initrd.as_deref(),cmdline)?;
+        } else {
+            return Err("the guest rebooted: give --kernel with --restore to boot it again".into());
+        }
+        if !args.iter().any(|a|a=="--no-jit") {m.enable_jit();}
+        Ok(m)
+    };
+    if let Some(path)=arg(args,"--dump-dtb") {
+        if restore {return Err("--dump-dtb: a restored machine is not booted from a device tree".into());}
+        std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
+    }
+    eprintln!("[radxa-cm5] experimental Radxa CM5 (RK3588S2): {} core(s) ({} Cortex-A55, {} Cortex-A76), GICv3, UART2, Ethernet (GMAC1, {}); {} MiB; emulated firmware, reduced DT",
+        smp,smp.min(4),smp.saturating_sub(4),net,ram>>20);
     serial_board::run(config, make_machine)
 }
 
