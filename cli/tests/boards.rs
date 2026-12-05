@@ -18,7 +18,7 @@ fn lists_support_honestly_and_rejects_before_opening_images() {
     assert!(listing
         .lines()
         .any(|l| l.starts_with("orangepi-one") && l.contains("experimental")));
-    for board in ["pi4b", "pi3b", "orangepi5", "radxa-cm5", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
+    for board in ["pi4b", "pi3b", "orangepi5", "radxa-cm5", "asimov-mcb", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
         assert!(listing.lines().any(|l| l.split_whitespace().next() == Some(board)), "{board} missing: {listing}");
     }
     for (board, error) in [
@@ -93,4 +93,18 @@ fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
     }
     let output = run(&["run", "--board", "radxa-cm5"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
+}
+
+#[test]
+fn asimov_mcb_has_the_can_log_and_no_room_for_spi_loopbacks() {
+    let output = run(&["run", "--board", "asimov-mcb", "--kernel", "/nonexistent/sbc-board-test-kernel", "--spi-loopback", "spi0.0"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("[asimov-mcb] unsupported option '--spi-loopback'"), "{stderr}");
+    // --can-log is a flag: the next argument is not its value
+    let output = run(&["run", "--board", "asimov-mcb", "--can-log"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
+    // and the CM5 alone has no CAN
+    let output = run(&["run", "--board", "radxa-cm5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--can-log"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("unsupported option '--can-log'"));
 }

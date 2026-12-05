@@ -38,6 +38,7 @@ emulated Jetson Nano's GPU, and the music was played by MilkyTracker on the emul
 | Raspberry Pi 3 Model B+, 3B, 3A+, Zero 2 W | Broadcom BCM2837, 4× Cortex-A53 | Raspberry Pi OS Lite from the SD card (on `sdhost`) on four cores: its first boot on HDMI through the stock vc4 KMS driver (page flips, YUV planes, HDMI audio, CEC) with the USB keyboard, composite video (PAL, NTSC), Ethernet over the LAN7800, Wi-Fi (`nmcli`, DHCP) and Bluetooth LE scans with the image's own drivers and firmware files; the VideoCore IV 3D GPU with Mesa's vc4 (kmscube, glmark2); the 3B's LAN9514 Ethernet. Experimental. Also in the browser. | [raspberry-pi-3.md](docs/raspberry-pi-3.md) |
 | Orange Pi 5 | Rockchip RK3588S, 4× Cortex-A76 + 4× A55 | Armbian to its login prompt on eight cores; HDMI, USB 3.0, NVMe, Ethernet, audio; the Mali-G610 GPU (`--gpu probe`) with Mesa's Panfrost: kmscube and glmark2 on HDMI. Also in the browser. | [orangepi5.md](docs/orangepi5.md) |
 | Radxa CM5 | Rockchip RK3588S2, 4× Cortex-A76 + 4× A55 | The compute module alone, the base for carriers (first: the Asimov 1 robot's motion control board): Debian's kernel to a shell on eight cores, Ethernet, GPIO banks with interrupts, SPI0/1/4 (spidev loopbacks), the I²C/CAN modules loaded. | [radxa-cm5.md](docs/radxa-cm5.md) |
+| Asimov 1 motion control board | Radxa CM5 + 6× MCP2518FD | The humanoid's motor board: the CM5 with six CAN FD controllers on SPI (GPIO selects and interrupts). Linux's `mcp251xfd` brings up all six buses; frames in from the script, out to `--can-log`. | [asimov-mcb.md](docs/asimov-mcb.md) |
 | Orange Pi One | Allwinner H3, 4× Cortex-A7 | Armbian to its login prompt; HDMI, USB, Ethernet; the Mali-400 GPU. Also in the browser. | [orangepi-one.md](docs/orangepi-one.md) |
 | Orange Pi RV | StarFive JH7110, 4× SiFive U74 (RISC-V) | the board's own boot chain from its SPI flash or SD card to Alpine, Xunlong's kernel or Canonical's Ubuntu 24.04.5, unmodified; Wi-Fi, NVMe; the PowerVR GPU with Vulkan. Also in the browser. | [orangepi-rv.md](docs/orangepi-rv.md) |
 | StarFive VisionFive 2 v1.3B | StarFive JH7110, 4× SiFive U74 (RISC-V) | the Orange Pi RV's machine wired as this board: mainline Alpine, directly or through U-Boot from the SD card; both Ethernet ports, microSD, USB 3.0, NVMe. Experimental. | [visionfive2.md](docs/visionfive2.md) |
@@ -56,7 +57,7 @@ One command boots a board to a shell in your terminal (macOS or Linux, with
 
 ```sh
 git clone https://github.com/joakimeriksson/sbc-emu && cd sbc-emu
-scripts/quickstart.sh pi4b      # or orangepi5, radxa-cm5, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
+scripts/quickstart.sh pi4b      # or orangepi5, radxa-cm5, asimov-mcb, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
 ```
 
 `Ctrl-A x` quits. **[Getting started](docs/getting-started.md)** has every board, the full
@@ -115,7 +116,7 @@ More in [how the boards share code](docs/architecture.md).
 - [Getting started](docs/getting-started.md): every board in one command, then the full operating systems
 - The boards: [Raspberry Pi 4](docs/raspberry-pi-4.md) (with a comparison with QEMU's `raspi4b`),
   [Raspberry Pi 3](docs/raspberry-pi-3.md),
-  [Orange Pi 5](docs/orangepi5.md), [Radxa CM5](docs/radxa-cm5.md), [Orange Pi One](docs/orangepi-one.md),
+  [Orange Pi 5](docs/orangepi5.md), [Radxa CM5](docs/radxa-cm5.md), [Asimov 1 MCB](docs/asimov-mcb.md), [Orange Pi One](docs/orangepi-one.md),
   [Orange Pi RV](docs/orangepi-rv.md), [VisionFive 2](docs/visionfive2.md), [Tinker Board S](docs/tinkerboard.md),
   [Jetson Nano](docs/jetson-nano.md), [ESP32-S31](docs/esp32s31.md)
 - The GPUs: [V3D](docs/gpu.md) (Raspberry Pi 4), [Mali-G610](docs/orangepi5-gpu.md),

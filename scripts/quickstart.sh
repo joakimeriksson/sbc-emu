@@ -4,7 +4,7 @@
 # Raspberry Pi packages (the board's fixture script), or for the ESP32-S31 its mask ROM and
 # Espressif's Linux flash image. Later runs reuse them. Ctrl-A x quits.
 #   scripts/quickstart.sh BOARD [sbc-emu run options...]
-#   BOARD: pi4b orangepi5 radxa-cm5 orangepi-one tinkerboard orangepi-rv visionfive2 jetson-nano jetson-orin-nano-4gb esp32s31
+#   BOARD: pi4b orangepi5 radxa-cm5 asimov-mcb orangepi-one tinkerboard orangepi-rv visionfive2 jetson-nano jetson-orin-nano-4gb esp32s31
 # The files go to the repository's cache/ (ignored by git); options with relative paths
 # (--screenshot, --sd, --restore) are relative to where you run it. Full operating systems
 # (Raspberry Pi OS, Armbian, Ubuntu, Debian) are in docs/getting-started.md.
@@ -17,7 +17,7 @@ usage() { sed -n 's/^#   //p' "$SELF" >&2; exit 2; }
 BOARD=$1
 shift
 case $BOARD in
-  pi4b|orangepi5|radxa-cm5|orangepi-one|tinkerboard|orangepi-rv|visionfive2|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
+  pi4b|orangepi5|radxa-cm5|asimov-mcb|orangepi-one|tinkerboard|orangepi-rv|visionfive2|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
   *) echo "unknown board '$BOARD'" >&2; usage ;;
 esac
 
@@ -87,6 +87,11 @@ open(sys.argv[2], "wb").write(t.extractfile("bin/busybox.static").read())' "$D/b
     fixture scripts/radxa-cm5-fixture.sh cache/radxa-cm5 Image initramfs.cpio.gz
     D=$C/radxa-cm5
     exec "$BIN" run --board radxa-cm5 --kernel "$D/Image" --initrd "$D/initramfs.cpio.gz" "$@" ;;
+  asimov-mcb)
+    # the CM5's fixture: the carrier adds hardware, not software
+    fixture scripts/radxa-cm5-fixture.sh cache/radxa-cm5 Image initramfs.cpio.gz
+    D=$C/radxa-cm5
+    exec "$BIN" run --board asimov-mcb --kernel "$D/Image" --initrd "$D/initramfs.cpio.gz" "$@" ;;
   orangepi-one)
     fixture scripts/orangepi-one-fixture.sh cache/orangepi-one zImage sun8i-h3-orangepi-one.dtb initramfs.cpio.gz
     D=$C/orangepi-one

@@ -6,6 +6,7 @@ pub enum Board {
     Pi3,
     OrangePi5,
     RadxaCm5,
+    AsimovMcb,
     OrangePiOne,
     TinkerBoard,
     OrangePiRv,
@@ -16,8 +17,8 @@ pub enum Board {
 }
 
 impl Board {
-    pub const ALL: [Self; 11] =
-        [Self::Pi4, Self::Pi3, Self::OrangePi5, Self::RadxaCm5, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
+    pub const ALL: [Self; 12] =
+        [Self::Pi4, Self::Pi3, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -25,6 +26,7 @@ impl Board {
             Self::Pi3 => "pi3b",
             Self::OrangePi5 => "orangepi5",
             Self::RadxaCm5 => "radxa-cm5",
+            Self::AsimovMcb => "asimov-mcb",
             Self::OrangePiOne => "orangepi-one",
             Self::TinkerBoard => "tinkerboard",
             Self::OrangePiRv => "orangepi-rv",
@@ -41,6 +43,7 @@ impl Board {
             Self::Pi3 => "experimental: Raspberry Pi 3 Model B+ / BCM2837 (4x Cortex-A53): Raspberry Pi OS from SD, or a kernel and initramfs; serial console (--model 3b+|3b|3a+|zero2w)",
             Self::OrangePi5 => "experimental: Orange Pi 5 / RK3588S (4x A76 + 4x A55): Armbian from SD, or a kernel and initramfs; HDMI, USB, NVMe, audio, Mali-G610 GPU",
             Self::RadxaCm5 => "experimental: Radxa CM5 / RK3588S2 (4x A76 + 4x A55) as a compute module: a kernel and initramfs; serial console, Ethernet",
+            Self::AsimovMcb => "experimental: the Asimov 1 humanoid's motion control board: a Radxa CM5 with six MCP2518FD CAN controllers on SPI; a kernel and initramfs",
             Self::OrangePiOne => "experimental: Orange Pi One / Allwinner H3 (4x Cortex-A7): Armbian from SD, or a kernel and initramfs; HDMI, USB, Ethernet, Mali-400 GPU",
             Self::TinkerBoard => "experimental: ASUS Tinker Board S / RK3288 (4x Cortex-A12): Armbian from SD or eMMC, or a kernel and initramfs; HDMI, Mali-T760 GPU",
             Self::OrangePiRv => "experimental: Orange Pi RV / StarFive JH7110 (4x RV64GC U74): U-Boot from SPI flash or SD to Ubuntu, or OpenSBI and a kernel; Ethernet, Wi-Fi, NVMe, PowerVR GPU",
@@ -52,7 +55,7 @@ impl Board {
     }
 
     pub fn require_implemented(self) -> Result<(), String> {
-        if matches!(self, Self::Pi4 | Self::Pi3 | Self::OrangePi5 | Self::RadxaCm5 | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
+        if matches!(self, Self::Pi4 | Self::Pi3 | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
             Ok(())
         } else {
             Err(format!(

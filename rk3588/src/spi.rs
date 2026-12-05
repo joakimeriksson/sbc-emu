@@ -92,13 +92,15 @@ pub struct OfNode {
     pub name: &'static str,
     pub compatible: &'static str,
     pub max_hz: u32,
+    /// its clock input (a fixed oscillator of this rate), if the binding has one
+    pub clock_hz: Option<u32>,
 }
 
 /// The loopback is a spidev: Linux's spidev binds a few chips' compatibles (it refuses a bare
 /// "spidev"), and this is the one boards use for a raw device.
 impl BusDevice for Loopback {
     fn of_node(&self) -> OfNode {
-        OfNode { name: "spidev", compatible: "rohm,dh2228fv", max_hz: 10_000_000 }
+        OfNode { name: "spidev", compatible: "rohm,dh2228fv", max_hz: 10_000_000, clock_hz: None }
     }
 }
 
@@ -125,6 +127,9 @@ pub struct Spi {
     /// the active chip selects, as the devices last saw them (bit n: chip select n)
     selected: u8,
     pub devices: [Option<Box<dyn BusDevice>>; CHIP_SELECTS],
+    /// virtual time (ns), set by the machine before each access, given to the devices (not in
+    /// a snapshot: the next access sets it again)
+    pub now_ns: u64,
 }
 
 impl Default for Spi {
@@ -132,7 +137,7 @@ impl Default for Spi {
         Self {
             ctrlr0: 0, ctrlr1: 0, enabled: false, ser: 0, baudr: 0, txftlr: 0, rxftlr: 0, ipr: 0, imr: 0,
             dmacr: 0, dmatdlr: 0, dmardlr: 0, tx: VecDeque::new(), rx: VecDeque::new(), errors: 0, ro_left: 0,
-            selected: 0, devices: [None, None],
+            selected: 0, devices: [None, None], now_ns: 0,
         }
     }
 }
@@ -272,6 +277,8 @@ impl Spi {
     fn shift(&mut self, frame: u16) -> u16 {
         let lsb = self.ctrlr0 & CR0_FBM_LSB != 0;
         let n = self.selected.trailing_zeros() as usize;
+        let now = self.now_ns;
+        if let Some(Some(d)) = self.devices.get_mut(n) { d.clock(now) }
         let mut byte = |b: u8| -> u8 {
             let out = if lsb { b.reverse_bits() } else { b };
             let back = self.devices.get_mut(n).and_then(|d| d.as_mut()).map_or(0, |d| d.transfer(out));
@@ -294,7 +301,7 @@ impl Spi {
 
 impl emu_core::snap::Snap for Spi {
     fn save(&self, w: &mut emu_core::snap::W) {
-        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices } = self;
+        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns: _ } = self;
         for v in [ctrlr0, ctrlr1, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, errors, ro_left] { v.save(w) }
         enabled.save(w);
         tx.save(w);
@@ -306,7 +313,7 @@ impl emu_core::snap::Snap for Spi {
         }
     }
     fn load(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
-        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices } = self;
+        let Self { ctrlr0, ctrlr1, enabled, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, tx, rx, errors, ro_left, selected, devices, now_ns: _ } = self;
         for v in [ctrlr0, ctrlr1, ser, baudr, txftlr, rxftlr, ipr, imr, dmacr, dmatdlr, dmardlr, errors, ro_left] { v.load(r)? }
         enabled.load(r)?;
         tx.load(r)?;
@@ -344,7 +351,7 @@ mod tests {
         fn load(&mut self, _: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> { Ok(()) }
     }
     impl BusDevice for Probe {
-        fn of_node(&self) -> OfNode { OfNode { name: "probe", compatible: "test,probe", max_hz: 1 } }
+        fn of_node(&self) -> OfNode { OfNode { name: "probe", compatible: "test,probe", max_hz: 1, clock_hz: None } }
     }
 
     /// What `rockchip_spi_config` + `rockchip_spi_prepare_irq` write for an 8-bit transfer of

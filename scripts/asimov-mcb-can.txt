@@ -1,0 +1,51 @@
+# The Asimov 1 motion control board: the CM5 fixture (scripts/radxa-cm5-fixture.sh) with the
+# carrier's six MCP2518FD CAN controllers on SPI0/1/4:
+#   sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
+#     --net none --can-log --script scripts/asimov-mcb-can.txt
+# Proves that Linux's mcp251xfd driver probes all six (CRC-checked SPI, GPIO chip selects, GPIO
+# interrupts), that each bus comes up under the robot's name at its bit rate, that a frame sent
+# in the guest leaves on its bus, that frames from the bus reach candump, that a burst larger
+# than the chip's FIFOs goes through, and the chip's internal loopback mode.
+wait-serial cm5#
+serial tr '\0' ' ' < /proc/device-tree/model; echo\r
+wait-serial Asimov 1 motion control board
+serial modprobe gpio-rockchip; modprobe spi-rockchip; modprobe mcp251xfd; modprobe can-raw; sleep 1; printf 'PROBED_%s' $(dmesg | grep -c 'MCP2518FD rev.*successfully initialized'); echo\r
+wait-serial PROBED_6
+# the robot's names for its buses, by SPI device; all at 1 Mbit/s but the battery's, 500 kbit/s
+serial for p in spi0.0:can_waist_neck spi0.1:can_left_leg spi1.0:can_bms spi1.1:can_right_leg spi4.0:can_left_arm spi4.1:can_right_arm; do d=${p%%:*}; n=${p#*:}; r=1000000; [ $n = can_bms ] && r=500000; ip link set $(ls /sys/bus/spi/devices/$d/net) name $n && ip link set $n type can bitrate $r sample-point 0.875 restart-ms 1 && ip link set $n txqueuelen 64 up; done; sleep 1; printf 'UP_%s' $(ip -br link | grep -c '^can_.* UP '); echo\r
+wait-serial UP_6
+serial ip -d link show can_bms | grep -o 'bitrate [0-9]* sample-point [0-9.]*'\r
+wait-serial bitrate 500000 sample-point 0.875
+# a frame out of each bus (the motors' IDs: 0x01..0x19), and one extended
+serial cansend can_waist_neck 017#0102; cansend can_left_leg 001#03; cansend can_bms 12345678#0405; cansend can_right_leg 007#06; cansend can_left_arm 00D#07; cansend can_right_arm 012#08\r
+wait-can can_waist_neck  017   [2]  01 02
+wait-can can_left_leg  001   [1]  03
+wait-can can_bms  12345678   [2]  04 05
+wait-can can_right_leg  007   [1]  06
+wait-can can_left_arm  00D   [1]  07
+wait-can can_right_arm  012   [1]  08
+# frames from the bus into each controller: candump sees all six
+serial candump -n 6 any > /tmp/rx & sleep 1; printf 'DUMP_%s' ARMED; echo\r
+wait-serial DUMP_ARMED
+can can_waist_neck 019#AA
+can can_left_leg 006#BB
+can can_bms 1ABCDEF0#CC
+can can_right_leg 00C#DD
+can can_left_arm 011#EE
+can spi4.1 016#FF
+serial wait; sort /tmp/rx | awk '{printf "%s %s %s %s|", $1, $2, $3, $4}'; echo\r
+wait-serial can_bms 1ABCDEF0 [1] CC|can_left_arm 011 [1] EE|can_left_leg 006 [1] BB|can_right_arm 016 [1] FF|can_right_leg 00C [1] DD|can_waist_neck 019 [1] AA|
+# a burst of 100 frames, more than the TX FIFO, the TEF and the queue hold (cangen waits for room
+# when the queue is full): all go out, in order
+serial cangen can_left_arm -n 100 -g 0 -p 100 -I 0D -L 1 -D i; ip -s link show can_left_arm | grep -A1 TX: | tail -1 | awk '{print "TX_" $2}'\r
+wait-can can_left_arm  00D   [1]  63
+wait-serial TX_101
+# the chip's internal loopback: what it sends comes back to it, and nothing reaches the bus
+# (--can-log stays quiet). candump would see the frame anyway, by Linux's own echo; the proof is
+# the bus's RX count: the kernel counts each echoed transmit as received too, so RX - TX is what
+# the chip received: 019#AA above and the looped-back frame.
+serial ip link set can_waist_neck down; ip link set can_waist_neck type can loopback on; ip link set can_waist_neck up; candump -L -n 1 can_waist_neck,7FF:7FF > /tmp/lb & sleep 1; cansend can_waist_neck 7FF#C0FFEE; wait; printf 'LB_%s ' $(cut -d' ' -f2,3 /tmp/lb); echo\r
+wait-serial LB_can_waist_neck LB_7FF#C0FFEE
+serial ip -s link show can_waist_neck | awk '/RX:/ {getline; rx = $2} /TX:/ {getline; tx = $2} END {print "LOOPRX_" rx - tx}'\r
+wait-serial LOOPRX_2
+serial poweroff -f\r

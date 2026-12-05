@@ -352,3 +352,32 @@ fn board_is_part_of_the_snapshot() {
     let opi5 = bare(2).save().unwrap();
     assert!(cm5(blank(2)).restore(&opi5).is_err());
 }
+
+/// The MCB's CAN controllers are in its snapshot: a frame waiting in one comes back with it, and
+/// the snapshot needs the chips (not a bare CM5).
+#[test]
+fn asimov_mcb_can_controllers_are_in_the_snapshot() {
+    use rk3588::asimov_mcb::CanFrame;
+    use rk3588::spi::SpiDevice;
+    let mcb = |mut m: Machine| { m.board = rk3588::BoardModel::AsimovMcb; m.soc.wire_asimov_mcb(); m };
+    let mut m = mcb(bare(2));
+    // can_bms (SPI1 chip select 0): RX FIFO 1 behind filter 0, CAN 2.0 mode; a frame waiting
+    {
+        let chip = m.soc.spi[1].devices[0].as_mut().unwrap();
+        for (addr, v) in [(0x5cu16, 3u32 << 24), (0x1d0, 0x81), (0x00, 6 << 24)] {
+            chip.select(true);
+            for x in (0x2000 | addr).to_be_bytes().into_iter().chain(v.to_le_bytes()) { chip.transfer(x); }
+            chip.select(false);
+        }
+    }
+    assert!(m.soc.can_receive(2, &CanFrame::new(0x123, false, &[1, 2])));
+    run(&mut m, 20_000);
+    let mut back = check(&mut m, mcb(blank(2)), 50_000, "MCB into MCB");
+    // the frame is still in the restored chip: a fourth one fills the FIFO, a fifth overflows it
+    for k in 0..3 { assert!(back.soc.can_receive(2, &CanFrame::new(k, false, &[])), "{k}"); }
+    assert!(!back.soc.can_receive(2, &CanFrame::new(9, false, &[])));
+    let file = m.save().unwrap();
+    let mut cm5 = blank(2);
+    cm5.board = rk3588::BoardModel::AsimovMcb;
+    assert!(cm5.restore(&file).is_err(), "no chips to restore into");
+}
