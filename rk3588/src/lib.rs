@@ -1,4 +1,5 @@
-//! RK3588S / Orange Pi 5: up to four Cortex-A55 and four Cortex-A76 cores, GICv3, UART2 and RAM.
+//! RK3588S on two boards, the Orange Pi 5 and the Radxa CM5 (`BoardModel`): up to four
+//! Cortex-A55 and four Cortex-A76 cores, GICv3, UART2 and RAM.
 //! Direct Linux boot, generated reduced DT, firmware PSCI and SCMI services handled by host.
 pub mod boot;
 pub mod gic;
@@ -248,7 +249,25 @@ pub fn core_profile(k: usize) -> CpuProfile { if k < 4 { CpuProfile::CORTEX_A55 
 /// MPIDR_EL1 of core `k` without the RES1 bit: MT set, Aff1 = core, as on the RK3588.
 pub fn core_mpidr(k: usize) -> u64 { 0x0100_0000 | gic::affinity(k) }
 
+/// The board the RK3588S is on. It decides which devices the generated device tree describes
+/// (the SoC model is the same) and the board a snapshot belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoardModel {
+    /// Orange Pi 5: microSD, HDMI, USB 3.0, M.2 NVMe, ES8388 audio
+    #[default]
+    OrangePi5,
+    /// Radxa CM5 (RK3588S2) as a compute module: its own Ethernet (GMAC1) and the debug UART;
+    /// the carrier decides the rest
+    RadxaCm5,
+}
+impl BoardModel {
+    /// The board's `--board` id.
+    pub fn id(self) -> &'static str { match self { Self::OrangePi5 => "orangepi5", Self::RadxaCm5 => "radxa-cm5" } }
+}
+
 pub struct Machine {
+    /// the board the SoC is on (set before booting: the device tree depends on it)
+    pub board: BoardModel,
     pub cpus: Vec<Cpu>,
     pub state: Vec<CoreState>,
     pub gpu_probe: bool,
@@ -274,12 +293,13 @@ pub struct Machine {
 }
 impl Machine {
     pub fn new(ram_bytes: usize) -> Result<Self,String> { Self::with_cpus(ram_bytes, 1) }
-    /// An Orange Pi 5 with the first `ncpu` cores of the RK3588S; only core 0 starts.
+    /// An Orange Pi 5 (set `board` for another) with the first `ncpu` cores of the RK3588S;
+    /// only core 0 starts.
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
-        if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("Orange Pi bring-up supports 128..2048 MiB RAM".into());}
+        if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
         let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
-        let mut m=Self{cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
+        let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
         Ok(m)
