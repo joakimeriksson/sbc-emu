@@ -3,6 +3,7 @@
 //! Ctrl-A x escape, wall-clock pacing of idle time and guest reset/power-off, and for
 //! boards with a display `--screenshot`, `--vnc` and the `screenshot FILE` script command.
 use crate::{arg, events::Events, gdb::{self, Gdb}, vnc::{Screen, Vnc}};
+use peripherals::mcp2518fd::CanFrame;
 use sbc_machine::{Machine as HostMachine, Stop};
 use std::{
     collections::VecDeque,
@@ -57,16 +58,21 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn set_gpio(&mut self, pin: &str, _level: Option<bool>) -> Result<(), String> {
         Err(format!("this board has no gpio script command (pin {pin})"))
     }
-    /// A frame from another node onto a CAN bus (the `can BUS FRAME` script command, `cansend`
-    /// syntax). Err: no such bus, a bad frame, or no CAN on the board.
-    fn can_send(&mut self, bus: &str, _frame: &str) -> Result<(), String> {
+    /// The board's CAN buses, by name (none: no CAN).
+    fn can_buses(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// A frame from another node onto a CAN bus (the `can BUS FRAME` script command, a
+    /// co-simulator). Ok(false): the controller did not take it. Err: no such bus.
+    fn can_send(&mut self, bus: &str, _frame: &CanFrame) -> Result<bool, String> {
         Err(format!("this board has no CAN buses ({bus})"))
     }
-    /// What the board's buses carried since the last call, a line a frame (`wait-can` matches
-    /// them, `--can-log` prints them).
-    fn take_can_log(&mut self) -> Vec<String> {
+    /// What the board's buses carried since the last call: (bus, when (ns), frame).
+    fn take_can_frames(&mut self) -> Vec<(&'static str, u64, CanFrame)> {
         Vec::new()
     }
+    /// Virtual time (ns) the next `run` does not go past (a co-simulation's next exchange).
+    fn set_horizon(&mut self, _t: u64) {}
 }
 
 /// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
@@ -192,6 +198,10 @@ pub(crate) struct RunConfig {
     pub fast_time: bool,
     /// `--can-log`: print the CAN buses' traffic (boards with CAN)
     pub can_log: bool,
+    /// `--cosim HOST:PORT`, `--can-record FILE`, `--can-replay FILE` (`crate::cosim`)
+    pub cosim: Option<String>,
+    pub can_record: Option<String>,
+    pub can_replay: Option<String>,
     /// The console and script as NDJSON on the guest's clock (`--events`, see events.rs).
     pub events: Option<String>,
 }
@@ -227,7 +237,7 @@ impl RunConfig {
         let fast_time = crate::pacing::fast_time(args);
         let can_log = args.iter().any(|a| a == "--can-log");
         let events = arg(args, "--events").map(str::to_owned);
-        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log, events })
+        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log, events, cosim: arg(args, "--cosim").map(str::to_owned), can_record: arg(args, "--can-record").map(str::to_owned), can_replay: arg(args, "--can-replay").map(str::to_owned) })
     }
 }
 
@@ -338,9 +348,29 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         start = Instant::now();
         anchor = anchored(m.now());
     }
+    // lock-step with a co-simulator (or a recording of one): it owns the clock
+    let mut cosim = if config.cosim.is_some() || config.can_replay.is_some() {
+        if m.can_buses().is_empty() { return Err("--cosim/--can-replay: this board has no CAN buses".into()) }
+        Some(crate::cosim::Cosim::start(config.cosim.as_deref(), config.can_record.as_deref(), config.can_replay.as_deref(), tag, m.can_buses(), m.now())?)
+    } else if config.can_record.is_some() {
+        return Err("--can-record records a lock-step session: give --cosim HOST:PORT too".into());
+    } else {
+        None
+    };
     let result = 'run: loop {
         if let Err(error) = poll_io(&mut m) {
             break Err(error);
+        }
+        if let Some(c) = cosim.as_mut() {
+            if let Err(e) = c.advance(m.now()) { break Err(e); }
+            for (bus, f) in c.due(m.now()) {
+                match m.can_send(&bus, &f) {
+                    Ok(true) => c.delivered += 1,
+                    Ok(false) => c.dropped += 1,
+                    Err(e) => break 'run Err(format!("cosim: {e}")),
+                }
+            }
+            m.set_horizon(c.horizon());
         }
         let mut input = std::mem::take(&mut idle_input);
         while let Ok(b) = rx.try_recv() {
@@ -463,7 +493,10 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 // can BUS FRAME: a frame from another node (cansend syntax: 123#DEADBEEF)
                 "can" => {
                     let (Some(bus), Some(frame)) = (rest.split_whitespace().next(), rest.split_whitespace().nth(1)) else { return Err(format!("script: {line} (can BUS FRAME)")) };
-                    m.can_send(bus, frame).map_err(|e| format!("script: {line}: {e}"))?;
+                    let f = CanFrame::parse(frame).ok_or_else(|| format!("script: {line}: not a frame (cansend syntax: 123#DEADBEEF)"))?;
+                    if !m.can_send(bus, &f).map_err(|e| format!("script: {line}: {e}"))? {
+                        eprintln!("\r[{tag}] {bus}: the controller did not take {f} (not up, or its FIFO is full)\r");
+                    }
                     true
                 }
                 // wait-can TEXT: until a line of the CAN log has TEXT ("can_left_leg  123   [2]  01 02")
@@ -601,7 +634,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             let (rate, samples) = m.take_hdmi_audio();
             a.push(rate, &samples);
         }
-        for line in m.take_can_log() {
+        for (bus, t, f) in m.take_can_frames() {
+            if let Some(c) = cosim.as_mut() { c.sent(bus, t, &f); }
+            let line = format!("{bus}  {f}");
             if print_can { eprintln!("\r[{tag} can] {line}\r"); }
             if can_log.len() > 1 << 20 { can_log.drain(..can_log.len() / 2); }
             can_log.push_str(&line);
@@ -636,6 +671,15 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         }
         match stop {
             Stop::Budget => last_busy = Instant::now(),
+            // lock-step: no wall clock; idle time runs to the next exchange or frame at once
+            Stop::Idle(deadline) if cosim.is_some() => {
+                while let Ok(b) = rx.try_recv() {
+                    idle_input.push(b);
+                }
+                let h = cosim.as_ref().map_or(deadline, |c| c.horizon());
+                let now = m.now();
+                m.host().idle_until(deadline.min(h).max(now));
+            }
             Stop::Idle(deadline) if idle_skip() => {
                 // SBC_IDLE=skip: an idle guest's time jumps to its next deadline (a batch job
                 // that waits on timers, like CUDA's synchronization, need not wait them out)
@@ -665,6 +709,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 let target = deadline.min((anchor.elapsed().as_nanos() as u64).max(m.now()));
                 m.host().idle_until(target);
             }
+            Stop::Reset if cosim.is_some() => break Err("the guest reset: a lock-step co-simulation cannot follow a new machine's clock".into()),
             Stop::Reset => {
                 if std::mem::take(&mut save_asked) {
                     eprintln!("\r[{tag}] no snapshot: the guest has reset\r");
@@ -702,6 +747,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             other => break Err(format!("stopped: {other:x?}")),
         }
     };
+    if let Some(c) = cosim.as_mut() {
+        c.stop(m.now());
+    }
     // asked for just before the end (Ctrl-A s, Ctrl-A x)
     if save_asked {
         if let Err(e) = save(&m, tag, &config.snapshot, pending.len()) {

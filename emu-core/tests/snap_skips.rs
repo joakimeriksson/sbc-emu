@@ -25,7 +25,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("rk3588", "Clock", "name"),                            // a constant of the board
     ("rk3588", "Gpu", "cost_ns"),                           // always 0 between steps: charged to the core after each one
     ("rk3588", "I2sTdm", "capture out"),                    // --audio-out, what was recorded
-    ("rk3588", "Machine", "board breakpoints dtb mt multi"), // the snapshot's board tag (`pack`); the debugger's; the boot's; threads and the choice to use them
+    ("rk3588", "Machine", "board breakpoints dtb horizon mt multi"), // the snapshot's board tag (`pack`); the debugger's; the boot's; the run loop's stop for a co-simulation; threads and the choice to use them
     ("rk3588", "Soc", "spi_cs_gpio spi_irq_gpio"),          // the board's wiring (the GPIOs that are chip selects, and that SPI devices interrupt on), set when it is built
     ("rk3588", "Spi", "now_ns"),                            // virtual time, set by the machine before each access
     ("rk3588", "Tiler", "bytes primitives"),                // totals of its frames, counted again by `after`

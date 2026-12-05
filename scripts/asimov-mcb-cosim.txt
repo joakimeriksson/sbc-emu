@@ -1,0 +1,18 @@
+# The Asimov 1 motion control board in lock-step with a co-simulator (docs/cosim.md): with the
+# test co-simulator, which echoes each frame 0.5 ms later with the ID's top bit flipped:
+#   python3 scripts/cosim-echo.py --port 7600 &
+#   sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
+#     --net none --cosim 127.0.0.1:7600 --can-record run.ndjson --script scripts/asimov-mcb-cosim.txt
+# then the same run from the recording, which must send exactly what it sent then:
+#   sbc-emu run ... --can-replay run.ndjson --script scripts/asimov-mcb-cosim.txt   ("replay identical")
+# Proves the guest boots in lock-step, a frame goes out and its answer comes back through the
+# driver, and a burst round-trips in order.
+wait-serial cm5#
+serial modprobe gpio-rockchip; modprobe spi-rockchip; modprobe mcp251xfd; modprobe can-raw; for i in 0 1 2 3 4 5; do ip link set can$i type can bitrate 1000000 && ip link set can$i up; done; sleep 1; printf 'UP_%s' $(ip -br link | grep -c '^can.* UP '); echo\r
+wait-serial UP_6
+serial candump -n 1 can1,401:7FF > /tmp/echo & sleep 1; cansend can1 001#0102030405060708; wait; printf 'ECHO_%s' $(tr -s ' ' < /tmp/echo | cut -d' ' -f2-12 | tr ' ' _); echo\r
+wait-serial ECHO_can1_401_[8]_01_02_03_04_05_06_07_08
+# 50 frames on the left arm's bus; all 50 echoes come back in order
+serial candump -n 50 can4,400:400 > /tmp/burst & sleep 1; cangen can4 -n 50 -g 1 -I 0D -L 1 -D i; wait; printf 'BURST_%s_%s' $(wc -l < /tmp/burst) $(tail -1 /tmp/burst | tr -s ' ' | cut -d' ' -f5); echo\r
+wait-serial BURST_50_31
+serial poweroff -f\r

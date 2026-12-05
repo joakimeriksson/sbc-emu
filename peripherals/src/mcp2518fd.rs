@@ -228,8 +228,9 @@ pub struct Mcp2518fd {
     frame: Vec<u8>,
     /// a running CRC over the command and the bytes read, for READ_CRC
     read_crc: u16,
-    /// frames the chip put on the bus, for the board to take
+    /// frames the chip put on the bus, for the board to take, and when (ns, its clock)
     pub sent: VecDeque<CanFrame>,
+    pub sent_at: VecDeque<u64>,
     /// frames sent and received, and SPI CRC errors (for reports)
     pub tx_count: u64,
     pub rx_count: u64,
@@ -258,6 +259,7 @@ impl Default for Mcp2518fd {
             frame: Vec::new(),
             read_crc: 0,
             sent: VecDeque::new(),
+            sent_at: VecDeque::new(),
             tx_count: 0,
             rx_count: 0,
             crc_errors: 0,
@@ -269,7 +271,7 @@ impl Default for Mcp2518fd {
 
 emu_core::snap_struct!(Mcp2518fd {
     osc, iocon, crc, ecccon, eccstat, mode, int_latched, tef, overflowed, tbc, tbc_at, last_ts, now_ns,
-    frame, read_crc, sent, tx_count, rx_count, crc_errors,
+    frame, read_crc, sent, sent_at, tx_count, rx_count, crc_errors,
 } fixed { sfr, ram, fifos });
 
 impl Mcp2518fd {
@@ -580,7 +582,10 @@ impl Mcp2518fd {
             if matches!(self.mode, MODE_INT_LOOPBACK | MODE_EXT_LOOPBACK) {
                 self.store(&frame);
             }
-            if self.mode != MODE_INT_LOOPBACK { self.sent.push_back(frame) }
+            if self.mode != MODE_INT_LOOPBACK {
+                self.sent.push_back(frame);
+                self.sent_at.push_back(self.now_ns);
+            }
         }
     }
 

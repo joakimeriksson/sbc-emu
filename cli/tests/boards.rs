@@ -108,3 +108,11 @@ fn asimov_mcb_has_the_can_log_and_no_room_for_spi_loopbacks() {
     let output = run(&["run", "--board", "radxa-cm5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--can-log"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("unsupported option '--can-log'"));
 }
+
+#[test]
+fn asimov_mcb_lock_step_options_are_checked_before_booting() {
+    let kernel = "/nonexistent/sbc-board-test-kernel";
+    let err = |args: &[&str]| String::from_utf8(run(args).stderr).unwrap();
+    assert!(err(&["run", "--board", "asimov-mcb", "--kernel", kernel, "--cosim", "127.0.0.1:1", "--threads", "multi"]).contains("one thread"));
+    assert!(err(&["run", "--board", "radxa-cm5", "--kernel", kernel, "--cosim", "127.0.0.1:1"]).contains("unsupported option '--cosim'"));
+}

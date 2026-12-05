@@ -86,7 +86,7 @@ impl Machine {
     /// The state in a snapshot, unpacked.
     pub fn state(&self) -> Vec<u8> {
         let Self {
-            board: _, cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, multi: _,
+            board: _, cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, horizon: _, multi: _,
             #[cfg(not(target_arch = "wasm32"))]
             mt: _,
             irqs, exceptions, breakpoints: _,

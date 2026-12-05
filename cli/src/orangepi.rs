@@ -20,18 +20,19 @@ impl SerialBoard for rk3588::Machine {
     fn capture_hdmi_audio(&mut self) -> bool { self.soc.audio.capture(false, true); true }
     fn take_hdmi_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s5; (i.rate, std::mem::take(&mut i.out)) }
     // the MCB's buses by name (can_left_leg) or SPI device (spi0.1)
-    fn can_send(&mut self, bus: &str, frame: &str) -> Result<(), String> {
-        let names: Vec<&str> = rk3588::asimov_mcb::BUSES.iter().map(|b| b.name).collect();
+    fn can_buses(&self) -> &'static [&'static str] {
+        if self.board == rk3588::BoardModel::AsimovMcb { &rk3588::asimov_mcb::BUS_NAMES } else { &[] }
+    }
+    fn can_send(&mut self, bus: &str, f: &rk3588::asimov_mcb::CanFrame) -> Result<bool, String> {
         if self.board != rk3588::BoardModel::AsimovMcb { return Err("this board has no CAN buses".into()) }
-        let k = rk3588::asimov_mcb::bus(bus).ok_or_else(|| format!("{bus}: not a bus ({})", names.join(", ")))?;
-        let f = rk3588::asimov_mcb::CanFrame::parse(frame).ok_or_else(|| format!("{frame}: not a frame (cansend syntax: 123#DEADBEEF)"))?;
-        if !self.soc.can_receive(k, &f) { eprintln!("[asimov-mcb] {bus}: the controller did not take {f} (not up, or its FIFO is full)"); }
-        Ok(())
+        let k = rk3588::asimov_mcb::bus(bus).ok_or_else(|| format!("{bus}: not a bus ({})", rk3588::asimov_mcb::BUS_NAMES.join(", ")))?;
+        Ok(self.soc.can_receive(k, f))
     }
-    fn take_can_log(&mut self) -> Vec<String> {
+    fn take_can_frames(&mut self) -> Vec<(&'static str, u64, rk3588::asimov_mcb::CanFrame)> {
         if self.board != rk3588::BoardModel::AsimovMcb { return Vec::new() }
-        self.soc.take_can_sent().into_iter().map(|(bus, f)| format!("{}  {f}", rk3588::asimov_mcb::BUSES[bus].name)).collect()
+        self.soc.take_can_sent().into_iter().map(|(bus, t, f)| (rk3588::asimov_mcb::BUS_NAMES[bus], t, f)).collect()
     }
+    fn set_horizon(&mut self, t: u64) { self.horizon = t; }
     // the RK3588's banks by Rockchip name (GPIO4_A2)
     fn set_gpio(&mut self, pin: &str, level: Option<bool>) -> Result<(), String> {
         let (bank, n) = rk3588::gpio::parse_pin(pin).ok_or_else(|| format!("{pin}: not a pin (GPIO0_A0 to GPIO4_D7)"))?;
@@ -168,9 +169,15 @@ pub(crate) fn run_asimov_mcb(args:&[String])->ExitCode {
 fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     let mcb=board==rk3588::BoardModel::AsimovMcb;
     // the carrier's chips are on every chip select: no room for loopbacks
-    let options:&[&str]=if mcb {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--can-log"]} else {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"]};
+    let options:&[&str]=if mcb {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--can-log", "--cosim", "--can-record", "--can-replay"]} else {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"]};
     serial_board::validate_options(args, options)?;
-    let (multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
+    let (mut multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
+    // lock-step runs repeat: the cores take turns on one thread
+    let lockstep=arg(args,"--cosim").is_some()||arg(args,"--can-replay").is_some();
+    if lockstep {
+        if multi && arg(args,"--threads").is_some() { return Err("--cosim/--can-replay run the cores on one thread: leave out --threads multi".into()); }
+        multi=false;
+    }
     let loopbacks=spi_loopbacks(arg(args,"--spi-loopback"))?;
     let restore=arg(args,"--restore").is_some();
     let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
