@@ -16,13 +16,22 @@ ROOTFS_SHA=5d3c3debe55cbfca4f5b4252b0a3a7f75434bb6b6e3e1859fe917e02a4a326ed
 KERNEL_APK=linux-lts-6.18.66-r0.apk
 KERNEL_URL=$MIRROR/v3.24/main/armv7/$KERNEL_APK
 KERNEL_SHA=70ef9dc9bd1ab2c83e70a7b51dae16d12a6d8d4f47db3f11cd3bd1e88bf589c7
+# Alpine keeps only the newest linux-lts on its mirror. The pinned package is also attached,
+# unmodified, to this repository's release alpine-<package> as <package>-armv7.apk, and the
+# download falls back to it. A new pin needs its package uploaded there too (both architectures:
+# scripts/jetson-nano-fixture.sh has the aarch64 one).
+KERNEL_FALLBACK=https://github.com/joakimeriksson/sbc-emu/releases/download/alpine-${KERNEL_APK%.apk}/${KERNEL_APK%.apk}-armv7.apk
 
 mkdir -p "$OUT/downloads"
 
-fetch() { # file url sha256
+fetch() { # file url sha256 [fallback-url]
     if [ ! -f "$OUT/downloads/$1" ]; then
         echo "fetching $2" >&2
-        curl -fL --retry 3 -o "$OUT/downloads/$1.part" "$2"
+        if ! curl -fL --retry 3 -o "$OUT/downloads/$1.part" "$2"; then
+            [ -n "${4:-}" ] || exit 1
+            echo "not on the mirror; fetching $4" >&2
+            curl -fL --retry 3 -o "$OUT/downloads/$1.part" "$4"
+        fi
         mv "$OUT/downloads/$1.part" "$OUT/downloads/$1"
     fi
     actual=$(shasum -a 256 "$OUT/downloads/$1" | cut -d' ' -f1)
@@ -33,7 +42,7 @@ fetch() { # file url sha256
 }
 
 fetch "$ROOTFS" "$ROOTFS_URL" "$ROOTFS_SHA"
-fetch "$KERNEL_APK" "$KERNEL_URL" "$KERNEL_SHA"
+fetch "$KERNEL_APK" "$KERNEL_URL" "$KERNEL_SHA" "$KERNEL_FALLBACK"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
