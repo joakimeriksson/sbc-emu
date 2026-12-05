@@ -94,6 +94,8 @@ const STG_PCIE_LNKSTA: [u64; 2] = [0x48 + 0x170, 0x1f8 + 0x170];
 /// USB0, the Cadence USB 3.0 dual-role controller behind the VisionFive 2's USB-C port: its
 /// OTG registers (DRD v1). The rest of it (the xHCI and the device controller) reads back.
 pub const USB0_OTG: u64 = 0x1010_0000;
+/// USB0's OTGSTS ready bits: DEV_READY (27) and XHCI_READY (26).
+const USB0_READY: u32 = 3 << 26;
 /// The STG syscon word with USB0's mode straps (bits 18:16), which the glue driver
 /// (`cdns3-starfive`) sets from the device tree's `dr_mode`.
 const STG_USB_MODE: u64 = STG_SYSCON + 4;
@@ -397,6 +399,11 @@ impl Soc {
     /// fills the receive FIFO.
     /// Returns whether any byte reached UART1's receive FIFO.
     fn bt_pump(&mut self) -> bool {
+        if self.board != Board::OrangePiRv {
+            // nothing on the VisionFive 2's UART1 (no Wi-Fi/Bluetooth module): bytes go nowhere
+            self.uart1.out.clear();
+            return false;
+        }
         if !self.uart1.out.is_empty() {
             let b = std::mem::take(&mut self.uart1.out);
             self.bt.receive(&b);
@@ -414,6 +421,9 @@ impl Soc {
 
     /// Bluetooth time (LE advertising reports); returns the next deadline.
     pub fn bt_tick(&mut self) -> u64 {
+        if self.board != Board::OrangePiRv {
+            return u64::MAX;
+        }
         self.bt.tick(self.now);
         if !self.bt.tx.is_empty() && self.bt_pump() {
             self.update_devices();
@@ -589,15 +599,13 @@ impl Soc {
         match a {
             // USB0's OTG block: DID and RID of a DRD v1, and a status with the straps the glue
             // set, the ID pin high (no OTG adapter), no VBUS (no host on the port), and the
-            // controller ready for the role the last command (latched by the stub) asked for
+            // controller ready for the role OTGCMD asked for (latched in OTGSTS's own word)
             // (VisionFive 2 only: the Orange Pi RV's block reads zeros, as before)
             _ if self.board == Board::VisionFive2 && a == USB0_OTG => r32(0x0004_024e),
             _ if self.board == Board::VisionFive2 && a == USB0_OTG + 4 => r32(0x200),
             _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x14 => {
                 let strap = (self.stub_value(STG_USB_MODE) >> 16) & 7;
-                let cmd = self.stub_value(USB0_OTG + 0x10);
-                let ready = (cmd & 1) << 27 | (cmd >> 1 & 1) << 26;
-                r32(strap << 12 | ready | 1)
+                r32(strap << 12 | self.stub_value(a) & USB0_READY | 1)
             }
             _ if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u64).contains(&a) => {
                 let o = (a - SRAM_BASE) as usize;
@@ -751,6 +759,16 @@ impl Soc {
                 self.dmc_status_reads = 0;
                 *self.stub(a) = v32;
             }
+            // USB0's OTGCMD on the VisionFive 2: DEV_BUS_REQ (bit 0) and HOST_BUS_REQ (1) make
+            // the controller ready as a device (OTGSTS bit 27) or a host (26); DEV_BUS_DROP (8)
+            // and HOST_BUS_DROP (9) take that back; other commands leave it. OTGSTS is read-only.
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x10 => {
+                *self.stub(a) = v32;
+                let sts = self.stub(USB0_OTG + 0x14);
+                *sts &= !((v32 >> 8 & 1) << 27 | (v32 >> 9 & 1) << 26);
+                *sts |= (v32 & 1) << 27 | (v32 >> 1 & 1) << 26;
+            }
+            _ if self.board == Board::VisionFive2 && a == USB0_OTG + 0x14 => {}
             _ if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u64).contains(&a) => {
                 let o = (a - SRAM_BASE) as usize;
                 let n = (size as usize).min(SRAM_SIZE - o);
@@ -1380,6 +1398,18 @@ mod tests {
         assert_eq!(sts(&mut vf2) & 1 << 27, 0);
         vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 | 1 << 3).unwrap();
         assert_ne!(sts(&mut vf2) & 1 << 27, 0);
+        vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 << 2).unwrap();
+        assert_ne!(sts(&mut vf2) & 1 << 27, 0, "another command (OTG_EN) leaves the role");
+        vf2.soc.dev_write(USB0_OTG + 0x14, 4, 0).unwrap();
+        assert_ne!(sts(&mut vf2) & 1 << 27, 0, "OTGSTS is read-only");
+        vf2.soc.dev_write(USB0_OTG + 0x10, 4, 1 << 8).unwrap();
+        assert_eq!(sts(&mut vf2) & 3 << 26, 0, "DEV_BUS_DROP");
+        // nothing answers on UART1 (no Bluetooth): an HCI_Reset gets no reply
+        for b in [1, 3, 0x0c, 0] {
+            vf2.soc.dev_write(UART1, 4, b).unwrap();
+        }
+        assert_eq!(vf2.soc.bt_tick(), u64::MAX);
+        assert!(vf2.soc.bt.tx.is_empty() && vf2.soc.uart1.out.is_empty());
         // a VisionFive 2 snapshot restores into a VisionFive 2 only
         let file = Machine::with_board(Board::VisionFive2, 8 << 20).save().unwrap();
         Machine::with_board(Board::VisionFive2, 8 << 20).restore(&file).unwrap();

@@ -211,7 +211,9 @@ pub fn board_eeprom(board: crate::Board, ram_bytes: u64) -> [u8; 512] {
     a4.extend_from_slice(&[pcb, b'A']);
     a4.extend_from_slice(&[0x6c, 0xcf, 0x39, mac, 0xde, 0xad]);
     a4.extend_from_slice(&[0x6c, 0xcf, 0x39, mac, 0xde, 0xae]);
-    a4.extend_from_slice(&[1, 0]);
+    // (the Wi-Fi/BT field: the Orange Pi RV's AP6256; the VisionFive 2 has none, and mainline
+    // U-Boot's atom 4 has these bytes reserved)
+    a4.extend_from_slice(&[!vf2 as u8, 0]);
     for (ty, count, data) in [(1u16, 1u16, a1), (4, 2, a4)] {
         let start = out.len();
         out.extend_from_slice(&ty.to_le_bytes());

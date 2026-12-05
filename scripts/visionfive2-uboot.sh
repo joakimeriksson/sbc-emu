@@ -30,13 +30,17 @@ label alpine
 CONF
 # the root filesystem is partition 3, from sector 16384 (8 MiB) to the end of the card
 dd if="$work/sdcard.img" of="$work/root.img" bs=1048576 skip=8 2>/dev/null
+has() { "$DEBUGFS" -R "stat $1" "$work/root.img" < /dev/null 2>&1 | grep -q '^Inode:'; }
+# the kernel and initramfs the new extlinux.conf boots must already be on the Orange Pi RV card
+for f in /boot/extlinux /boot/Image /boot/initramfs.cpio.gz; do
+    has "$f" || { echo "$SRC has no $f: run scripts/orangepi-rv-fixture.sh, then scripts/orangepi-rv-uboot.sh again" >&2; exit 1; }
+done
 printf 'rm /boot/extlinux/extlinux.conf\nwrite %s /boot/extlinux/extlinux.conf\nwrite %s /boot/jh7110-starfive-visionfive-2-v1.3b.dtb\n' \
     "$work/extlinux.conf" "$DTB" > "$work/cmds"
 "$DEBUGFS" -w -f "$work/cmds" "$work/root.img" < /dev/null > /dev/null
 # debugfs exits 0 when a command fails: check that both files landed where U-Boot looks
 for f in /boot/extlinux/extlinux.conf /boot/jh7110-starfive-visionfive-2-v1.3b.dtb; do
-    "$DEBUGFS" -R "stat $f" "$work/root.img" < /dev/null 2>&1 | grep -q '^Inode:' ||
-        { echo "debugfs did not write $f (e2fsprogs 1.47.1 or later needed)" >&2; exit 1; }
+    has "$f" || { echo "debugfs did not write $f (e2fsprogs 1.47.1 or later needed)" >&2; exit 1; }
 done
 dd if="$work/root.img" of="$work/sdcard.img" bs=1048576 seek=8 conv=notrunc 2>/dev/null
 mv "$work/sdcard.img" "$OUT/sdcard.img"
