@@ -433,7 +433,7 @@ fn a_gpio_chip_select_selects_its_spi_device_while_low() {
         fn save(&self,_:&mut emu_core::snap::W){}
         fn load(&mut self,_:&mut emu_core::snap::R)->Result<(),emu_core::snap::SnapError>{Ok(())}
     }
-    impl BusDevice for Log { fn of_node(&self)->OfNode{OfNode{name:"log",compatible:"test,log",max_hz:1}} }
+    impl BusDevice for Log { fn of_node(&self)->OfNode{OfNode{name:"log",compatible:"test,log",max_hz:1,clock_hz:None}} }
     let log=Arc::new(Mutex::new(Vec::new()));
     let mut m=Machine::new(128<<20).unwrap();
     // SPI4 chip select 0 is GPIO4_A0 (bank 4, pin 0), as `cs-gpios` would make it
@@ -453,4 +453,77 @@ fn a_gpio_chip_select_selects_its_spi_device_while_low() {
     assert_eq!(m.soc.read32(spi4+0x800).unwrap(),0xee);
     m.soc.write32(gpio4,0x0001_0001).unwrap();
     assert_eq!(*log.lock().unwrap(),["select true","0x11","select false"]);
+}
+
+#[test]
+fn asimov_mcb_device_tree_has_six_mcp2518fds_with_gpio_selects_and_interrupts() {
+    use emu_core::fdt::Node;
+    use rk3588::{asimov_mcb::BUSES, boot::{device_tree_for, Hardware}, BoardModel};
+    fn child<'a>(n:&'a Node,name:&str)->&'a Node{n.children.iter().find(|c|c.name==name).unwrap_or_else(||panic!("no {name}"))}
+    let be=|v:&[u8]|v.chunks(4).map(|c|u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+    let mut m=Machine::new(128<<20).unwrap();
+    m.board=BoardModel::AsimovMcb;
+    m.soc.wire_asimov_mcb();
+    let hw=Hardware{cpus:8,..Hardware::of(&m)};
+    let dt=Node::parse(&device_tree_for(1<<30,"",None,&hw)).unwrap();
+    assert_eq!(dt.prop("compatible").unwrap(),b"radxa,cm5\0rockchip,rk3588s\0","the carrier is an overlay: the module's compatible");
+    assert!(std::str::from_utf8(dt.prop("model").unwrap()).unwrap().starts_with("Asimov 1 motion control board"));
+    let clock=child(&dt,"can-clock");
+    assert_eq!(be(clock.prop("clock-frequency").unwrap()),[40_000_000]);
+    let clock=be(clock.prop("phandle").unwrap())[0];
+    let pinctrl=child(&dt,"pinctrl");
+    let bank=|k:usize|be(child(pinctrl,["gpio@fd8a0000","gpio@fec20000","gpio@fec30000","gpio@fec40000","gpio@fec50000"][k]).prop("phandle").unwrap())[0];
+    let spis=["spi@feb00000","spi@feb10000","spi@fecb0000"];
+    for b in BUSES {
+        let spi=child(&dt,spis[b.spi]);
+        let can=child(spi,&format!("can@{}",b.cs));
+        assert_eq!(can.prop("compatible").unwrap(),b"microchip,mcp2518fd\0","{}",b.name);
+        assert_eq!(be(can.prop("spi-max-frequency").unwrap()),[20_000_000]);
+        assert_eq!(be(can.prop("clocks").unwrap()),[clock]);
+        assert_eq!(be(can.prop("interrupt-parent").unwrap()),[bank(b.int_gpio.0)],"{}",b.name);
+        assert_eq!(be(can.prop("interrupts").unwrap()),[b.int_gpio.1,2],"{}: falling edge",b.name);
+        let cs=be(spi.prop("cs-gpios").unwrap());
+        assert_eq!(cs[3*b.cs..3*b.cs+3],[bank(b.cs_gpio.0),b.cs_gpio.1,1],"{}: active-low GPIO select",b.name);
+    }
+}
+
+#[test]
+fn an_mcp2518fd_interrupt_pulls_its_gpio_low_and_raises_the_bank_interrupt() {
+    use peripherals::mcp2518fd::CanFrame;
+    use rk3588::asimov_mcb::{bus, BUSES};
+    let mut m=Machine::new(128<<20).unwrap();
+    m.soc.wire_asimov_mcb();
+    let k=bus("can_left_leg").unwrap();
+    assert_eq!(bus("spi0.1"),Some(k));
+    let (b,pin)=BUSES[k].int_gpio;
+    let gpio=[0xfd8a_0000u64,0xfec2_0000,0xfec3_0000,0xfec4_0000,0xfec5_0000][b];
+    m.soc.device_lines();
+    assert_eq!(m.soc.read32(gpio+0x70).unwrap()>>pin&1,1,"idle: the INT line is high");
+    // gpiolib: the pin a falling-edge interrupt
+    let bit=1u32<<(pin%16);
+    let hi=if pin>=16 {4} else {0};
+    m.soc.write32(gpio+0x20+hi,bit<<16|bit).unwrap();
+    m.soc.write32(gpio+0x28+hi,bit<<16).unwrap();
+    m.soc.write32(gpio+0x10+hi,bit<<16|bit).unwrap();
+    // the chip in Configuration mode takes no frame; enabled and listening, it does
+    assert!(!m.soc.can_receive(k,&CanFrame::new(1,false,&[])));
+    {
+        // the driver's setup, straight into the chip: RX FIFO 1 behind filter 0, RXIE; CAN 2.0 mode
+        use rk3588::spi::SpiDevice;
+        let (spi,cs)=(BUSES[k].spi,BUSES[k].cs);
+        let chip=m.soc.spi[spi].devices[cs].as_mut().unwrap();
+        let mut write=|addr:u16,v:u32|{
+            chip.select(true);
+            for x in (0x2000|addr).to_be_bytes().into_iter().chain(v.to_le_bytes()) { chip.transfer(x); }
+            chip.select(false);
+        };
+        write(0x50+0xc,3<<24|1);
+        write(0x1d0,0x81);
+        write(0x1c,1<<17);
+        write(0x00,6<<24);
+    }
+    assert!(m.soc.can_receive(k,&CanFrame::new(0x006,false,&[0xbb])));
+    m.soc.device_lines();
+    assert_eq!(m.soc.read32(gpio+0x70).unwrap()>>pin&1,0,"INT asserted: the line is low");
+    assert_ne!(m.soc.read32(gpio+0x50).unwrap()&(1<<pin),0,"the falling edge latched");
 }

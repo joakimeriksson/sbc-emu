@@ -1,9 +1,8 @@
 # Radxa CM5 (RK3588S2)
 
 `--board radxa-cm5` is the Radxa Compute Module 5 on a carrier that adds nothing. It is the
-base for carrier boards; the first one planned is the Asimov 1 humanoid's motion control board
-(`asimov-mcb`: six MCP2518FD CAN-FD controllers on SPI and an LSM6DSV IMU on I²C,
-[asimov-twin](https://github.com/joakimeriksson/asimov-twin)).
+base for carrier boards; the first one is the Asimov 1 humanoid's motion control board
+([asimov-mcb.md](asimov-mcb.md): six MCP2518FD CAN FD controllers on SPI).
 
 It is the Orange Pi 5's machine (`rk3588/`, same SoC model: the RK3588S2 is an RK3588S) with
 another board model, `rk3588::BoardModel::RadxaCm5`. The board model decides the generated

@@ -19,6 +19,19 @@ impl SerialBoard for rk3588::Machine {
     fn take_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s1; (i.rate, std::mem::take(&mut i.out)) }
     fn capture_hdmi_audio(&mut self) -> bool { self.soc.audio.capture(false, true); true }
     fn take_hdmi_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s5; (i.rate, std::mem::take(&mut i.out)) }
+    // the MCB's buses by name (can_left_leg) or SPI device (spi0.1)
+    fn can_send(&mut self, bus: &str, frame: &str) -> Result<(), String> {
+        let names: Vec<&str> = rk3588::asimov_mcb::BUSES.iter().map(|b| b.name).collect();
+        if self.board != rk3588::BoardModel::AsimovMcb { return Err("this board has no CAN buses".into()) }
+        let k = rk3588::asimov_mcb::bus(bus).ok_or_else(|| format!("{bus}: not a bus ({})", names.join(", ")))?;
+        let f = rk3588::asimov_mcb::CanFrame::parse(frame).ok_or_else(|| format!("{frame}: not a frame (cansend syntax: 123#DEADBEEF)"))?;
+        if !self.soc.can_receive(k, &f) { eprintln!("[asimov-mcb] {bus}: the controller did not take {f} (not up, or its FIFO is full)"); }
+        Ok(())
+    }
+    fn take_can_log(&mut self) -> Vec<String> {
+        if self.board != rk3588::BoardModel::AsimovMcb { return Vec::new() }
+        self.soc.take_can_sent().into_iter().map(|(bus, f)| format!("{}  {f}", rk3588::asimov_mcb::BUSES[bus].name)).collect()
+    }
     // the RK3588's banks by Rockchip name (GPIO4_A2)
     fn set_gpio(&mut self, pin: &str, level: Option<bool>) -> Result<(), String> {
         let (bank, n) = rk3588::gpio::parse_pin(pin).ok_or_else(|| format!("{pin}: not a pin (GPIO0_A0 to GPIO4_D7)"))?;
@@ -52,7 +65,7 @@ impl Screen for rk3588::Machine {
     fn shown_size(&self) -> Option<(u32, u32)> { self.soc.shown_size() }
     fn display_size(&self) -> (u32, u32) { self.soc.shown_size().unwrap_or((1280, 720)) }
     fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> { self.soc.render(out) }
-    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5" } }
+    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5", rk3588::BoardModel::AsimovMcb => "sbc-emu: Asimov 1 MCB" } }
     fn key(&mut self, usage: u8, down: bool) { self.soc.usb.kbd.key(usage, down); self.soc.dirty = true; }
     fn type_byte(&mut self, b: u8) { self.soc.usb.kbd.type_byte(b); self.soc.dirty = true; }
     fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { self.soc.usb.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
@@ -142,13 +155,21 @@ fn net(args:&[String])->Result<&str,String> {
 }
 
 pub(crate) fn run_cm5(args:&[String])->ExitCode {
-    match execute_cm5(args) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[radxa-cm5] {e}");ExitCode::FAILURE}}
+    match execute_cm5(args,rk3588::BoardModel::RadxaCm5) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[radxa-cm5] {e}");ExitCode::FAILURE}}
+}
+/// The CM5 on the Asimov 1's motion control board: six MCP2518FD CAN controllers on SPI
+/// (`rk3588::asimov_mcb`).
+pub(crate) fn run_asimov_mcb(args:&[String])->ExitCode {
+    match execute_cm5(args,rk3588::BoardModel::AsimovMcb) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[asimov-mcb] {e}");ExitCode::FAILURE}}
 }
 /// The Radxa CM5 as a module on a carrier that adds nothing: Linux from `--kernel` (and
 /// `--initrd`) on the debug UART (UART2, 1.5 Mbaud) and the module's Ethernet. Its eMMC is not
 /// modelled; carriers (the Asimov 1's motion control board) build on this.
-fn execute_cm5(args:&[String])->Result<(),String> {
-    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"])?;
+fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
+    let mcb=board==rk3588::BoardModel::AsimovMcb;
+    // the carrier's chips are on every chip select: no room for loopbacks
+    let options:&[&str]=if mcb {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--can-log"]} else {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"]};
+    serial_board::validate_options(args, options)?;
     let (multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
     let loopbacks=spi_loopbacks(arg(args,"--spi-loopback"))?;
     let restore=arg(args,"--restore").is_some();
@@ -158,12 +179,13 @@ fn execute_cm5(args:&[String])->Result<(),String> {
     let initrd=arg(args,"--initrd").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
     let cmdline=arg(args,"--append").unwrap_or(rk3588::boot::DEFAULT_CMDLINE);
     let ram=serial_board::ram_bytes(args, 1024)?;
-    let config=RunConfig::from_args("radxa-cm5", args)?;
+    let config=RunConfig::from_args(board.id(), args)?;
     let restored=std::cell::Cell::new(false);
     let make_machine=||->Result<rk3588::Machine,String>{
         let mut m=rk3588::Machine::with_cpus(ram,smp)?;
-        m.board=rk3588::BoardModel::RadxaCm5;
+        m.board=board;
         m.multi=multi;
+        if mcb { m.soc.wire_asimov_mcb(); }
         for &(k,cs) in &loopbacks { m.soc.spi[k].devices[cs]=Some(Box::new(rk3588::spi::Loopback)); }
         if net != "none" { m.connect_network(net == "nat", false); }
         if restore && !restored.replace(true) {
@@ -180,8 +202,8 @@ fn execute_cm5(args:&[String])->Result<(),String> {
         if restore {return Err("--dump-dtb: a restored machine is not booted from a device tree".into());}
         std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
     }
-    eprintln!("[radxa-cm5] experimental Radxa CM5 (RK3588S2): {} core(s) ({} Cortex-A55, {} Cortex-A76), GICv3, UART2, Ethernet (GMAC1, {}); {} MiB; emulated firmware, reduced DT",
-        smp,smp.min(4),smp.saturating_sub(4),net,ram>>20);
+    eprintln!("[{}] experimental Radxa CM5 (RK3588S2){}: {} core(s) ({} Cortex-A55, {} Cortex-A76), GICv3, UART2, Ethernet (GMAC1, {}); {} MiB; emulated firmware, reduced DT",
+        board.id(),if mcb {" on the Asimov 1 motion control board, six MCP2518FD CAN buses"} else {""},smp,smp.min(4),smp.saturating_sub(4),net,ram>>20);
     serial_board::run(config, make_machine)
 }
 

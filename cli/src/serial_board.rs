@@ -57,6 +57,16 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn set_gpio(&mut self, pin: &str, _level: Option<bool>) -> Result<(), String> {
         Err(format!("this board has no gpio script command (pin {pin})"))
     }
+    /// A frame from another node onto a CAN bus (the `can BUS FRAME` script command, `cansend`
+    /// syntax). Err: no such bus, a bad frame, or no CAN on the board.
+    fn can_send(&mut self, bus: &str, _frame: &str) -> Result<(), String> {
+        Err(format!("this board has no CAN buses ({bus})"))
+    }
+    /// What the board's buses carried since the last call, a line a frame (`wait-can` matches
+    /// them, `--can-log` prints them).
+    fn take_can_log(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
@@ -136,7 +146,8 @@ pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), St
     let mut index = 1;
     while index < args.len() {
         let a = args[index].as_str();
-        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time") {
+        // flags; a board's own (--can-log) only where it offers them
+        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time") || a == "--can-log" && extra.contains(&a) {
             index += 1;
             continue;
         }
@@ -179,6 +190,8 @@ pub(crate) struct RunConfig {
     /// `--fast-time` (or `SBC_IDLE=fast-time`): an idle wait does not sleep off the guest's lead
     /// over the wall clock (`crate::pacing`).
     pub fast_time: bool,
+    /// `--can-log`: print the CAN buses' traffic (boards with CAN)
+    pub can_log: bool,
 }
 
 impl RunConfig {
@@ -195,7 +208,7 @@ impl RunConfig {
             .map_err(|_| "invalid --timeout")?;
         let script = crate::script::load(arg(args, "--script")).map_err(|e| e.to_string())?;
         for line in &script {
-            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio")) {
+            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio" | "can" | "wait-can")) {
                 return Err(format!("unsupported script command: {line}"));
             }
         }
@@ -210,7 +223,8 @@ impl RunConfig {
         let restore = arg(args, "--restore").map(str::to_owned);
         let snapshot = arg(args, "--snapshot").map_or_else(|| format!("{tag}.snap"), str::to_owned);
         let fast_time = crate::pacing::fast_time(args);
-        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time })
+        let can_log = args.iter().any(|a| a == "--can-log");
+        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log })
     }
 }
 
@@ -282,6 +296,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         Box::new(std::io::stdout())
     };
     let mut serial = String::new();
+    // the CAN buses' traffic, for wait-can (and --can-log)
+    let mut can_log = String::new();
+    let print_can = config.can_log;
     // how much of `serial` the current wait-serial has searched without a match (searching
     // all of it again on every pass made long boots quadratic)
     let mut searched = 0usize;
@@ -436,6 +453,20 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                     if !m.set_hdmi_connected(on) { eprintln!("[{tag}] script: this board has no HDMI hot-plug; '{line}' ignored"); }
                     true
                 }
+                // can BUS FRAME: a frame from another node (cansend syntax: 123#DEADBEEF)
+                "can" => {
+                    let (Some(bus), Some(frame)) = (rest.split_whitespace().next(), rest.split_whitespace().nth(1)) else { return Err(format!("script: {line} (can BUS FRAME)")) };
+                    m.can_send(bus, frame).map_err(|e| format!("script: {line}: {e}"))?;
+                    true
+                }
+                // wait-can TEXT: until a line of the CAN log has TEXT ("can_left_leg  123   [2]  01 02")
+                "wait-can" => match can_log.find(rest) {
+                    Some(position) => {
+                        can_log.drain(..position + rest.len());
+                        true
+                    }
+                    None => false,
+                },
                 // gpio PIN 0|1|float: drive a pin from outside the board
                 "gpio" => {
                     let usage = || format!("script: {line} (gpio PIN 0|1|float)");
@@ -559,6 +590,12 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         if let Some(a) = hdmi_audio.as_mut() {
             let (rate, samples) = m.take_hdmi_audio();
             a.push(rate, &samples);
+        }
+        for line in m.take_can_log() {
+            if print_can { eprintln!("\r[{tag} can] {line}\r"); }
+            if can_log.len() > 1 << 20 { can_log.drain(..can_log.len() / 2); }
+            can_log.push_str(&line);
+            can_log.push('\n');
         }
         let bytes = m.host().take_serial_output();
         if !bytes.is_empty() {

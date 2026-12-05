@@ -10,6 +10,18 @@ pub trait SpiDevice {
     }
     /// One byte out of the host (MOSI); the answer is the byte the device shifts back (MISO).
     fn transfer(&mut self, mosi: u8) -> u8;
+    /// Virtual time in nanoseconds, given before an access (for time bases).
+    fn clock(&mut self, now_ns: u64) {
+        let _ = now_ns;
+    }
+    /// Its interrupt output is active (an MCP2518FD's INT pin driven low).
+    fn irq(&self) -> bool {
+        false
+    }
+    /// The concrete device, for a board that reaches into it (a CAN controller's frames).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 /// MOSI wired to MISO: every byte comes back as it was sent. A bench check of a controller (and

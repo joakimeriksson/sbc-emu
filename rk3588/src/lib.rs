@@ -32,6 +32,7 @@ pub mod es8388;
 pub mod audio;
 pub mod grf;
 pub mod gpio;
+pub mod asimov_mcb;
 pub mod spi;
 pub mod hdmi_qp;
 pub mod scmi;
@@ -82,6 +83,9 @@ pub struct Soc {
     /// The GPIO (bank, pin) each SPI chip select is, when the board's device tree has `cs-gpios`
     /// (active low); `None`: the controller's own select (SER). The board's wiring, not state.
     pub spi_cs_gpio: [[Option<(usize, u32)>; spi::CHIP_SELECTS]; 3],
+    /// The GPIO (bank, pin) each SPI device's interrupt output drives (active low): the board's
+    /// wiring, as `spi_cs_gpio`.
+    pub spi_irq_gpio: [[Option<(usize, u32)>; spi::CHIP_SELECTS]; 3],
     /// the display controller
     pub vop2: vop2::Vop2,
     /// the firmware's SCMI clocks and resets
@@ -117,7 +121,7 @@ impl Soc {
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) { self.vop2.read((addr-vop2::BASE)&!3) }
         else if (grf::HDPTXPHY0..grf::HDPTXPHY0+grf::HDPTXPHY_SIZE).contains(&addr) { self.hdptx[((addr-grf::HDPTXPHY0)/4) as usize] }
         else if let Some((k,off))=Self::gpio_at(addr) { self.gpio[k].read(off) }
-        else if let Some((k,off))=Self::spi_at(addr) { self.spi[k].read(off) }
+        else if let Some((k,off))=Self::spi_at(addr) { self.spi[k].now_ns=self.now; self.spi[k].read(off) }
         else if (grf::IOC..grf::IOC+grf::IOC_SIZE).contains(&addr) { self.ioc.read((addr-grf::IOC)&!3) }
         else if (UART2..UART2+0x100).contains(&addr) { self.uart.read((addr-UART2)&!3) }
         else if (GICD..GICD+0x10000).contains(&addr) {self.gic.dist_read((addr-GICD)&!3)}
@@ -156,7 +160,7 @@ impl Soc {
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) {self.vop2.write((addr-vop2::BASE)&!3,v,self.now);}
         else if (grf::HDPTXPHY0..grf::HDPTXPHY0+grf::HDPTXPHY_SIZE).contains(&addr) {self.hdptx[((addr-grf::HDPTXPHY0)/4) as usize]=v;}
         else if let Some((k,off))=Self::gpio_at(addr) {self.gpio[k].write(off,v);self.sync_chip_selects();}
-        else if let Some((k,off))=Self::spi_at(addr) {self.spi[k].write(off,v);self.sync_chip_selects();}
+        else if let Some((k,off))=Self::spi_at(addr) {self.spi[k].now_ns=self.now;self.spi[k].write(off,v);self.sync_chip_selects();}
         else if (grf::IOC..grf::IOC+grf::IOC_SIZE).contains(&addr) {self.ioc.write((addr-grf::IOC)&!3,v);}
         else if (UART2..UART2+0x100).contains(&addr) {self.uart.write((addr-UART2)&!3,v);}
         else if (GICD..GICD+0x10000).contains(&addr) {self.gic.dist_write((addr-GICD)&!3,v);}
@@ -253,6 +257,14 @@ impl Soc {
         for (irq,level) in self.audio.lines() { self.gic.set_line(irq,level); }
         self.gic.set_line(hdmi_qp::IRQ_MAIN,self.hdmi.irq());
         self.gic.set_line(vop2::IRQ,self.vop2.irq());
+        // SPI devices' interrupt outputs into the GPIOs they drive (low while active)
+        for k in 0..self.spi.len() {
+            for n in 0..spi::CHIP_SELECTS {
+                let (Some((bank,pin)),Some(d))=(self.spi_irq_gpio[k][n],self.spi[k].devices[n].as_ref()) else {continue};
+                let low=d.irq();
+                if (self.gpio[bank].levels()>>pin)&1==low as u32 { self.gpio[bank].set_input(pin,Some(!low)); }
+            }
+        }
         for (k,&(_,irq)) in gpio::BANKS.iter().enumerate() { self.gic.set_line(irq,self.gpio[k].irq()); }
         for (k,&(_,irq)) in spi::CONTROLLERS.iter().enumerate() { self.gic.set_line(irq,self.spi[k].irq()); }
         for (i,spi) in [92,93,94].into_iter().enumerate() { self.gic.set_line(32+spi,self.gpu.irq(i)); }
@@ -308,10 +320,12 @@ pub enum BoardModel {
     /// Radxa CM5 (RK3588S2) as a compute module: its own Ethernet (GMAC1) and the debug UART;
     /// the carrier decides the rest
     RadxaCm5,
+    /// the CM5 on the Asimov 1's motion control board (`asimov_mcb`)
+    AsimovMcb,
 }
 impl BoardModel {
     /// The board's `--board` id.
-    pub fn id(self) -> &'static str { match self { Self::OrangePi5 => "orangepi5", Self::RadxaCm5 => "radxa-cm5" } }
+    pub fn id(self) -> &'static str { match self { Self::OrangePi5 => "orangepi5", Self::RadxaCm5 => "radxa-cm5", Self::AsimovMcb => "asimov-mcb" } }
 }
 
 pub struct Machine {
@@ -347,7 +361,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;

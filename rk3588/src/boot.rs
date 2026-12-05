@@ -26,11 +26,13 @@ pub struct Hardware {
     pub spi: [[Option<crate::spi::OfNode>; crate::spi::CHIP_SELECTS]; 3],
     /// the GPIOs that are SPI chip selects (`Soc::spi_cs_gpio`)
     pub spi_cs_gpio: [[Option<(usize, u32)>; crate::spi::CHIP_SELECTS]; 3],
+    /// the GPIOs SPI devices interrupt on (`Soc::spi_irq_gpio`)
+    pub spi_irq_gpio: [[Option<(usize, u32)>; crate::spi::CHIP_SELECTS]; 3],
 }
 impl Hardware {
     pub fn of(m:&Machine)->Self {
         let spi=std::array::from_fn(|k|std::array::from_fn(|n|m.soc.spi[k].devices[n].as_ref().map(|d|d.of_node())));
-        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout,spi,spi_cs_gpio:m.soc.spi_cs_gpio}
+        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout,spi,spi_cs_gpio:m.soc.spi_cs_gpio,spi_irq_gpio:m.soc.spi_irq_gpio}
     }
 }
 
@@ -47,6 +49,8 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         // the module itself, as mainline's rk3588s-radxa-cm5.dtsi (Linux 7.0) has it; carriers
         // add their own compatible in front
         BoardModel::RadxaCm5=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Radxa CM5 (sbc-emu reduced RK3588S DT)");}
+        // the carrier is an overlay on the module's DT (mcb-io.dts): the compatible stays the CM5's
+        BoardModel::AsimovMcb=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Asimov 1 motion control board, Radxa CM5 (sbc-emu reduced RK3588S DT)");}
     }
     f.cells("#address-cells",&[2]); f.cells("#size-cells",&[2]); f.cells("interrupt-parent",&[1]);
     f.begin("aliases");f.str("serial2","/serial@feb50000");
@@ -169,7 +173,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
 /// Phandles of the SCMI and display nodes.
 /// A 32-bit `reg` in the 2-cell address and size of the SoC's nodes.
 fn reg(f:&mut Fdt,base:u64,size:u64) { f.cells("reg",&[0,base as u32,0,size as u32]); }
-const PH_PINCTRL:u32=0x40; const PH_IOC:u32=0x41; const PH_GPIO:[u32;5]=[0x42,0x43,0x44,0x45,0x46]; const PH_SPICLK:u32=0x47;
+const PH_PINCTRL:u32=0x40; const PH_IOC:u32=0x41; const PH_GPIO:[u32;5]=[0x42,0x43,0x44,0x45,0x46]; const PH_SPICLK:u32=0x47; const PH_CAN_CLOCK:u32=0x48;
 
 /// The pin controller and its five GPIO banks, as `rk3588-base.dtsi` has them, on the I/O
 /// controller's syscon. No pin groups: the firmware's multiplexing stands (the devices have no
@@ -192,6 +196,10 @@ fn pin_nodes(f:&mut Fdt) {
 /// them. No DMA channels: Linux moves the words itself.
 fn spi_nodes(f:&mut Fdt,hw:&Hardware) {
     f.begin("spi-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[crate::spi::SPICLK_HZ]);f.cells("phandle",&[PH_SPICLK]);f.end();
+    // the devices' oscillator (one rate on a board: the MCB's CAN controllers share a 40 MHz one)
+    if let Some(hz)=hw.spi.iter().flatten().flatten().find_map(|n|n.clock_hz) {
+        f.begin("can-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[hz]);f.cells("phandle",&[PH_CAN_CLOCK]);f.end();
+    }
     for (k,&(base,irq)) in crate::spi::CONTROLLERS.iter().enumerate() {
         f.begin(&format!("spi@{base:x}"));f.strs("compatible",&["rockchip,rk3588-spi","rockchip,rk3066-spi"]);reg(f,base,crate::spi::SIZE);
         f.cells("interrupts",&[0,(irq-32) as u32,4]);f.cells("clocks",&[PH_SPICLK,2]);f.strs("clock-names",&["spiclk","apb_pclk"]);
@@ -205,7 +213,13 @@ fn spi_nodes(f:&mut Fdt,hw:&Hardware) {
         for (cs,node) in hw.spi[k].iter().enumerate() {
             let Some(node)=node else {continue};
             f.begin(&format!("{}@{cs}",node.name));f.str("compatible",node.compatible);f.cells("reg",&[cs as u32]);
-            f.cells("spi-max-frequency",&[node.max_hz]);f.end();
+            f.cells("spi-max-frequency",&[node.max_hz]);
+            if let Some((bank,pin))=hw.spi_irq_gpio[k][cs] {
+                // IRQ_TYPE_EDGE_FALLING, as mcb-io.dts has it
+                f.cells("interrupt-parent",&[PH_GPIO[bank]]);f.cells("interrupts",&[pin,2]);
+            }
+            if node.clock_hz.is_some() {f.cells("clocks",&[PH_CAN_CLOCK]);}
+            f.end();
         }
         f.end();
     }
