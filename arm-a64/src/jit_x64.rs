@@ -1413,6 +1413,8 @@ impl E<'_> {
     /// DC ZVA, Xt: zero the 64-byte block holding Xt, with a store's micro-TLB fast path.
     fn dc_zva(&mut self, cpu: &Cpu, i: u32, pc: u64) -> bool {
         if cpu.ram.is_null() || cpu.jit.as_ref().is_some_and(|j| j.verify) { return false; }
+        // SCTLR_EL1.DZE = 0 at EL0: the interpreter takes the trap (the block key holds this)
+        if cpu.el0_zva_prohibited() { return false; }
         let rt = i & 31;
         self.clobber();
         self.count_pending();
@@ -1664,7 +1666,7 @@ impl Cpu {
         }
         let j = self.jit.as_ref()?;
         let st = Stubs { disp: j.disp?, exit: j.exit, interp: j.interp, refill: j.refill };
-        let chain = (!j.verify && super::chain_enabled()).then(|| key(0, self.el, self.spsel, (self.sys.cpacr_el1 >> 20) & 3));
+        let chain = (!j.verify && super::chain_enabled()).then(|| key(0, self));
         let sp_slot = o.sp + 8 * if self.spsel { self.el as i32 } else { 0 };
         let mut e = E { a: Asm::default(), o: &o, sp_slot, pending: 0, chain, page: self.pc >> 12, el: self.el as u64, fetch: Box::new(self.utlb[0]),
                         links: Vec::new(), relocs: Vec::new(), ra: [Slot::default(); CACHE.len()], tick: 0, fl: Fl::Reg, slow: Vec::new(),

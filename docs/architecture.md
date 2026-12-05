@@ -92,10 +92,13 @@ at 19.2 MHz (Pi 3, Jetson Nano), 691 s at 54 MHz (Pi 4), 734 s at 24 MHz (Orange
 plymouth stall](raspberry-pi-3-gpu.md#results-in-the-guest)). So these boards set each core's
 counter floor (`arm_a64::sysreg::set_counter_floor`, the latest time another core has read the
 counter at) before its turn, and after a snapshot load make every core's last read the latest time
-any core's clock had reached (`counter_reads_after_restore`; the Jetson Nano has no snapshots):
-the counter never runs backwards between cores (the tests
-`the_counter_never_runs_backwards_between_cores` in each of these boards, and
-`a_restore_does_not_take_the_counter_back`). The Jetson Orin Nano keeps one sequential clock that
+any core's clock had reached (`counter_reads_after_restore`; the Jetson Nano has no snapshots).
+A switch from turns to a thread per core (a debugger detaching under `--threads multi`) starts
+the threaded clock there too (`threaded_start_ns`), not at the machine's time, which a core that
+finished its turn (and read the counter) can be ahead of. The counter never runs backwards
+between cores (the tests `the_counter_never_runs_backwards_between_cores` in each of these
+boards, `a_restore_does_not_take_the_counter_back`, and the Pi 3's
+`bcm2837/tests/counter_threads.rs`). The Jetson Orin Nano keeps one sequential clock that
 every core catches up to, and the Orange Pi One (H3), the Tinker Board (RK3288) and the Orange Pi
 RV (JH7110) one counter shared by their cores. The
 Raspberry Pi 4, the Orange Pi 5 and the Jetson Nano can instead run a host thread per core
