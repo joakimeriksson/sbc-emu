@@ -6,7 +6,10 @@
 # would write it: the unmodified image has no user to log in as on the serial console. Needs
 # macOS (diskutil) for the FAT partition. Then:
 #   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --script scripts/pi5-shell.txt --timeout 900
+#   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --net local --script scripts/pi5-rp1-sd.txt --timeout 1200
 # (without --sd-persist the card is copy-on-write: every run starts from the same first boot)
+# The image has the tools the RP1's scripts use (lspci from pciutils, lsusb from usbutils,
+# gpioinfo and gpioget from gpiod): nothing is added for them.
 # Usage: scripts/pi5-fixture.sh [OUT]   (default cache/os; run it again for a fresh working copy)
 set -eu
 OUT=${1:-cache/os}
