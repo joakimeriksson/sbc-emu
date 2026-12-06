@@ -61,6 +61,9 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         for (name,(base,_)) in crate::spi::NAMES.iter().zip(crate::spi::CONTROLLERS) {f.str(name,&format!("/spi@{base:x}"));}
         // and the IMU's bus number: /dev/i2c-7, as on the robot
         if hw.board==BoardModel::AsimovMcb {f.str("i2c7",&format!("/i2c@{:x}",crate::I2C7));}
+        // the module's Ethernet is ethernet0, as in mainline's rk3588s-radxa-cm5.dtsi: systemd
+        // names it end0 from that alias (its OF naming), as on a real CM5
+        f.str("ethernet0","/ethernet@fe1c0000");
     }
     f.end();
     f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path","serial2:1500000n8");
@@ -96,7 +99,15 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         f.str("compatible",if k<4 {"arm,cortex-a55"} else {"arm,cortex-a76"});f.cells("reg",&[reg]);f.str("enable-method","psci");
         // relative capacities as in the mainline rk3588s.dtsi (energy-aware scheduling)
         f.cells("capacity-dmips-mhz",&[if k<4 {530} else {1024}]);
-        f.cells("clocks",&[if k<4 {6} else {7}]);f.cells("phandle",&[CPU_PHANDLE+k as u32]);f.end();
+        if opi5 {
+            f.cells("clocks",&[if k<4 {6} else {7}]);
+        } else {
+            // the CM5 boards: the cluster's SCMI clock and OPP table, so Linux's cpufreq-dt
+            // runs the cores (`scaling_governor` and the rest), as on a real module
+            let (clk,opp)=match k {0..=3=>(crate::scmi::clk::CPUL,PH_OPP[0]),4|5=>(crate::scmi::clk::CPUB01,PH_OPP[1]),_=>(crate::scmi::clk::CPUB23,PH_OPP[2])};
+            f.cells("clocks",&[PH_SCMI_CLK,clk]);f.cells("operating-points-v2",&[opp]);
+        }
+        f.cells("phandle",&[CPU_PHANDLE+k as u32]);f.end();
     }
     // Clusters as in the mainline rk3588s.dtsi: the A55s share one, the A76s are in pairs.
     // Linux reads the capacities above only through a cpu-map.
@@ -113,6 +124,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     for (name,hz,ph) in [("cpu-little-clock",1_800_000_000u32,6),("cpu-big-clock",2_400_000_000,7)] {
         f.begin(name);f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[hz]);f.cells("phandle",&[ph]);f.end();
     }
+    if !opi5 { opp_tables(&mut f); }
     f.begin("psci");f.strs("compatible",&["arm,psci-1.0","arm,psci-0.2"]);f.str("method","smc");f.end();
     f.begin("timer");f.str("compatible","arm,armv8-timer");f.empty("always-on");
     f.cells("interrupts",&[1,13,4,1,14,4,1,11,4,1,10,4]);f.end();
@@ -144,7 +156,12 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     f.begin("ethernet-phy@1"); f.cells("reg",&[1]); f.cells("phandle",&[3]); f.end(); f.end(); f.end();
     // The rest is the Orange Pi 5's: its USB-A port, M.2 slot, audio, HDMI and microSD. A CM5
     // carrier wires its own (the CM5's eMMC is not modelled).
-    if !opi5 { pin_nodes(&mut f); spi_nodes(&mut f,hw); if hw.board==BoardModel::AsimovMcb {i2c7_node(&mut f);} f.end(); return f.finish(); }
+    if !opi5 {
+        pin_nodes(&mut f); spi_nodes(&mut f,hw); if hw.board==BoardModel::AsimovMcb {i2c7_node(&mut f);}
+        // a card in the CM5 IO board's microSD slot (`--sd`): the same SD host as the Orange Pi 5's
+        if sd {sd_node(&mut f);}
+        f.end(); return f.finish();
+    }
     // The USB 3.0 host (usb_host2_xhci): the board's USB-A port. Its DWC3 glue is left in
     // host mode by the firmware, so Linux sees a platform xHCI.
     f.begin("usb@fcd00000");f.str("compatible","generic-xhci");
@@ -164,12 +181,35 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     audio_nodes(&mut f,hw.framebuffer.is_some());
     if hw.framebuffer.is_some() { display_nodes(&mut f); }
     if sd {
-        f.begin("mmc@fe2c0000");f.strs("compatible",&["rockchip,rk3588-dw-mshc","rockchip,rk3288-dw-mshc"]);
-        f.cells("reg",&[0,0xfe2c0000,0,0x4000]);f.cells("interrupts",&[0,203,4]);
-        f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
-        f.cells("bus-width",&[4]);f.cells("max-frequency",&[24000000]);f.empty("disable-wp");f.end();
+        sd_node(&mut f);
     }
     f.end();f.finish()
+}
+
+/// The clusters' OPP tables: the frequencies of mainline's rk3588-opp.dtsi (Linux 6.11+; the
+/// A55s up to 1.8 GHz, the A76 pairs up to 2.4 GHz as on the RK3588S2), without voltages (no
+/// regulators are modelled). Shared per cluster: one cpufreq policy each, as on the board.
+const PH_OPP:[u32;3]=[0x50,0x51,0x52];
+fn opp_tables(f:&mut Fdt) {
+    const LITTLE:&[u32]=&[408,600,816,1008,1200,1416,1608,1800];
+    const BIG:&[u32]=&[408,600,816,1008,1200,1416,1608,1800,2016,2208,2400];
+    for (c,mhz) in [LITTLE,BIG,BIG].into_iter().enumerate() {
+        f.begin(&format!("opp-table-cluster{c}"));f.str("compatible","operating-points-v2");f.empty("opp-shared");f.cells("phandle",&[PH_OPP[c]]);
+        for &m in mhz {
+            let hz=m as u64*1_000_000;
+            f.begin(&format!("opp-{hz}"));f.cells("opp-hz",&[(hz>>32) as u32,hz as u32]);f.cells("clock-latency-ns",&[40_000]);f.end();
+        }
+        f.end();
+    }
+}
+
+/// The SD host (`sdmmc`, DW MSHC) with a card in its slot: the Orange Pi 5's microSD, and the
+/// CM5 IO board's (`--sd` on the CM5 boards).
+fn sd_node(f:&mut Fdt) {
+    f.begin("mmc@fe2c0000");f.strs("compatible",&["rockchip,rk3588-dw-mshc","rockchip,rk3288-dw-mshc"]);
+    f.cells("reg",&[0,0xfe2c0000,0,0x4000]);f.cells("interrupts",&[0,203,4]);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
+    f.cells("bus-width",&[4]);f.cells("max-frequency",&[24000000]);f.empty("disable-wp");f.end();
 }
 
 /// Phandles of the SCMI and display nodes.
