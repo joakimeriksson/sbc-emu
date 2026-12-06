@@ -1,6 +1,7 @@
-//! Stage-1 address translation, 4 KiB granule, for the EL1&0, EL2 and EL3 regimes (no stage 2,
-//! no VHE, no hardware Access-flag/dirty management — as on ARMv8.0). A small direct-mapped
-//! software TLB caches walks. As on hardware, EL1&0 entries from non-global (nG) descriptors
+//! Stage-1 address translation, 4 KiB and 16 KiB granules, for the EL1&0, EL2 and EL3 regimes
+//! (no stage 2, no VHE, no hardware Access-flag/dirty management — as on ARMv8.0; no 64 KiB
+//! granule, no 52-bit addresses). A small direct-mapped software TLB caches walks, always in
+//! 4 KiB pieces: a 16 KiB page is four entries, which a TLBI of the page drops together. As on hardware, EL1&0 entries from non-global (nG) descriptors
 //! are tagged with their ASID, so TTBR writes (Linux's context switches, and its software PAN
 //! on every kernel entry and user access) keep the cache; TLBI and SCTLR/TCR writes flush it.
 use crate::cpu::Cpu;
@@ -107,11 +108,30 @@ impl Cpu {
     }
 
     /// TLBI: `va` = u64::MAX drops every cached translation, otherwise those of `va`'s page.
+    /// With a 16 KiB granule in use the page is 16 KiB (the operand's bits 13:12 are ignored,
+    /// as the architecture says): its four 4 KiB entries go.
     pub fn tlb_invalidate(&mut self, va: u64) {
         if va == u64::MAX { return self.tlb_flush(); }
         // inside a block that was cached page by page: the TLBI covers all of its pages
         let (lo, hi) = self.tlb_blocks[(va >> 55 & 1) as usize];
         if va >= lo && va < hi { return self.tlb_flush(); }
+        if self.granule16_in_use() {
+            let base = va & !0x3fff;
+            for k in 0..4 { self.tlb_invalidate_4k(base | k << 12); }
+        } else {
+            self.tlb_invalidate_4k(va);
+        }
+    }
+
+    /// Whether a translation regime uses the 16 KiB granule (TCR_EL1's TG0 or TG1, or TCR_EL2's
+    /// or TCR_EL3's TG0): a TLBI by VA then means a 16 KiB page.
+    fn granule16_in_use(&self) -> bool {
+        let t = &self.sys.tcr;
+        (t[1] >> 14 & 3) == 2 || (t[1] >> 30 & 3) == 1 || (t[2] >> 14 & 3) == 2 || (t[3] >> 14 & 3) == 2
+    }
+
+    /// Drop the cached translations of one 4 KiB page.
+    fn tlb_invalidate_4k(&mut self, va: u64) {
         let u = crate::cpu::uti(va);
         for t in self.utlb.iter_mut() { t[u] = crate::cpu::UTLB_EMPTY; t[u + 1] = crate::cpu::UTLB_EMPTY; }
         if let Some(a) = self.a32.as_mut() { a.utlb_invalidate(va & ((1 << 56) - 1)); }
@@ -173,13 +193,14 @@ impl Cpu {
                 return Ok(e.pa_page | (va & 0xfff));
             }
         }
-        let (pa_page, perm, level, ng) = self.walk(bus, va, regime)?;
+        let (pa_page, perm, level, ng, shift) = self.walk(bus, va, regime)?;
         if perm & need != need {
             return Err(permission_fault(level));
         }
         if level < 3 {
-            // a block (1 GiB at level 1, 2 MiB at level 2): remember the range it covers
-            let size = 1u64 << (12 + 9 * (3 - level));
+            // a block (4 KiB granule: 1 GiB at level 1, 2 MiB at level 2; 16 KiB granule:
+            // 32 MiB at level 2): remember the range it covers
+            let size = 1u64 << shift;
             let base = va & !(size - 1);
             let b = &mut self.tlb_blocks[(va >> 55 & 1) as usize];
             *b = (b.0.min(base), b.1.max(base.saturating_add(size)));
@@ -237,18 +258,27 @@ impl Cpu {
     /// the micro-TLBs (the rest found nothing there to drop).
     pub fn utlb_ttbr_stats(&self) -> (u64, u64) { (self.ttbr_writes, self.utlb_scans) }
 
-    /// Walk the tables for `va`; returns (PA of the page, permission bits, final level, nG).
-    fn walk(&mut self, bus: &mut dyn Bus, va: u64, regime: u8) -> Result<(u64, u8, u32, bool), u32> {
+    /// Walk the tables for `va`; returns (PA of the 4 KiB page, permission bits, final level, nG,
+    /// log2 of the size the descriptor maps).
+    ///
+    /// The granule is TCR's: TG0 (0 = 4 KiB, 2 = 16 KiB) for TTBR0 and the EL2/EL3 regimes, TG1
+    /// (2 = 4 KiB, 1 = 16 KiB) for TTBR1; the 64 KiB granule (not advertised in
+    /// ID_AA64MMFR0_EL1) faults. A 4 KiB granule resolves 9 bits per level with blocks at levels
+    /// 1 and 2; a 16 KiB granule 11 bits per level (a 48-bit space starts at level 0 with one
+    /// bit), blocks only at level 2 (32 MiB): ARM ARM D8.2 (translation table walks).
+    fn walk(&mut self, bus: &mut dyn Bus, va: u64, regime: u8) -> Result<(u64, u8, u32, bool, u32), u32> {
         let tcr = self.sys.tcr[regime as usize];
-        let (ttbr, tsz) = if regime == 1 {
+        let (ttbr, tsz, g16) = if regime == 1 {
             let upper = va >> 63 != 0;
             let (tsz, epd, tg) = if upper {
                 (((tcr >> 16) & 63) as u32, (tcr >> 23) & 1, (tcr >> 30) & 3)
             } else {
                 ((tcr & 63) as u32, (tcr >> 7) & 1, (tcr >> 14) & 3)
             };
-            let tg_ok = if upper { tg == 2 } else { tg == 0 };
-            if epd != 0 || !tg_ok {
+            // TG1: 1 = 16 KiB, 2 = 4 KiB; TG0: 0 = 4 KiB, 2 = 16 KiB
+            let g16 = if upper { tg == 1 } else { tg == 2 };
+            let g4 = if upper { tg == 2 } else { tg == 0 };
+            if epd != 0 || !(g4 || g16) {
                 return Err(translation_fault(0));
             }
             // the bits above the input range must all equal bit 63
@@ -264,24 +294,30 @@ impl Cpu {
                     self.sys.ttbr0[1]
                 },
                 tsz,
+                g16,
             )
         } else {
             let tsz = (tcr & 63) as u32;
-            if (tcr >> 14) & 3 != 0 {
+            let tg = (tcr >> 14) & 3;
+            if tg != 0 && tg != 2 {
                 return Err(translation_fault(0));
             }
             if tsz != 0 && va >> (64 - tsz) != 0 {
                 return Err(translation_fault(0));
             }
-            (self.sys.ttbr0[regime as usize], tsz)
+            (self.sys.ttbr0[regime as usize], tsz, tg == 2)
         };
+        // granule (log2 bytes) and the index bits each level resolves
+        let (gran, stride) = if g16 { (14u32, 11u32) } else { (12, 9) };
         let insize = 64 - tsz.clamp(16, 39);
-        let levels = (insize - 12).div_ceil(9);
+        let levels = (insize - gran).div_ceil(stride);
         let mut level = 4 - levels;
         let mut table = ttbr & PA_MASK & !1;
         loop {
-            let shift = 12 + 9 * (3 - level);
-            let idx = (va >> shift) & 0x1ff;
+            let shift = gran + stride * (3 - level);
+            // the first level may resolve fewer bits than a full table's
+            let bits = (insize - shift).min(stride);
+            let idx = (va >> shift) & ((1u64 << bits) - 1);
             let desc = bus
                 .read64(table + idx * 8)
                 .map_err(|_| SEA_ON_WALK | level)?;
@@ -291,14 +327,15 @@ impl Cpu {
                 return Err(translation_fault(level));
             }
             if level < 3 && is_table {
-                table = desc & PA_MASK;
+                table = desc & PA_MASK & !((1u64 << gran) - 1);
                 level += 1;
                 continue;
             }
             if level == 3 && !is_table {
                 return Err(translation_fault(level));
             }
-            if level == 0 {
+            // blocks: levels 1 and 2 with 4 KiB, level 2 only with 16 KiB
+            if level == 0 || (g16 && level == 1) {
                 return Err(translation_fault(level));
             }
             if desc & (1 << 10) == 0 {
@@ -340,7 +377,7 @@ impl Cpu {
                     perm |= 32;
                 }
             }
-            return Ok((pa_page, perm, level, desc & (1 << 11) != 0));
+            return Ok((pa_page, perm, level, desc & (1 << 11) != 0, shift));
         }
     }
 }
@@ -375,6 +412,73 @@ mod tests {
         ram.write64(0x11008, 0x60_0000 | (1 << 10) | 1).unwrap();
         cpu.tlb_invalidate(0x20_0000);
         assert_eq!(cpu.translate(&mut ram, 0x20_5000, Access::Read), Ok(0x60_5000));
+    }
+
+    /// The Raspberry Pi 5's kernel (`kernel_2712.img`) runs with 16 KiB pages: a 48-bit kernel
+    /// half through TTBR1 (TG1 = 1) walks four levels, level 0 resolving one bit, 11 bits per
+    /// level after it; level 2 maps 32 MiB blocks, level 3 16 KiB pages; level 1 has no blocks.
+    #[test]
+    fn sixteen_kib_granule_walks_pages_and_blocks() {
+        let mut cpu = Cpu::new();
+        let mut ram = FlatRam::new(0, 0x400_0000);
+        cpu.el = 1;
+        cpu.sctlr[1] = 1;
+        // T0SZ = 16 with TG0 = 16 KiB (2), T1SZ = 16 with TG1 = 16 KiB (1)
+        cpu.sys.tcr[1] = 16 | (2 << 14) | (16 << 16) | (1 << 30);
+        cpu.sys.ttbr1_el1 = 0x10000;
+        let va: u64 = 0xffff_8000_1234_5678;
+        let ix = |l: u32| (va >> (14 + 11 * (3 - l))) & if l == 0 { 1 } else { 0x7ff };
+        // L0 at 0x10000 -> L1 at 0x14000 -> L2 at 0x18000 -> L3 at 0x1c000 -> page PA 0x80_0000
+        ram.write64(0x10000 + ix(0) * 8, 0x14000 | 3).unwrap();
+        ram.write64(0x14000 + ix(1) * 8, 0x18000 | 3).unwrap();
+        ram.write64(0x18000 + ix(2) * 8, 0x1c000 | 3).unwrap();
+        ram.write64(0x1c000 + ix(3) * 8, 0x80_0000 | (1 << 10) | 3).unwrap();
+        assert_eq!(cpu.translate(&mut ram, va, Access::Read), Ok(0x80_0000 | (va & 0x3fff)));
+        // the other 4 KiB pieces of the same 16 KiB page
+        assert_eq!(cpu.translate(&mut ram, va & !0x3fff, Access::Read), Ok(0x80_0000));
+        assert_eq!(cpu.translate(&mut ram, (va & !0x3fff) | 0x3ffc, Access::Read), Ok(0x80_3ffc));
+        // remap the page; one TLBI at an address inside it (bits 13:12 ignored) drops all four
+        ram.write64(0x1c000 + ix(3) * 8, 0xa0_0000 | (1 << 10) | 3).unwrap();
+        cpu.tlb_invalidate((va & !0x3fff) | 0x2000);
+        for off in [0u64, 0x1000, 0x2000, 0x3000] {
+            assert_eq!(cpu.translate(&mut ram, (va & !0x3fff) | off, Access::Read), Ok(0xa0_0000 | off), "piece {off:#x}");
+        }
+        // a 32 MiB block at level 2
+        let vb: u64 = 0xffff_8000_4000_0000 + 0x0123_4560;
+        let ib = |l: u32| (vb >> (14 + 11 * (3 - l))) & if l == 0 { 1 } else { 0x7ff };
+        assert_eq!(ib(0), ix(0));
+        ram.write64(0x14000 + ib(1) * 8, 0x20000 | 3).unwrap();
+        ram.write64(0x20000 + ib(2) * 8, 0x200_0000 | (1 << 10) | 1).unwrap();
+        assert_eq!(cpu.translate(&mut ram, vb, Access::Read), Ok(0x200_0000 + (vb & 0x1ff_ffff)));
+        // a block descriptor at level 1 is not valid with this granule
+        let vc: u64 = 0xffff_8010_0000_0000;
+        let ic = (vc >> (14 + 11 * 2)) & 0x7ff;
+        ram.write64(0x14000 + ic * 8, (1 << 10) | 1).unwrap();
+        assert_eq!(cpu.translate(&mut ram, vc, Access::Read), Err(translation_fault(1)));
+        // the lower half with TG0 = 16 KiB: a 47-bit space starts at level 1
+        cpu.sys.tcr[1] = 17 | (2 << 14) | (16 << 16) | (1 << 30);
+        cpu.sys.ttbr0[1] = 0x24000;
+        let vl: u64 = 0x0000_7abc_def0_1234;
+        let il = |l: u32| (vl >> (14 + 11 * (3 - l))) & 0x7ff;
+        ram.write64(0x24000 + il(1) * 8, 0x28000 | 3).unwrap();
+        ram.write64(0x28000 + il(2) * 8, 0x2c000 | 3).unwrap();
+        ram.write64(0x2c000 + il(3) * 8, 0x90_0000 | (1 << 10) | 3).unwrap();
+        cpu.tlb_flush();
+        assert_eq!(cpu.translate(&mut ram, vl, Access::Read), Ok(0x90_0000 | (vl & 0x3fff)));
+    }
+
+    /// TLBIs by VA with only 4 KiB granules in use drop one 4 KiB page, not its 16 KiB neighbours.
+    #[test]
+    fn four_kib_tlbi_drops_one_page() {
+        let (mut cpu, mut ram) = machine();
+        // L2[2] -> L3 at 0x12000 with pages 0x40_0000.. -> 0x50_0000..
+        ram.write64(0x11010, 0x12000 | 3).unwrap();
+        for k in 0..4u64 { ram.write64(0x12000 + k * 8, (0x50_0000 + k * 0x1000) | (1 << 10) | 3).unwrap(); }
+        for k in 0..4u64 { assert_eq!(cpu.translate(&mut ram, 0x40_0000 + k * 0x1000, Access::Read), Ok(0x50_0000 + k * 0x1000)); }
+        for k in 0..4u64 { ram.write64(0x12000 + k * 8, (0x60_0000 + k * 0x1000) | (1 << 10) | 3).unwrap(); }
+        cpu.tlb_invalidate(0x40_1000);
+        assert_eq!(cpu.translate(&mut ram, 0x40_1000, Access::Read), Ok(0x60_1000));
+        assert_eq!(cpu.translate(&mut ram, 0x40_2000, Access::Read), Ok(0x50_2000), "a neighbour kept its (stale) entry");
     }
 
     #[test]

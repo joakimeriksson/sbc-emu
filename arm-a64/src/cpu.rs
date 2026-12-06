@@ -77,6 +77,11 @@ impl CpuProfile {
     pub const CORTEX_A55: Self = Self { midr: 0x412f_d050, gic_sysregs: true, csv3: false };
     /// Cortex-A76 r4p0 (the RK3588's big cores), with the same reduced feature set as the A55.
     pub const CORTEX_A76: Self = Self { midr: 0x414f_d0b0, gic_sysregs: true, csv3: false };
+    /// Cortex-A76 r4p1 as the BCM2712 (Raspberry Pi 5) has it: the board's MIDR (`/proc/cpuinfo`
+    /// on a Pi 5: variant 0x4, part 0xd0b, revision 1), a GIC-400 (GICv2) beside it, so no GIC
+    /// system registers (ID_AA64PFR0_EL1.GIC = 0, as for the A72 and A53 profiles); CSV3 as on the
+    /// silicon (the A76 TRM's ID_AA64PFR0_EL1.CSV3 = 1: not affected by Meltdown).
+    pub const CORTEX_A76_GIC400: Self = Self { midr: 0x414f_d0b1, gic_sysregs: false, csv3: true };
     /// Cortex-A78AE identity with the core's implemented ISA feature set. CSV3 as on the silicon
     /// (TRM: ID_AA64PFR0_EL1.CSV3 = 1): Meltdown reads "Not affected", as on the board. The direct
     /// boot passes no KASLR seed, so the kernel then also skips KPTI; a board booted through UEFI

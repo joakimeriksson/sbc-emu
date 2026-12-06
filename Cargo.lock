@@ -47,6 +47,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcm2712"
+version = "0.1.0"
+dependencies = [
+ "arm-a64",
+ "bcm2711",
+ "emu-core",
+ "miniz_oxide",
+ "peripherals",
+]
+
+[[package]]
 name = "bcm2837"
 version = "0.1.0"
 dependencies = [
@@ -237,6 +248,7 @@ dependencies = [
  "arm-a32",
  "arm-a64",
  "bcm2711",
+ "bcm2712",
  "bcm2837",
  "emu-core",
  "esp-soc",
@@ -288,6 +300,7 @@ version = "0.1.0"
 dependencies = [
  "allwinner-h3",
  "bcm2711",
+ "bcm2712",
  "bcm2837",
  "emu-core",
  "esp-soc",
