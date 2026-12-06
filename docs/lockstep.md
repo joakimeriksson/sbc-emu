@@ -11,11 +11,14 @@ The protocol is csim's external-node protocol v1 with the co-simulation extensio
 `tools/cosim/kernel.py` there, which spawns the nodes of a topology file, wires their ports and
 records the run. Nothing in sbc-emu's side knows a particular board or world: a board declares
 its ports and signals through the `SerialBoard` trait (`lockstep_ports`, `lockstep_signals_in`,
-`signal_in`, `next_wake`), and `cli/src/lockstep.rs` does the rest.
+`signal_in`, `next_wake`; its CAN buses through `can_buses`, `can_send`, `take_can_frames`; its
+Ethernet ports through `eth_ports`, `eth_send`, `take_eth_frames`), and `cli/src/lockstep.rs`
+does the rest.
 
 Every serial board (the ones run by `cli/src/serial_board.rs`: Orange Pi 5, Radxa CM5, Asimov
-MCB, Orange Pi One, Tinker Board, Orange Pi RV, VisionFive 2, Jetson Nano, Jetson Orin Nano,
-ESP32-S31, Raspberry Pi 3) accepts it. The Raspberry Pi 4 has its own run loop and does not.
+MCB, Raspberry Pi 5, Asimov 1 head, Orange Pi One, Tinker Board, Orange Pi RV, VisionFive 2,
+Jetson Nano, Jetson Orin Nano, ESP32-S31, Raspberry Pi 3) accepts it. The Raspberry Pi 4 has its
+own run loop and does not.
 
 ## Running one
 
@@ -62,7 +65,9 @@ The node connects (its standard input and output are its console); the kernel sp
                       "units":["rad/s","rad/s","rad/s","m/s2","m/s2","m/s2","degC"]}],"out":[]},
     "deterministic":true}
    ```
-   Every board has the `console` port; the Asimov MCB adds its six CAN buses and its IMU.
+   Every board has the `console` port; the Asimov MCB adds its six CAN buses and its IMU; a
+   board whose Ethernet is given to the kernel (`--net lockstep`, below) adds
+   `{"name":"eth0","kind":"eth"}`. Ports come in this order: CAN buses, Ethernet, console.
 2. Kernel → node: `{"type":"step","t":T,"in":[...]}`. The node runs the machine to `T` (the
    cores take turns on one thread; idle time is skipped to the next deadline or input), delivers
    each input when the guest's clock reaches its `t` (the machine stops there: `set_horizon`),
@@ -73,7 +78,7 @@ The node connects (its standard input and output are its console); the kernel sp
    is delivered at once and counted.
    `wake` is the board's next timer or device deadline (`next_wake`) when every core sleeps, else
    `T + slice_ns`; never null while the guest runs. A board that cannot tell (`next_wake` is
-   `None`, everything but the RK3588 boards today) asks for every slice.
+   `None`, everything but the RK3588 boards and the Raspberry Pi 5 today) asks for every slice.
 3. Kernel → node: `{"type":"stop","t":T,"reason":"..."}`: the node prints its report and exits 0.
    A closed connection is an error.
 
@@ -81,7 +86,8 @@ Events, each with `t`:
 
 | `type` | dir | fields |
 |---|---|---|
-| `frame` | in, out | `port, kind:"can", can_id, ext, rtr, fd, brs, data` (hex; false booleans left out; `can_id` is the arbitration ID, 11-bit or 29-bit with `ext`: on the protocol stream `id` is a request's id and events never carry one). In: the board's controller takes it (`can_send`) or it is dropped and counted |
+| `frame` | in, out | CAN: `port, kind:"can", can_id, ext, rtr, fd, brs, data` (hex; false booleans left out; `can_id` is the arbitration ID, 11-bit or 29-bit with `ext`: on the protocol stream `id` is a request's id and events never carry one). In: the board's controller takes it (`can_send`) or it is dropped and counted |
+| `frame` | in, out | Ethernet: `port, kind:"eth", data` (hex of the whole L2 frame: destination, source, EtherType, payload; no preamble, no FCS; at least the 14-byte header). Out: stamped when the MAC sent it. In: the MAC takes it at its `t` (`eth_send`), or, with its receiver off or its queue full, it is dropped and counted |
 | `serial` | in, out | `port, data` (hex). Out: the console's bytes as the guest wrote them. In on `console`: typed into the console as a `--script` `serial` step would |
 | `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`) |
 | `log` | out | `line`: one console line (without the line end), as `--events` has them |
@@ -99,6 +105,37 @@ When the guest is done before the kernel is (the script's `quit`, a power-off af
 completed, `--max-insns`), the node answers the step running then and every later one with
 `wake: null` and nothing in `out`, until the kernel's stop; inputs that still come are dropped
 and counted. A kernel steps a node with `wake: null` only when an input is due for it.
+
+## Ethernet (`--net lockstep`)
+
+`--net lockstep` gives a board's Ethernet port to the kernel as the port `eth0` (kind `eth`),
+instead of sbc-emu's virtual network (`--net local`, `--net nat`) or nothing (`--net none`). It
+needs `--lockstep` (or `--lockstep-replay`); without one the board refuses to start. The port is
+then a plain cable: the link is up from the start (the kernel has no link up/down signal),
+nothing answers DHCP or ARP on its own, and the guest's address is the boot script's
+(`ip addr add`). A topology wires two boards' ports point to point:
+
+```yaml
+wires:
+  - [mcb.eth0, head.eth0, {rate_bps: 1e9, overhead_bytes: 20, delay_us: 0}]
+```
+
+The kernel serialises the frames per direction at `rate_bps`, in order, and hands each to the
+other node with `t` = when its last bit arrived; the node delivers it to the MAC when the guest's
+clock reaches that `t`. A frame the guest sends goes out stamped with the time the MAC took it
+from its descriptor ring (clamped into the step, as every output). Frames are whole L2 frames
+without FCS both ways; the MAC models add and check none.
+
+Boards with it: the Radxa CM5, the Asimov 1 motion control board and the Orange Pi 5 (the
+RK3588's GMAC; `rk3588::Machine::connect_wire`), the Raspberry Pi 5 and the Asimov 1 head (the
+RP1's macb; `bcm2712::Machine::connect_wire`). Both machines stop at the run loop's horizon
+(`set_horizon`), so an input frame reaches the MAC exactly at its `t`, and both tell the kernel
+their `next_wake`. A frame that arrives while the guest's receiver is off (before the driver
+brings the interface up) is dropped and counted as `not taken` in the node's report.
+
+The Asimov 1's two computers on one link, with the MuJoCo world as a third node, are
+asimov-twin's `scripts/run-both-lockstep.sh` (`scripts/asimov-both.yaml`): the head pings the
+motion control board and opens a TCP connection to it while the board's stand-still runs.
 
 ## Refused with `--lockstep`
 
@@ -137,8 +174,12 @@ does not), or the kernel's unpack time moves and every stamp after it.
 - Named serial ports besides the console (the Orin's `rover-uart` and `usb-serial`, the
   ESP32-S31's UARTs): a board would offer them through `lockstep_ports` and a serial input/output
   pair on `SerialBoard`; today a `serial` input on another port is an error.
-- `eth` frames (COSIM_PLAN.md N1): `--net` still goes to the host network, outside the clock.
-- Boards without a horizon (all but the RK3588 ones) cannot stop the guest inside a run slice:
+- `--net nat` (and the default `--net`, nat on most boards) still goes to the host network,
+  outside the clock: a lock-step run that uses it does not repeat. Use `--net lockstep` or
+  `--net none`.
+- Ethernet on boards other than the RK3588 and BCM2712 ones: a board offers it by implementing
+  `eth_ports`, `eth_send` and `take_eth_frames` and accepting `--net lockstep`.
+- Boards without a horizon (all but the RK3588 ones and the Raspberry Pi 5) cannot stop the guest inside a run slice:
   their machine may run up to one run slice (1M instructions) past `T` before the node answers.
   Their output stamps are clamped into the step and inputs due in that overshoot are delivered
   late; the run still repeats exactly.

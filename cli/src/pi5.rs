@@ -3,8 +3,9 @@
 //! `kernel_2712.img`, `initramfs_2712`, `bcm2712-rpi-5-b.dtb`) or a kernel and the board's
 //! device tree given directly (`--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE]`).
 //! The RP1 behind `pcie2`: its Ethernet on sbc-net's virtual network (`--net nat|local|none`,
-//! `--hostfwd`), its USB hosts with the emulated keyboard and tablet, its GPIO lines (the
-//! script's `gpio GPIOn 1|0|float`).
+//! `--hostfwd`) or a lock-step kernel's port `eth0` (`--net lockstep`, docs/lockstep.md), its
+//! USB hosts with the emulated keyboard and tablet, its GPIO lines (the script's
+//! `gpio GPIOn 1|0|float`).
 //!
 //! `--board asimov-head` is the same machine as the Asimov 1 humanoid's head computer
 //! (`bcm2712::asimov_head`): the HAT's button, LED and buzzer on the GPIO header (their changes
@@ -69,6 +70,19 @@ impl SerialBoard for Machine {
     fn take_audio(&mut self) -> (u32, Vec<i16>) { self.usb_audio().map(|a| a.take_output()).unwrap_or_default() }
     fn save(&self) -> Result<Vec<u8>, String> { Machine::save(self) }
     fn restore(&mut self, file: &[u8]) -> Result<(), String> { Machine::restore(self, file) }
+    /// `--net lockstep`: the RP1's Ethernet port as `eth0`.
+    fn eth_ports(&self) -> &'static [&'static str] {
+        if self.soc.wire.is_some() { &["eth0"] } else { &[] }
+    }
+    fn eth_send(&mut self, port: &str, frame: &[u8]) -> Result<bool, String> {
+        if port != "eth0" || self.soc.wire.is_none() { return Err(format!("no Ethernet port {port} given to lock-step (eth0 with --net lockstep)")); }
+        Ok(self.wire_receive(frame))
+    }
+    fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        self.take_wire_sent().into_iter().map(|(t, f)| ("eth0", t, f)).collect()
+    }
+    fn set_horizon(&mut self, t: u64) { self.horizon = t; }
+    fn next_wake(&mut self) -> Option<u64> { Machine::next_wake(self) }
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -114,9 +128,10 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let camera_source = if head { arg(args, "--camera-source") } else { None };
     let camera = head && args.iter().any(|a| a == "--camera");
     // the RP1's Ethernet on the virtual network: nat (default), local (gateway, DHCP and DNS
-    // only) or none; --hostfwd relays host TCP ports into the guest (with nat)
+    // only) or none, or lockstep (a lock-step kernel's eth0); --hostfwd relays host TCP ports
+    // into the guest (with nat)
     let net = arg(args, "--net").unwrap_or("nat");
-    if !["nat", "local", "none"].contains(&net) { return Err(format!("--net {net}: nat, local or none")); }
+    if !["nat", "local", "none", "lockstep"].contains(&net) { return Err(format!("--net {net}: nat, local, none or lockstep")); }
     let mut specs = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if a != "--hostfwd" { continue; }
@@ -135,6 +150,8 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let ram = serial_board::ram_bytes(args, 2048)?;
     if !(256 << 20..=8 << 30).contains(&ram) { return Err("--ram-mb: 256 to 8192 (the board has 2048, 4096 or 8192)".into()); }
     let seed = arg(args, "--seed").map(|v| v.parse::<u64>().map_err(|_| "--seed N")).transpose()?;
+    // the run's own options (--net lockstep needs a lock-step kernel) before any file is opened
+    let config = RunConfig::from_args(tag, args)?;
     let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
     let kernel = arg(args, "--kernel").map(read).transpose()?;
     let dtb = arg(args, "--dtb").map(read).transpose()?;
@@ -148,7 +165,6 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let disk = arg(args, "--sd")
         .map(|path| crate::disk::SharedDisk::open(path, persist).map_err(|e| format!("{path}: {e}")))
         .transpose()?;
-    let config = RunConfig::from_args(tag, args)?;
     // bound once for the whole run: a reboot's new machine takes the same sockets
     let forwards = crate::BoundForwards::bind("--hostfwd", specs)?;
     let announced = std::cell::Cell::new(false);
@@ -186,7 +202,12 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                 m.attach_camera(emu_core::usb::Camera::new());
             }
         }
-        if net != "none" { m.connect_network(net == "nat", trace_net); }
+        match net {
+            "none" => {}
+            // the RP1's port is a lock-step kernel's eth0 (docs/lockstep.md)
+            "lockstep" => m.connect_wire(),
+            _ => m.connect_network(net == "nat", trace_net),
+        }
         for (listener, guest) in forwards.for_machine()? { m.forward_tcp(listener, guest)?; }
         if !announced.get() {
             let usb = match (head, camera || camera_source.is_some()) {
@@ -199,7 +220,7 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                  debug UART (PL011, ttyAMA10), mailbox, SD card on the SDHCI{}, RNG200, thermal sensor, watchdog; \
                  PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Wi-Fi, Bluetooth or display yet",
                 bcm2712::MODEL, m.revision, crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" }, ram >> 20,
-                if disk.is_some() { "" } else { " (no card)" }, if net == "none" { "no network".to_string() } else { format!("--net {net}") },
+                if disk.is_some() { "" } else { " (no card)" }, match net { "none" => "no network".to_string(), "lockstep" => "eth0 of the lock-step kernel".to_string(), _ => format!("--net {net}") },
             );
             if head {
                 eprintln!("[{tag}] the Asimov 1 head: the HAT's button (GPIO4, `button press|release`), LED (GPIO17) and buzzer (GPIO27) on the RP1's GPIO; \

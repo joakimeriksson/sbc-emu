@@ -97,6 +97,10 @@ pub struct Soc {
     pub mip: Mip,
     /// the virtual network behind the RP1's Ethernet port (`Machine::connect_network`)
     pub net: Option<sbc_net::net::VirtualNet>,
+    /// the Ethernet port wired to something outside the machine (a lock-step kernel's link,
+    /// `Machine::connect_wire`) instead of `net`: the frames the guest sent, each with its time
+    /// (ns), until the host takes them
+    pub wire: Option<Vec<(u64, Vec<u8>)>>,
     /// when the network is next polled (ns)
     pub next_net_poll: u64,
     pub unknown: Vec<u64>,
@@ -225,16 +229,29 @@ impl Soc {
                 }
                 if !rp1.gem.rx_queue.is_empty() { rp1.gem.deliver(&mut self.ram); self.dirty = true; }
             }
-            None => rp1.gem.tx_out.clear(),
+            None => match self.wire.as_mut() {
+                Some(wire) => {
+                    // sent now: the guest's start of transmission made the machine look at its devices
+                    wire.extend(std::mem::take(&mut rp1.gem.tx_out).into_iter().map(|f| (now, f)));
+                    if !rp1.gem.rx_queue.is_empty() {
+                        rp1.gem.deliver(&mut self.ram);
+                        self.dirty = true;
+                        // a full ring is tried again a millisecond on, as with `net`
+                        if now >= self.next_net_poll { self.next_net_poll = now.saturating_add(1_000_000); }
+                    }
+                }
+                None => rp1.gem.tx_out.clear(),
+            },
         }
         for u in rp1.usb.iter_mut() { u.tick(now, &mut self.ram); }
     }
 
     /// The next device deadline (the watchdog, the system timer's compares, the network's poll
-    /// with NAT or frames waiting, USB).
+    /// with NAT or frames waiting, also from a lock-step wire; USB).
     pub(crate) fn next_event(&self) -> Option<u64> {
         let rp1 = &self.pcie.rp1;
-        let net = self.net.as_ref().filter(|n| n.nat.is_some() || !rp1.gem.rx_queue.is_empty()).map(|_| self.next_net_poll);
+        let waiting = !rp1.gem.rx_queue.is_empty();
+        let net = (self.net.as_ref().is_some_and(|n| n.nat.is_some() || waiting) || (self.wire.is_some() && waiting)).then_some(self.next_net_poll);
         // a tone on the HAT's buzzer ends after a silence: time must stop there to say so
         let tone = self.hat.as_ref().and_then(|h| h.buzzer.deadline());
         [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event(), tone].into_iter().flatten().min()
@@ -334,6 +351,9 @@ pub struct Machine {
     next_check: u64,
     /// virtual time at which the current round ends (u64::MAX: one core runs alone)
     round_end: u64,
+    /// virtual time (ns) `run` does not go past: a lock-step kernel's next input or step end
+    /// (u64::MAX: none; one host thread only, as lock-step runs are)
+    pub horizon: u64,
     /// a debugger's breakpoints (interpreter only, see `set_debugging`)
     pub breakpoints: emu_core::debug::Breakpoints,
     /// the deadline of the last idle stop (`idle_until` wakes sleeping cores there, not before)
@@ -365,10 +385,10 @@ impl Machine {
             ram: vec![0; ram], cur: 0, gic: Gic::with_lines(ncpu, GIC_LINES), uart: Pl011::new(), mbox,
             sd: Sdhci::new(None), sd_cfg: Regs::new(0x200), sd_cqe: Regs::new(0x160), gio_aon,
             pinctrl: Regs::new(0x30), pinctrl_aon: Regs::new(0x20), rng: Rng200::new(), pm: Pm::new(), systimer: SysTimer::new(),
-            thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, next_net_poll: 0, unknown: Vec::new(), dirty: true, hat: None,
+            thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, wire: None, next_net_poll: 0, unknown: Vec::new(), dirty: true, hat: None,
         };
         let mut m = Machine { cpus: Vec::new(), state: vec![CoreState::Off; ncpu], soc, revision, now: 0, exceptions: 0, irqs: 0, cur: 0, next_check: 0,
-                              round_end: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false,
+                              round_end: u64::MAX, horizon: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false,
                               #[cfg(not(target_arch = "wasm32"))] mt: None };
         for k in 0..ncpu { let c = m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0] = CoreState::Run;
@@ -436,6 +456,37 @@ impl Machine {
         let _ = nat;
         self.soc.net = Some(net);
         self.soc.pcie.rp1.gem.trace = log;
+    }
+
+    /// Wire the Ethernet port to something outside the machine (a lock-step kernel's link): the
+    /// frames the guest sends wait in `soc.wire` (`take_wire_sent`), frames come in through
+    /// `wire_receive`. Nothing answers on its own: no DHCP, no gateway.
+    pub fn connect_wire(&mut self) {
+        self.soc.net = None;
+        self.soc.wire = Some(Vec::new());
+    }
+    /// The frames the guest sent on the wired port since the last call, each with its time (ns).
+    pub fn take_wire_sent(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.soc.wire.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+    /// A frame from the wire (whole, without FCS) for the MAC, now. False: the port is not
+    /// wired, the receiver is off, or its queue is full (the frame is lost, as on a real link).
+    pub fn wire_receive(&mut self, frame: &[u8]) -> bool {
+        let gem = &mut self.soc.pcie.rp1.gem;
+        if self.soc.wire.is_none() || !gem.receiving() { return false; }
+        let n = gem.rx_queue.len();
+        sbc_net::net::enqueue_bounded(&mut gem.rx_queue, [frame.to_vec()]);
+        let taken = gem.rx_queue.len() > n;
+        self.soc.dirty = true;
+        taken
+    }
+
+    /// The earliest virtual time (ns) the machine needs to run again: now while a core is
+    /// runnable, else the next timer or device deadline; None: nothing is scheduled. What a
+    /// lock-step kernel is told as the node's `wake`.
+    pub fn next_wake(&self) -> Option<u64> {
+        if self.state.contains(&CoreState::Run) { return Some(self.now.max(self.cpus[self.cur].now_ns())); }
+        self.next_deadline()
     }
 
     /// Relay connections to a bound host TCP `listener` to the guest's TCP `guest_port` over
@@ -618,16 +669,20 @@ impl Machine {
             if total >= end || steps == 0 { break Stop::Budget; }
             self.update_irqs();
             if let Some(halt) = self.soc.pm.expired() { break if halt { Stop::PowerOff } else { Stop::Reset }; }
+            if self.now >= self.horizon { break Stop::Budget; }
             let any_run = self.state.contains(&CoreState::Run);
             if any_run { for s in self.state.iter_mut() { if *s == CoreState::Wfe { *s = CoreState::Run; } } }
             let runnable = self.state.iter().filter(|s| **s == CoreState::Run).count();
             if runnable == 0 {
                 let until = self.next_deadline().unwrap_or(self.now + 10_000_000).max(self.now);
                 self.idle_target = until;
-                break Stop::Idle(until);
+                // a lock-step kernel's horizon comes first (time is not skipped past its inputs);
+                // the cores wake at their own deadline only, as without one
+                break Stop::Idle(until.min(self.horizon.max(self.now)));
             }
             let round_start = self.now;
             self.round_end = if runnable == 1 { u64::MAX } else { round_start + quantum() };
+            self.round_end = self.round_end.min(self.horizon);
             let (last, n) = (self.breakpoints.last_turn(self.cur), self.cpus.len());
             let watching = !self.cpus[0].watch.is_empty();
             for i in 0..n {
@@ -1020,6 +1075,47 @@ mod tests {
     fn load_words(m: &mut Machine, at: u64, words: &[u32]) {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         m.load(at, &bytes);
+    }
+
+    /// A lock-step kernel's horizon: a busy guest stops there (not a run slice later), an idle
+    /// one is not skipped past it.
+    #[test]
+    fn the_machine_does_not_run_past_its_horizon() {
+        let mut m = Machine::new(64 << 20, 1);
+        load_words(&mut m, 0x8_0000, &[SELF_LOOP]);
+        m.boot_linux(0x8_0000, 0);
+        m.horizon = 2_000_000;
+        assert_eq!(m.run(100_000_000), Stop::Budget);
+        assert!((2_000_000..2_100_000).contains(&m.now), "stopped at {}", m.now);
+        assert_eq!(m.next_wake(), Some(m.now), "a busy core wants to run on");
+        let t = m.now;
+        assert_eq!(m.run(1_000_000), Stop::Budget);
+        assert_eq!(m.now, t, "at the horizon: no further");
+        let mut m = Machine::new(64 << 20, 1);
+        load_words(&mut m, 0x8_0000, &[0xd503_207f, SELF_LOOP]); // wfi; b .
+        m.boot_linux(0x8_0000, 0);
+        m.horizon = 3_000_000;
+        match m.run(1_000_000) {
+            Stop::Idle(until) => assert!(until <= 3_000_000, "idle until {until}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `--net lockstep`: what the guest sends waits with its time; a frame from the wire goes
+    /// to the MAC only while its receiver is on.
+    #[test]
+    fn a_wired_port_keeps_sent_frames_with_their_time() {
+        let mut m = Machine::new(64 << 20, 1);
+        m.connect_wire();
+        assert!(!m.wire_receive(&[0; 60]), "the receiver is off");
+        m.soc.pcie.rp1.gem.tx_out.push(vec![1; 60]);
+        m.soc.service(7_000);
+        assert_eq!(m.take_wire_sent(), vec![(7_000, vec![1; 60])]);
+        assert!(m.take_wire_sent().is_empty());
+        let mut n = Machine::new(64 << 20, 1);
+        n.soc.pcie.rp1.gem.tx_out.push(vec![1; 60]);
+        n.soc.service(7_000);
+        assert!(n.take_wire_sent().is_empty() && !n.wire_receive(&[2; 60]));
     }
 
     /// Bare-metal code on the emulated Pi 5: core 0 writes to the debug UART at its BCM2712

@@ -59,7 +59,9 @@ uv run --project ../agent-sim-protocol python ../agent-sim-protocol/tools/cosim/
 ```
 
 The Asimov twin's stand-still runs this way against its MuJoCo world
-(`scripts/run-standstill-lockstep.sh` in asimov-twin).
+(`scripts/run-standstill-lockstep.sh` in asimov-twin). With `--net lockstep` the CM5's Ethernet
+is a kernel port too (`eth0`): asimov-twin's `scripts/run-both-lockstep.sh` wires it to the
+head's (`--board asimov-head --net lockstep`) for the robot's two computers in one run.
 
 `--cosim HOST:PORT` (with `--can-record`, `--can-replay`) is the older protocol for the same
 job, where the board owns the clock and syncs with its peer each 1 ms ([cosim.md](cosim.md));
