@@ -16,14 +16,14 @@ sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img
 
 | | Status | Evidence |
 |---|---|---|
-| Raspberry Pi OS Lite 2026-10-06, its Pi 5 kernel 6.18 (`kernel_2712.img`, 16 KiB pages) | firmware-style SD boot (`config.txt`'s `[pi5]` sections, `cmdline.txt`, `kernel_2712.img`, `initramfs_2712`, the stock `bcm2712-rpi-5-b.dtb`) → initramfs → ext4 root on the card → systemd 257 → cloud-init's first boot → `raspberrypi login:` on ttyAMA10 | `scripts/pi5-shell.txt` (the numbers are in the pull request) |
+| Raspberry Pi OS Lite 2026-10-06, its Pi 5 kernel 6.18 (`kernel_2712.img`, 16 KiB pages) | firmware-style SD boot (`config.txt`'s `[pi5]` sections, `cmdline.txt`, `kernel_2712.img`, `initramfs_2712`, the stock `bcm2712-rpi-5-b.dtb`) → initramfs → ext4 root on the card → systemd 257 → cloud-init's first boot → `raspberrypi login:` on ttyAMA10 | `scripts/pi5-shell.txt`: the first boot's login prompt at 24 s of guest time (84 s of host time on one thread, 50 s with `--threads multi`), the whole script (login, checks, reboot, login again) in 127 s on one thread and 81 s with `--threads multi`, on an M-series Mac shared with other jobs (load 7–13) |
 | Four cores | four Cortex-A76s (MIDR `0x414fd0b1`, r4p1 as on the board) started through PSCI with the tree's MPIDR affinities (`0x000`, `0x100`, `0x200`, `0x300`); the generic timer at 54 MHz; the GIC-400 | `smp: Brought up 1 node, 4 CPUs`; `nproc` = 4, four `CPU part: 0xd0b` in `/proc/cpuinfo` |
 | Board identity | model `Raspberry Pi 5 Model B Rev 1.0`, revision code `b04170` (2 GB; `c04170` with `--ram-mb 4096`, `d04170` with 8192) in `/proc/device-tree/model`, `/proc/cpuinfo` and from the mailbox | `scripts/pi5-shell.txt` |
 | SD card | the BCM2712's SDHCI (`sdhci-brcmstb` as `brcm,bcm2712-sdhci`: the Pi 4's SDHCI model, ADMA2) with its `cfg` registers and command-queue engine registers, card detect on the always-on GPIO bank (`gio_aon` line 5), the card's supplies on lines 3 and 4 (`regulator-gpio`, `regulator-fixed`); pin controllers for its pin states. Root on `mmcblk0p2`, read-write; copy-on-write unless `--sd-persist` | `ROOT_/dev/mmcblk0p2_rw`, a file written and read back after a reboot |
 | Reboot, power off | PSCI `SYSTEM_RESET`/`SYSTEM_OFF` (or the PM watchdog): `reboot` boots the card again | `scripts/pi5-shell.txt` |
 | More | the debug UART (PL011 `uart10`, ttyAMA10), the mailbox's firmware properties, the system timer, the RNG200 (`/dev/hwrng`), the AVS temperature sensor (`thermal_zone0`, 45 °C, with the Pi 5's coefficients), the PM watchdog | |
-| Threads, snapshots, gdb | `--threads multi` (a host thread per core), `save FILE` in a script and `--restore`, `--gdb PORT` (four threads) as on the Pi 4 | unit tests (`cargo test -p bcm2712`); runs in the pull request |
-| Direct boot | `--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE] [--append ARGS]`: the same tree adjustments; the default command line puts the console and `earlycon` on the debug UART | |
+| Threads, snapshots, gdb | `--threads multi` (a host thread per core), `save FILE` in a script and `--restore`, `--gdb PORT` (four threads) as on the Pi 4 | `scripts/pi5-restore.txt` resumes the root shell `pi5-shell.txt` saves (6 s, either way); `tools/gdb-check.py pi5`; unit tests (`cargo test -p bcm2712`) |
+| Direct boot | `--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE] [--append ARGS]`: the same tree adjustments; the default command line puts the console and `earlycon` on the debug UART | `scripts/pi5-kernel.txt` (a BusyBox initramfs from `mkinitramfs --board pi5`): the shell at 1.4 s of guest time, the whole script in 4.5 s; with `--ram-mb 8192` revision `d04170`, 8054 MiB `MemTotal` |
 
 ## How the firmware's work is done
 
@@ -74,5 +74,6 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | The D0 stepping (`bcm2712d0-rpi-5-b.dtb`, the 16 GB board), the Pi 500 and CM5 | not planned yet |
 | In the browser | not yet (the crate is not in `sbc-emu-wasm`) |
 
-User space asks the firmware for two property tags the mailbox does not know (`0x30080`, and
-`0x30097`, the EEPROM update status, from the image's EEPROM tools); they are answered as unknown.
+Firmware property tags the mailbox answers as unknown: `0x30048` (the kernel's reboot notice),
+`0x30080` and `0x30097` (the EEPROM update status, from the image's EEPROM tools). Nothing waits on
+them.
