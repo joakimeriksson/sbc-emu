@@ -1317,23 +1317,38 @@ mod serial_tests {
 
 // ---------------------------------------------------------------------- the sound card
 
-/// A USB sound card of USB Audio Class 1.0 (Linux's `snd-usb-audio`), full speed: a stereo
-/// speaker output and a mono microphone input, 16-bit PCM at 48, 44.1 or 16 kHz, each on an
-/// isochronous endpoint with a sampling-frequency control. Laid out after the cheap "USB PnP
-/// Audio Device" dongles (Solid State System's SSS1629 and C-Media's CM108 have this shape): one
-/// AudioControl interface with USB-streaming -> feature unit (mute, per-channel volume) ->
-/// speaker, and microphone -> feature unit (mute, volume) -> USB-streaming; one AudioStreaming
-/// interface each way with an empty alternate setting 0 and the stream in setting 1. Their HID
-/// button interface and the microphone-to-speaker monitor mixer are left out.
+/// A USB sound card of USB Audio Class 1.0 (Linux's `snd-usb-audio`), full speed, as one of two
+/// chips (`AudioChip`). Both have the same shape: one AudioControl interface, one
+/// AudioStreaming interface each way (speaker OUT, microphone or line IN) with an empty
+/// alternate setting 0 and the streams in the settings after it (setting n is `formats(dir)[n-1]`),
+/// each on an isochronous endpoint.
 ///
-/// The strings are the ones Waveshare's UGV software looks for (its `audio_ctrl.py` names the
-/// PulseAudio sink by them); ALSA calls the card `Device`. What the guest plays collects in
-/// `take_output` (with the speaker's mute and volume applied); what it records comes from
-/// `set_input`'s samples, from their start in each recording, silence without them or after them.
+/// - `AudioChip::Dongle` (`Audio::new`): the cheap "USB PnP Audio Device" dongles (Solid State
+///   System's SSS1629 and C-Media's CM108 have this shape): a stereo speaker and a mono
+///   microphone, 16-bit PCM at 48, 44.1 or 16 kHz with a sampling-frequency control on each
+///   endpoint; USB-streaming -> feature unit (mute, per-channel volume) -> speaker, and
+///   microphone -> feature unit (mute, volume) -> USB-streaming. Their HID button interface and
+///   the microphone-to-speaker monitor mixer are left out. The strings are the ones Waveshare's
+///   UGV software looks for (its `audio_ctrl.py` names the PulseAudio sink by them); ALSA calls
+///   the card `Device`.
+/// - `AudioChip::Pcm2900c` (`Audio::pcm2900c`): Texas Instruments' PCM2900C stereo codec
+///   (VID 0x08bb, PID 0x29c0), as its datasheet (SBFS039, "Device configuration") describes it:
+///   input terminal 1 (USB streaming, stereo) -> feature unit 3 (master mute, left and right
+///   volume 0 to -64 dB in 1 dB steps) -> output terminal 2 (speaker); input terminal 4 (line
+///   connector, stereo) -> output terminal 5 (USB streaming), no recording controls. Playback
+///   (interface 1, endpoint 2, adaptive) in 16- or 8-bit, stereo or mono, at 32, 44.1 or 48 kHz;
+///   recording (interface 2, endpoint 4) in its 18 settings of one rate each, 8 to 48 kHz
+///   (asynchronous; 11.025 kHz synchronous); interface 3 is its HID consumer-control interface
+///   (mute, volume up and down: endpoint 5, nothing pressed: the HID pins are not wired).
+///
+/// What the guest plays collects in `take_output` (stereo at `AUDIO_OUT_RATE`, with the
+/// speaker's mute and volume applied); what it records comes from `set_input`'s samples, from
+/// their start in each recording, silence without them or after them.
 pub struct Audio {
     pub st: Std,
-    /// alternate setting of interfaces 0, 1 (speaker), 2 (microphone)
-    alt: [u8; 3],
+    chip: AudioChip,
+    /// alternate setting of interfaces 0, 1 (speaker), 2 (microphone), 3 (HID)
+    alt: [u8; 4],
     /// sample rates (Hz): speaker, microphone
     rates: [u32; 2],
     /// feature units: speaker mute, left and right volume; microphone mute and volume (1/256 dB)
@@ -1349,15 +1364,31 @@ pub struct Audio {
     out_last: [f32; 2],
     out_phase: f64,
     pub keep_output: bool,
-    /// the microphone's source: rate and mono samples, how far this recording has played (in
-    /// source samples)
-    input: Option<(u32, Vec<i16>)>,
+    /// the microphone's source: rate, channels (1 or 2) and their interleaved samples; how far
+    /// this recording has played (in source frames)
+    input: Option<(u32, u8, Vec<i16>)>,
     in_pos: f64,
     /// microphone frames owed (a packet is 1 ms: rate/1000 frames, the remainder carried)
     in_acc: u32,
     /// frames played and recorded
     pub played: u64,
     pub recorded: u64,
+}
+
+/// Which sound card `Audio` is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioChip { Dongle, Pcm2900c }
+
+/// One streaming alternate setting: channels, bits per sample (16, or 8: signed), the rates it
+/// lists (Hz), and its endpoint's synchronisation type (1 asynchronous, 2 adaptive, 3 synchronous).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AudioFormat { pub channels: u8, pub bits: u8, pub rates: &'static [u32], pub sync: u8 }
+
+impl AudioFormat {
+    const fn new(channels: u8, bits: u8, rates: &'static [u32], sync: u8) -> Self { AudioFormat { channels, bits, rates, sync } }
+    fn frame_bytes(&self) -> usize { self.channels as usize * self.bits as usize / 8 }
+    /// the largest packet: a millisecond at the highest rate, rounded up
+    fn max_packet(&self) -> u16 { (self.rates.iter().max().unwrap_or(&48_000).div_ceil(1000) as usize * self.frame_bytes()) as u16 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1379,19 +1410,76 @@ const MIC_EP: u8 = 0x82;
 /// at most this much output (stereo samples) waits for `take_output`: 10 s at 48 kHz
 const AUDIO_OUT_MAX: usize = 48_000 * 2 * 10;
 
+const DONGLE_PLAY: [AudioFormat; 1] = [AudioFormat::new(2, 16, &AUDIO_RATES, 2)];
+const DONGLE_REC: [AudioFormat; 1] = [AudioFormat::new(1, 16, &AUDIO_RATES, 1)];
+
+/// The PCM2900C (SBFS039 tables 3 to 7).
+pub mod pcm2900c {
+    use super::AudioFormat;
+    pub const VID: u16 = 0x08bb;
+    pub const PID: u16 = 0x29c0;
+    pub const MANUFACTURER: &str = "BurrBrown from Texas Instruments";
+    pub const PRODUCT: &str = "USB AUDIO CODEC";
+    /// endpoints: playback OUT 2, recording IN 4, HID IN 5
+    pub const PLAY_EP: u8 = 0x02;
+    pub const REC_EP: u8 = 0x84;
+    pub const HID_EP: u8 = 0x85;
+    /// feature unit 3: the DAC's digital attenuator, 0 to -64 dB in 1 dB steps
+    pub const FU: u8 = 3;
+    pub const VOL: (i16, i16, i16) = (-64 * 256, 0, 256);
+    const PLAY_RATES: [u32; 3] = [32_000, 44_100, 48_000];
+    /// interface 1, settings 1 to 4 (table 6)
+    pub const PLAY: [AudioFormat; 4] = [
+        AudioFormat::new(2, 16, &PLAY_RATES, 2), AudioFormat::new(1, 16, &PLAY_RATES, 2),
+        AudioFormat::new(2, 8, &PLAY_RATES, 2), AudioFormat::new(1, 8, &PLAY_RATES, 2),
+    ];
+    /// interface 2, settings 1 to 18 (table 7)
+    pub const REC: [AudioFormat; 18] = [
+        AudioFormat::new(2, 16, &[48_000], 1), AudioFormat::new(1, 16, &[48_000], 1),
+        AudioFormat::new(2, 16, &[44_100], 1), AudioFormat::new(1, 16, &[44_100], 1),
+        AudioFormat::new(2, 16, &[32_000], 1), AudioFormat::new(1, 16, &[32_000], 1),
+        AudioFormat::new(2, 16, &[22_050], 1), AudioFormat::new(1, 16, &[22_050], 1),
+        AudioFormat::new(2, 16, &[16_000], 1), AudioFormat::new(1, 16, &[16_000], 1),
+        AudioFormat::new(2, 8, &[16_000], 1), AudioFormat::new(1, 8, &[16_000], 1),
+        AudioFormat::new(2, 8, &[8_000], 1), AudioFormat::new(1, 8, &[8_000], 1),
+        AudioFormat::new(2, 16, &[11_025], 3), AudioFormat::new(1, 16, &[11_025], 3),
+        AudioFormat::new(2, 8, &[11_025], 3), AudioFormat::new(1, 8, &[11_025], 3),
+    ];
+    /// interface 3: a consumer control with three buttons (mute, volume up, volume down)
+    pub const HID_REPORT: [u8; 27] = [
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25, 0x01, 0x09, 0xe2, 0x09, 0xe9, 0x09, 0xea,
+        0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0xc0,
+    ];
+}
+
 impl Default for Audio { fn default() -> Self { Self::new() } }
 
 impl Audio {
-    pub fn new() -> Self {
+    /// The "USB PnP Audio Device" dongle.
+    pub fn new() -> Self { Self::with_chip(AudioChip::Dongle) }
+
+    /// Texas Instruments' PCM2900C codec.
+    pub fn pcm2900c() -> Self { Self::with_chip(AudioChip::Pcm2900c) }
+
+    pub fn with_chip(chip: AudioChip) -> Self {
         Audio {
-            st: Std::default(), alt: [0; 3], rates: [48_000; 2], spk_mute: false, spk_vol: [0; 2], mic_mute: false, mic_vol: 0,
+            st: Std::default(), chip, alt: [0; 4], rates: [48_000; 2], spk_mute: false, spk_vol: [0; 2], mic_mute: false, mic_vol: 0,
             set: None, out: Vec::new(), out_last: [0.0; 2], out_phase: 0.0, keep_output: false, input: None, in_pos: 0.0, in_acc: 0, played: 0, recorded: 0,
         }
     }
 
+    pub fn chip(&self) -> AudioChip { self.chip }
+
     /// What the microphone hears: mono samples at `rate` Hz, from their beginning each time the
-    /// guest starts recording (selects the streaming setting), then silence.
-    pub fn set_input(&mut self, rate: u32, samples: Vec<i16>) { self.input = Some((rate.max(1), samples)); self.in_pos = 0.0; }
+    /// guest starts recording (selects a streaming setting), then silence.
+    pub fn set_input(&mut self, rate: u32, samples: Vec<i16>) { self.set_input_channels(rate, 1, samples); }
+
+    /// What the input hears: `channels` (1 or 2) interleaved samples at `rate` Hz. A stereo
+    /// source recorded in mono is mixed down; a mono one recorded in stereo is on both channels.
+    pub fn set_input_channels(&mut self, rate: u32, channels: u8, samples: Vec<i16>) {
+        self.input = Some((rate.max(1), channels.clamp(1, 2), samples));
+        self.in_pos = 0.0;
+    }
 
     /// The stereo samples played since the last call, at `AUDIO_OUT_RATE` whatever rate the guest
     /// plays at (one rate for a whole WAV file).
@@ -1400,24 +1488,63 @@ impl Audio {
     /// The sample rates in use: speaker, microphone.
     pub fn rates(&self) -> [u32; 2] { self.rates }
 
-    /// The streaming interfaces' alternate settings (1: streaming): speaker, microphone.
-    pub fn streaming(&self) -> (bool, bool) { (self.alt[1] == 1, self.alt[2] == 1) }
+    /// Whether the streaming interfaces are streaming (an alternate setting other than 0):
+    /// speaker, microphone.
+    pub fn streaming(&self) -> (bool, bool) { (self.alt[1] != 0, self.alt[2] != 0) }
 
-    fn format_desc(channels: u8) -> Vec<u8> {
-        let mut d = vec![8 + 3 * AUDIO_RATES.len() as u8, 0x24, 0x02, 1, channels, 2, 16, AUDIO_RATES.len() as u8]; // type I, 16-bit
-        for r in AUDIO_RATES { d.extend_from_slice(&r.to_le_bytes()[..3]); }
+    /// The streaming settings of the speaker (`rec` false) or the microphone (`rec` true).
+    pub fn formats(&self, rec: bool) -> &'static [AudioFormat] {
+        match (self.chip, rec) {
+            (AudioChip::Dongle, false) => &DONGLE_PLAY,
+            (AudioChip::Dongle, true) => &DONGLE_REC,
+            (AudioChip::Pcm2900c, false) => &pcm2900c::PLAY,
+            (AudioChip::Pcm2900c, true) => &pcm2900c::REC,
+        }
+    }
+
+    /// The format of streaming interface 1 or 2 now (None: not streaming).
+    fn format(&self, iface: usize) -> Option<AudioFormat> {
+        let a = self.alt[iface] as usize;
+        (a > 0).then(|| self.formats(iface == 2).get(a - 1).copied()).flatten()
+    }
+
+    /// The endpoints: speaker OUT, microphone IN (direction bit included).
+    fn endpoints(&self) -> (u8, u8) {
+        match self.chip { AudioChip::Dongle => (SPK_EP, MIC_EP), AudioChip::Pcm2900c => (pcm2900c::PLAY_EP, pcm2900c::REC_EP) }
+    }
+
+    fn format_desc(f: &AudioFormat) -> Vec<u8> {
+        let mut d = vec![8 + 3 * f.rates.len() as u8, 0x24, 0x02, 1, f.channels, f.bits / 8, f.bits, f.rates.len() as u8]; // type I
+        for r in f.rates { d.extend_from_slice(&r.to_le_bytes()[..3]); }
         d
     }
 
-    fn next_mic_sample(&mut self) -> i16 {
-        let Some((rate, s)) = self.input.as_ref() else { return 0 };
+    /// Interfaces 1 and 2: alternate setting 0 (no bandwidth), then one per format.
+    fn streaming_descs(&self, d: &mut Vec<u8>, iface: u8, terminal: u8, ep: u8, max_packet: Option<u16>, rate_control: bool) {
+        d.extend_from_slice(&[9, 4, iface, 0, 0, 1, 2, 0, 0]);
+        for (k, f) in self.formats(iface == 2).iter().enumerate() {
+            d.extend_from_slice(&[9, 4, iface, k as u8 + 1, 1, 1, 2, 0, 0]);
+            d.extend_from_slice(&[7, 0x24, 0x01, terminal, 1, 0x01, 0x00]); // AS general: PCM
+            d.extend_from_slice(&Self::format_desc(f));
+            let size = max_packet.unwrap_or_else(|| f.max_packet());
+            // isochronous, every frame
+            d.extend_from_slice(&[9, 5, ep, 1 | f.sync << 2, size as u8, (size >> 8) as u8, 1, 0, 0]);
+            // a sampling frequency control where the setting lists more than one rate
+            d.extend_from_slice(&[7, 0x25, 0x01, (rate_control && f.rates.len() > 1) as u8, 0, 0, 0]);
+        }
+    }
+
+    /// The next input frame (left, right), interpolated at the recording rate.
+    fn next_input_frame(&mut self) -> [i16; 2] {
+        let Some((rate, ch, s)) = self.input.as_ref() else { return [0; 2] };
+        let (ch, frames) = (*ch as usize, s.len() / *ch as usize);
         let i = self.in_pos as usize;
-        let v = match (s.get(i), s.get(i + 1)) {
-            (Some(&a), Some(&b)) => { let f = self.in_pos - i as f64; (a as f64 + (b as f64 - a as f64) * f) as i16 }
-            (Some(&a), None) => a,
-            _ => 0,
-        };
-        if i < s.len() { self.in_pos += *rate as f64 / self.rates[1] as f64; }
+        let at = |k: usize, c: usize| s[k * ch + c.min(ch - 1)] as f64;
+        let mut v = [0i16; 2];
+        for (c, o) in v.iter_mut().enumerate() {
+            *o = if i + 1 < frames { let f = self.in_pos - i as f64; (at(i, c) + (at(i + 1, c) - at(i, c)) * f) as i16 } else if i < frames { at(i, c) as i16 } else { 0 };
+        }
+        if i < frames { self.in_pos += *rate as f64 / self.rates[1] as f64; }
         v
     }
 }
@@ -1427,53 +1554,120 @@ fn gain(v: i16) -> f32 { 10f32.powf(v as f32 / 256.0 / 20.0) }
 
 impl UsbDevice for Audio {
     fn std(&mut self) -> &mut Std { &mut self.st }
-    fn device_desc(&self) -> Vec<u8> { device_desc(0x0007, 64, 0x0200) }
+    fn device_desc(&self) -> Vec<u8> {
+        match self.chip {
+            AudioChip::Dongle => device_desc(0x0007, 64, 0x0200),
+            // USB 1.1, 8-byte EP0, bcdDevice 1.00, no serial number
+            AudioChip::Pcm2900c => {
+                let mut d = vec![18, 1, 0x10, 0x01, 0, 0, 0, 8];
+                d.extend_from_slice(&pcm2900c::VID.to_le_bytes());
+                d.extend_from_slice(&pcm2900c::PID.to_le_bytes());
+                d.extend_from_slice(&[0x00, 0x01, 1, 2, 0, 1]);
+                d
+            }
+        }
+    }
     fn config_desc(&self) -> Vec<u8> {
+        let pcm = self.chip == AudioChip::Pcm2900c;
         let mut ac = vec![10, 0x24, 0x01, 0x00, 0x01, 0, 0, 2, 1, 2]; // AC header, UAC 1.0, streaming interfaces 1 and 2
-        ac.extend_from_slice(&[12, 0x24, 0x02, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0]); // input terminal 1: USB streaming, stereo L/R
-        ac.extend_from_slice(&[10, 0x24, 0x06, SPK_FU, 1, 1, 0x01, 0x02, 0x02, 0]); // feature unit 2 from 1: mute; volume per channel
-        ac.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x03, 0, SPK_FU, 0]); // output terminal 3: speaker
-        ac.extend_from_slice(&[12, 0x24, 0x02, 4, 0x01, 0x02, 0, 1, 0x00, 0x00, 0, 0]); // input terminal 4: microphone, mono
-        ac.extend_from_slice(&[9, 0x24, 0x06, MIC_FU, 4, 1, 0x03, 0x00, 0]); // feature unit 5 from 4: mute and volume
-        ac.extend_from_slice(&[9, 0x24, 0x03, 6, 0x01, 0x01, 0, MIC_FU, 0]); // output terminal 6: USB streaming
+        if pcm {
+            ac.extend_from_slice(&[12, 0x24, 0x02, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0]); // IT 1: USB streaming, stereo L/R
+            ac.extend_from_slice(&[9, 0x24, 0x03, 2, 0x01, 0x03, 0, pcm2900c::FU, 0]); // OT 2: speaker, from FU 3
+            ac.extend_from_slice(&[10, 0x24, 0x06, pcm2900c::FU, 1, 1, 0x01, 0x02, 0x02, 0]); // FU 3 from 1: master mute; volume per channel
+            ac.extend_from_slice(&[12, 0x24, 0x02, 4, 0x03, 0x06, 0, 2, 0x03, 0x00, 0, 0]); // IT 4: line connector, stereo
+            ac.extend_from_slice(&[9, 0x24, 0x03, 5, 0x01, 0x01, 0, 4, 0]); // OT 5: USB streaming, from IT 4
+        } else {
+            ac.extend_from_slice(&[12, 0x24, 0x02, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0]); // input terminal 1: USB streaming, stereo L/R
+            ac.extend_from_slice(&[10, 0x24, 0x06, SPK_FU, 1, 1, 0x01, 0x02, 0x02, 0]); // feature unit 2 from 1: mute; volume per channel
+            ac.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x03, 0, SPK_FU, 0]); // output terminal 3: speaker
+            ac.extend_from_slice(&[12, 0x24, 0x02, 4, 0x01, 0x02, 0, 1, 0x00, 0x00, 0, 0]); // input terminal 4: microphone, mono
+            ac.extend_from_slice(&[9, 0x24, 0x06, MIC_FU, 4, 1, 0x03, 0x00, 0]); // feature unit 5 from 4: mute and volume
+            ac.extend_from_slice(&[9, 0x24, 0x03, 6, 0x01, 0x01, 0, MIC_FU, 0]); // output terminal 6: USB streaming
+        }
         let n = ac.len() as u16;
         ac[5..7].copy_from_slice(&n.to_le_bytes());
-        let mut d = vec![9, 2, 0, 0, 3, 1, 0, 0x80, 50]; // 3 interfaces, 100 mA
+        // 3 or 4 interfaces, bus powered, 100 mA
+        let mut d = vec![9, 2, 0, 0, if pcm { 4 } else { 3 }, 1, 0, 0x80, 50];
         d.extend_from_slice(&[9, 4, 0, 0, 0, 1, 1, 0, 0]); // interface 0: audio control
         d.extend_from_slice(&ac);
-        for (iface, terminal, channels, ep, attrs, size) in [(1u8, 1u8, 2u8, SPK_EP, 0x09u8, 200u16), (2, 6, 1, MIC_EP, 0x05, 100)] {
-            d.extend_from_slice(&[9, 4, iface, 0, 0, 1, 2, 0, 0]); // alternate 0: no bandwidth
-            d.extend_from_slice(&[9, 4, iface, 1, 1, 1, 2, 0, 0]); // alternate 1: streaming
-            d.extend_from_slice(&[7, 0x24, 0x01, terminal, 1, 0x01, 0x00]); // AS general: PCM
-            d.extend_from_slice(&Self::format_desc(channels));
-            // isochronous, adaptive (speaker) or asynchronous (microphone), every frame
-            d.extend_from_slice(&[9, 5, ep, attrs, size as u8, (size >> 8) as u8, 1, 0, 0]);
-            d.extend_from_slice(&[7, 0x25, 0x01, 0x01, 0, 0, 0]); // sampling frequency control
+        let (spk, mic) = self.endpoints();
+        if pcm {
+            self.streaming_descs(&mut d, 1, 1, spk, None, true);
+            self.streaming_descs(&mut d, 2, 5, mic, None, true);
+            let r = pcm2900c::HID_REPORT.len() as u8;
+            d.extend_from_slice(&[9, 4, 3, 0, 1, 3, 0, 0, 0]); // interface 3: HID, no boot protocol
+            d.extend_from_slice(&[9, 0x21, 0x10, 0x01, 0, 1, 0x22, r, 0]); // HID 1.10
+            d.extend_from_slice(&[7, 5, pcm2900c::HID_EP, 3, 1, 0, 32]); // interrupt, every 32 ms
+        } else {
+            self.streaming_descs(&mut d, 1, 1, spk, Some(200), true);
+            self.streaming_descs(&mut d, 2, 6, mic, Some(100), true);
         }
         let n = d.len() as u16;
         d[2..4].copy_from_slice(&n.to_le_bytes());
         d
     }
     fn string(&self, i: u8) -> Option<&'static str> {
-        match i { 1 => Some("Solid State System Co.,Ltd."), 2 => Some("USB PnP Audio Device"), 3 => Some("000000000000"), _ => None }
+        match (self.chip, i) {
+            (AudioChip::Dongle, 1) => Some("Solid State System Co.,Ltd."),
+            (AudioChip::Dongle, 2) => Some("USB PnP Audio Device"),
+            (AudioChip::Dongle, 3) => Some("000000000000"),
+            (AudioChip::Pcm2900c, 1) => Some(pcm2900c::MANUFACTURER),
+            (AudioChip::Pcm2900c, 2) => Some(pcm2900c::PRODUCT),
+            _ => None,
+        }
     }
     fn set_interface(&mut self, iface: u8, alt: u8) -> bool {
-        if iface == 0 && alt == 0 || (iface == 1 || iface == 2) && alt <= 1 {
-            self.alt[iface as usize] = alt;
-            // each recording starts the microphone's input from its beginning
-            if iface == 2 { self.in_acc = 0; self.in_pos = 0.0; }
-            true
-        } else { false }
+        let ok = match iface {
+            0 => alt == 0,
+            1 | 2 => alt as usize <= self.formats(iface == 2).len(),
+            3 => alt == 0 && self.chip == AudioChip::Pcm2900c,
+            _ => false,
+        };
+        if !ok { return false; }
+        self.alt[iface as usize] = alt;
+        if let Some(f) = self.format(iface as usize).filter(|f| f.rates.len() == 1 || !f.rates.contains(&self.rates[iface as usize - 1])) {
+            // a setting of one rate runs at it
+            self.rates[iface as usize - 1] = f.rates[0];
+        }
+        // each recording starts the microphone's input from its beginning
+        if iface == 2 { self.in_acc = 0; self.in_pos = 0.0; }
+        true
     }
     fn class_setup(&mut self, s: [u8; 8]) -> Option<Vec<u8>> {
         let (rt, req, cs, ch, ix, unit) = (s[0], s[1], s[3], s[2], s[4], s[5]);
-        let rate_of = |ep: u8| match ep { SPK_EP => Some(0usize), MIC_EP => Some(1), _ => None };
+        let value = u16::from_le_bytes([s[2], s[3]]);
+        let (spk_ep, mic_ep) = self.endpoints();
+        let rate_of = |ep: u8| if ep == spk_ep { Some(0usize) } else if ep == mic_ep { Some(1) } else { None };
+        let pcm = self.chip == AudioChip::Pcm2900c;
         match (rt, req) {
-            (0x81, 10) => self.alt.get(ix as usize).map(|&a| vec![a]), // GET_INTERFACE
+            // GET_INTERFACE (the dongle has three interfaces, the PCM2900C four)
+            (0x81, 10) => self.alt.get(ix as usize).filter(|_| ix < 3 || pcm).map(|&a| vec![a]),
             // the endpoints' sampling frequency (UAC1 5.2.3.2.3.1)
             (0x22, 0x01) if cs == 1 => { rate_of(ix)?; self.set = Some(AudioControl::Rate(ix)); Some(Vec::new()) }
             (0xa2, 0x81..=0x84) if cs == 1 => Some(self.rates[rate_of(ix)?].to_le_bytes()[..3].to_vec()),
-            // the feature units' mute and volume
+            // the PCM2900C's HID interface
+            (0x81, 6) if pcm && ix == 3 && value >> 8 == 0x22 => Some(pcm2900c::HID_REPORT.to_vec()),
+            (0x81, 6) if pcm && ix == 3 && value >> 8 == 0x21 => Some(vec![9, 0x21, 0x10, 0x01, 0, 1, 0x22, pcm2900c::HID_REPORT.len() as u8, 0]),
+            (0x21, 0x0a) | (0x21, 0x0b) if pcm && ix == 3 => Some(Vec::new()), // SET_IDLE, SET_PROTOCOL
+            (0xa1, 0x01) if pcm && ix == 3 => Some(vec![0]), // GET_REPORT: nothing pressed
+            // the PCM2900C's feature unit: master mute, per-channel volume; the others stall
+            (0x21, 0x01) if pcm && ix == 0 => {
+                self.set = Some(match (unit, cs) {
+                    (pcm2900c::FU, 1) if ch == 0 => AudioControl::Mute(unit),
+                    (pcm2900c::FU, 2) if (1..=2).contains(&ch) => AudioControl::Volume(unit, ch),
+                    _ => return None,
+                });
+                Some(Vec::new())
+            }
+            (0xa1, r @ 0x81..=0x84) if pcm && ix == 0 => match (unit, cs, r) {
+                (pcm2900c::FU, 1, 0x81) if ch == 0 => Some(vec![self.spk_mute as u8]),
+                (pcm2900c::FU, 2, _) if (1..=2).contains(&ch) => {
+                    let v = match r { 0x81 => self.spk_vol[ch as usize - 1], 0x82 => pcm2900c::VOL.0, 0x83 => pcm2900c::VOL.1, _ => pcm2900c::VOL.2 };
+                    Some(v.to_le_bytes().to_vec())
+                }
+                _ => None,
+            },
+            // the dongle's feature units' mute and volume
             (0x21, 0x01) if ix == 0 => {
                 self.set = Some(match (unit, cs) {
                     (SPK_FU | MIC_FU, 1) => AudioControl::Mute(unit),
@@ -1500,17 +1694,24 @@ impl UsbDevice for Audio {
         }
     }
     fn class_out(&mut self, data: &[u8]) {
+        let (spk_vol, mic_ep) = match self.chip { AudioChip::Dongle => (SPK_VOL, MIC_EP), AudioChip::Pcm2900c => (pcm2900c::VOL, pcm2900c::REC_EP) };
+        let spk_fu = match self.chip { AudioChip::Dongle => SPK_FU, AudioChip::Pcm2900c => pcm2900c::FU };
         match self.set.take() {
             Some(AudioControl::Rate(ep)) if data.len() >= 3 => {
                 let r = u32::from_le_bytes([data[0], data[1], data[2], 0]);
-                // a rate the format does not list keeps the one in use
-                if AUDIO_RATES.contains(&r) { self.rates[(ep == MIC_EP) as usize] = r; }
+                let k = (ep == mic_ep) as usize;
+                // a rate the format in use (or, not streaming, any format) does not list keeps the one in use
+                let listed = match self.format(k + 1) {
+                    Some(f) => f.rates.contains(&r),
+                    None => self.formats(k == 1).iter().any(|f| f.rates.contains(&r)),
+                };
+                if listed { self.rates[k] = r; }
             }
-            Some(AudioControl::Mute(u)) if !data.is_empty() => { if u == SPK_FU { self.spk_mute = data[0] != 0 } else { self.mic_mute = data[0] != 0 } }
+            Some(AudioControl::Mute(u)) if !data.is_empty() => { if u == spk_fu { self.spk_mute = data[0] != 0 } else { self.mic_mute = data[0] != 0 } }
             Some(AudioControl::Volume(u, ch)) if data.len() >= 2 => {
                 let v = i16::from_le_bytes([data[0], data[1]]);
-                if u == SPK_FU {
-                    let v = v.clamp(SPK_VOL.0, SPK_VOL.1);
+                if u == spk_fu {
+                    let v = v.clamp(spk_vol.0, spk_vol.1);
                     if ch == 0 { self.spk_vol = [v; 2] } else { self.spk_vol[ch as usize - 1] = v }
                 } else {
                     self.mic_vol = v.clamp(MIC_VOL.0, MIC_VOL.1);
@@ -1520,29 +1721,36 @@ impl UsbDevice for Audio {
         }
     }
     fn data_in(&mut self, ep: u8, max: usize) -> Option<Vec<u8>> {
-        if ep != MIC_EP & 0x7f || !self.st.configured { return None; }
-        if self.alt[2] != 1 { return Some(Vec::new()); }
+        if ep != self.endpoints().1 & 0x7f || !self.st.configured { return None; }
+        let Some(f) = self.format(2) else { return Some(Vec::new()) };
         // one packet a millisecond: the frames due in it
         self.in_acc += self.rates[1];
-        let n = ((self.in_acc / 1000) as usize).min(max / 2);
+        let n = ((self.in_acc / 1000) as usize).min(max / f.frame_bytes());
         self.in_acc %= 1000;
-        let mut d = Vec::with_capacity(n * 2);
+        let mut d = Vec::with_capacity(n * f.frame_bytes());
         for _ in 0..n {
-            let v = self.next_mic_sample();
-            d.extend_from_slice(&(if self.mic_mute { 0 } else { v }).to_le_bytes());
+            let v = if self.mic_mute { [0; 2] } else { self.next_input_frame() };
+            let v: &[i16] = if f.channels == 1 { &[((v[0] as i32 + v[1] as i32) / 2) as i16] } else { &v };
+            for &s in v {
+                if f.bits == 8 { d.push((s >> 8) as u8) } else { d.extend_from_slice(&s.to_le_bytes()) }
+            }
         }
         self.recorded += n as u64;
         Some(d)
     }
     fn data_out(&mut self, ep: u8, data: &[u8]) {
-        if ep != SPK_EP || self.alt[1] != 1 { return; }
-        self.played += (data.len() / 4) as u64;
+        if ep != self.endpoints().0 { return; }
+        let Some(f) = self.format(1) else { return };
+        self.played += (data.len() / f.frame_bytes()) as u64;
         if !self.keep_output || self.out.len() >= AUDIO_OUT_MAX { return; }
         let g = if self.spk_mute { [0.0; 2] } else { [gain(self.spk_vol[0]), gain(self.spk_vol[1])] };
         // linear interpolation to AUDIO_OUT_RATE (a copy at that rate)
         let step = self.rates[0] as f64 / AUDIO_OUT_RATE as f64;
-        for f in data.chunks_exact(4) {
-            let v = [i16::from_le_bytes([f[0], f[1]]) as f32 * g[0], i16::from_le_bytes([f[2], f[3]]) as f32 * g[1]];
+        let sample = |b: &[u8]| if f.bits == 8 { (b[0] as i8 as f32) * 256.0 } else { i16::from_le_bytes([b[0], b[1]]) as f32 };
+        let w = f.bits as usize / 8;
+        for fr in data.chunks_exact(f.frame_bytes()) {
+            let (l, r) = (sample(fr), sample(&fr[(f.channels as usize - 1) * w..]));
+            let v = [l * g[0], r * g[1]];
             if step == 1.0 {
                 self.out.extend_from_slice(&[v[0] as i16, v[1] as i16]);
             } else {
@@ -1556,7 +1764,7 @@ impl UsbDevice for Audio {
             self.out_last = v;
         }
     }
-    fn bus_reset(&mut self) { self.st = Std::default(); self.alt = [0; 3]; self.set = None; self.in_acc = 0; }
+    fn bus_reset(&mut self) { self.st = Std::default(); self.alt = [0; 4]; self.set = None; self.in_acc = 0; }
 }
 
 #[cfg(test)]
@@ -1564,6 +1772,115 @@ mod audio_tests {
     use super::*;
 
     fn setup(d: &mut Audio, s: [u8; 8]) -> Vec<u8> { assert!(d.setup(s)); d.control_in(4096) }
+
+    fn descriptors_of(cfg: &[u8]) -> Vec<&[u8]> {
+        let mut descs = Vec::new();
+        let mut i = 0;
+        while i < cfg.len() { assert!(cfg[i] >= 2); descs.push(&cfg[i..i + cfg[i] as usize]); i += cfg[i] as usize; }
+        assert_eq!(i, cfg.len());
+        descs
+    }
+
+    /// The PCM2900C as its datasheet (SBFS039) describes it: the device (08bb:29c0, USB 1.1, an
+    /// 8-byte EP0, no serial number), four interfaces, the topology IT1 -> FU3 -> OT2 and
+    /// IT4 (line) -> OT5, playback settings 1-4 and recording settings 1-18, the HID interface.
+    #[test]
+    fn pcm2900c_descriptors() {
+        let mut d = Audio::pcm2900c();
+        let dev = setup(&mut d, [0x80, 6, 0, 1, 0, 0, 18, 0]);
+        assert_eq!(&dev[2..4], &[0x10, 0x01]);
+        assert_eq!(dev[7], 8);
+        assert_eq!((u16::from_le_bytes([dev[8], dev[9]]), u16::from_le_bytes([dev[10], dev[11]])), (0x08bb, 0x29c0));
+        assert_eq!((dev[14], dev[15], dev[16]), (1, 2, 0));
+        let cfg = setup(&mut d, [0x80, 6, 0, 2, 0, 0, 0xff, 0x0f]);
+        assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]) as usize, cfg.len());
+        assert_eq!((cfg[4], cfg[7], cfg[8]), (4, 0x80, 0x32));
+        let descs = descriptors_of(&cfg);
+        let units: Vec<(u8, u8)> = descs.iter().filter(|d| d[1] == 0x24 && (2..=6).contains(&d[2]) && d.len() >= 9 && d[3] != 1 || d[1] == 0x24 && d[2] == 2 && d.len() == 12).map(|d| (d[2], d[3])).collect();
+        assert_eq!(units, [(2, 1), (3, 2), (6, 3), (2, 4), (3, 5)]);
+        let it4 = descs.iter().find(|d| d[1] == 0x24 && d[2] == 2 && d.len() == 12 && d[3] == 4).unwrap();
+        assert_eq!((u16::from_le_bytes([it4[4], it4[5]]), it4[7]), (0x0603, 2), "a stereo line connector");
+        let fu = descs.iter().find(|d| d[1] == 0x24 && d[2] == 6).unwrap();
+        assert_eq!(&fu[4..9], &[1, 1, 0x01, 0x02, 0x02], "from IT1: master mute, volume per channel");
+        let alts = |i: u8| descs.iter().filter(|d| d[1] == 4 && d[2] == i).count();
+        assert_eq!((alts(0), alts(1), alts(2), alts(3)), (1, 5, 19, 1));
+        let formats: Vec<(u8, u8, Vec<u32>)> = descs.iter().filter(|d| d[1] == 0x24 && d[2] == 2 && d.len() == 8 + 3 * d[7] as usize && d[3] == 1)
+            .map(|f| (f[4], f[6], f[8..].chunks(3).map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0])).collect())).collect();
+        assert_eq!(formats.len(), 4 + 18);
+        assert_eq!(formats[0], (2, 16, vec![32_000, 44_100, 48_000]));
+        assert_eq!(formats[3], (1, 8, vec![32_000, 44_100, 48_000]));
+        assert_eq!(formats[4], (2, 16, vec![48_000]));
+        assert_eq!(formats[4 + 12], (2, 8, vec![8_000]));
+        assert_eq!(formats[4 + 17], (1, 8, vec![11_025]));
+        let eps: Vec<(u8, u8, u16)> = descs.iter().filter(|d| d[1] == 5).map(|d| (d[2], d[3], u16::from_le_bytes([d[4], d[5]]))).collect();
+        assert_eq!(eps[0], (0x02, 0x09, 192), "playback: isochronous adaptive, 48 stereo frames");
+        assert_eq!(eps[4], (0x84, 0x05, 192), "recording: isochronous asynchronous");
+        assert_eq!(eps[4 + 14], (0x84, 0x0d, 48), "11.025 kHz is synchronous");
+        assert_eq!(*eps.last().unwrap(), (0x85, 0x03, 1), "HID: interrupt");
+        let cs_eps: Vec<u8> = descs.iter().filter(|d| d[1] == 0x25).map(|d| d[3]).collect();
+        assert!(cs_eps[..4].iter().all(|&a| a == 1) && cs_eps[4..].iter().all(|&a| a == 0), "rate control on playback only");
+        let product = setup(&mut d, [0x80, 6, 2, 3, 9, 4, 0xff, 0]);
+        assert_eq!(product[2..].chunks(2).map(|c| c[0] as char).collect::<String>(), "USB AUDIO CODEC");
+        assert!(!d.setup([0x80, 6, 3, 3, 9, 4, 0xff, 0]), "no serial number");
+        assert_eq!(setup(&mut d, [0x81, 6, 0, 0x22, 3, 0, 0xff, 0]), pcm2900c::HID_REPORT);
+    }
+
+    /// Feature unit 3 as SBFS039 has it (master mute; left and right volume, 0 to -64 dB in 1 dB
+    /// steps; master volume and per-channel mute stall); playback in its four formats; recording
+    /// in the setting's own rate, stereo, mono mixed down, 8-bit.
+    #[test]
+    fn pcm2900c_controls_and_streams() {
+        let mut d = Audio::pcm2900c();
+        setup(&mut d, [0x00, 9, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(setup(&mut d, [0xa1, 0x82, 1, 2, 0, 3, 2, 0]), (-64i16 * 256).to_le_bytes());
+        assert_eq!(setup(&mut d, [0xa1, 0x84, 2, 2, 0, 3, 2, 0]), 256i16.to_le_bytes());
+        assert!(!d.setup([0xa1, 0x81, 0, 2, 0, 3, 2, 0]), "no master volume");
+        assert!(!d.setup([0xa1, 0x81, 1, 1, 0, 3, 1, 0]), "no per-channel mute");
+        assert_eq!(setup(&mut d, [0xa1, 0x81, 0, 1, 0, 3, 1, 0]), [0]);
+        assert!(d.setup([0x21, 1, 2, 2, 0, 3, 2, 0]));
+        d.control_out(&(-100i16 * 256).to_le_bytes());
+        assert_eq!(setup(&mut d, [0xa1, 0x81, 2, 2, 0, 3, 2, 0]), (-64i16 * 256).to_le_bytes(), "clamped");
+        assert!(d.setup([0x21, 1, 2, 2, 0, 3, 2, 0]));
+        d.control_out(&0i16.to_le_bytes());
+        // playback: 16-bit mono at 48 kHz is on both channels; 8-bit stereo is scaled up
+        d.keep_output = true;
+        setup(&mut d, [0x01, 11, 2, 0, 1, 0, 0, 0]);
+        d.data_out(2, &[0x00, 0x10, 0x00, 0x20]);
+        assert_eq!(d.take_output().1, [0x1000, 0x1000, 0x2000, 0x2000]);
+        setup(&mut d, [0x01, 11, 3, 0, 1, 0, 0, 0]);
+        d.data_out(2, &[0x10, 0xf0]);
+        assert_eq!(d.take_output().1, [0x1000, -0x1000]);
+        // 32 kHz: a rate the settings list; 16 kHz is not
+        assert!(d.setup([0x22, 1, 0, 1, 0x02, 0, 3, 0]));
+        d.control_out(&32_000u32.to_le_bytes()[..3]);
+        assert!(d.setup([0x22, 1, 0, 1, 0x02, 0, 3, 0]));
+        d.control_out(&16_000u32.to_le_bytes()[..3]);
+        assert_eq!(d.rates()[0], 32_000);
+        // recording a stereo source: setting 1 is 48 kHz stereo
+        d.set_input_channels(48_000, 2, (0..200).flat_map(|i| [i as i16, -(i as i16)]).collect());
+        setup(&mut d, [0x01, 11, 1, 0, 2, 0, 0, 0]);
+        assert_eq!(d.rates()[1], 48_000);
+        let p = d.data_in(4, 192).unwrap();
+        assert_eq!(p.len(), 192);
+        let s: Vec<i16> = p.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(&s[..4], &[0, 0, 1, -1]);
+        assert_eq!(&s[94..], &[47, -47]);
+        // setting 4: 44.1 kHz mono, the source mixed down (to 0 here), 44 or 45 frames a packet
+        setup(&mut d, [0x01, 11, 4, 0, 2, 0, 0, 0]);
+        assert_eq!(d.rates()[1], 44_100);
+        let sizes: usize = (0..10).map(|_| d.data_in(4, 90).unwrap().len() / 2).sum();
+        assert_eq!(sizes, 441);
+        // setting 13: 8 kHz 8-bit stereo, the source's high bytes
+        d.set_input_channels(8_000, 2, vec![0x1234, -0x1234, 0x7f00, 0x0100]);
+        setup(&mut d, [0x01, 11, 13, 0, 2, 0, 0, 0]);
+        assert_eq!(d.rates()[1], 8_000);
+        let p = d.data_in(4, 16).unwrap();
+        assert_eq!(&p[..4], &[0x12, 0xed, 0x7f, 0x01]);
+        assert_eq!(p.len(), 16);
+        assert!(d.data_in(5, 1).is_none(), "the HID endpoint has nothing");
+        assert!(!d.setup([0x01, 11, 19, 0, 2, 0, 0, 0]), "18 recording settings");
+        assert!(!d.setup([0x01, 11, 5, 0, 1, 0, 0, 0]), "4 playback settings");
+    }
 
     /// The descriptors snd-usb-audio parses: the AC header's length and collection, the terminals
     /// and units, and per direction alternate 0 (empty) and 1 (an isochronous stream).
@@ -1629,6 +1946,12 @@ mod audio_tests {
         d.data_out(1, &tone);
         assert!((478..=482).contains(&(d.take_output().1.len() / 2)), "441 frames at 44.1 kHz are 480 at 48 kHz");
         assert!(!d.setup([0x01, 11, 2, 0, 1, 0, 0, 0]), "no alternate 2");
+        // GET_INTERFACE: the dongle has three interfaces (the PCM2900C's HID interface is its
+        // fourth); a request for a fourth stalls
+        assert!(!d.setup([0x81, 10, 0, 0, 3, 0, 1, 0]), "no interface 3");
+        let mut pcm = Audio::pcm2900c();
+        assert_eq!(setup(&mut pcm, [0x81, 10, 0, 0, 3, 0, 1, 0]), [0]);
+        assert!(!pcm.setup([0x81, 10, 0, 0, 4, 0, 1, 0]), "no interface 4");
         // capture: 48 frames a millisecond of the input, then silence
         setup(&mut d, [0x01, 11, 1, 0, 2, 0, 0, 0]);
         d.set_input(48_000, (0..60).collect());
