@@ -81,6 +81,10 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Fixed
 
+- StarFive JH7110: HDMI audio under StarFive's 6.6 kernel. The I2S controller's COMP_PARAM_1
+  named its 32-bit words with the wrong index (5, which Linux's DesignWare I2S driver maps to
+  no format), so the HDMI sound card failed with "No matching formats"; a real VisionFive 2's
+  Debian now plays through HDMI.
 - StarFive JH7110 (Orange Pi RV, VisionFive 2): StarFive's own U-Boot 2021.10 and 6.6 kernel
   boot, so a real VisionFive 2's Debian card runs to its login prompt. The SD controller takes
   U-Boot's largest read (65535 blocks; it loads an 18.7 MB initrd in one), the VOUT power
