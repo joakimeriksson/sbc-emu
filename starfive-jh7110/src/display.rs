@@ -192,6 +192,13 @@ impl Display {
         self.dc_write(DISPLAY_PANEL_CONFIG, 1 << 12);
     }
 
+    /// The VOUT power domain went off: the controller and the transmitter lose their state,
+    /// a vblank still latched (U-Boot's boot logo leaves one, with its interrupts enabled)
+    /// with it. The monitor stays connected.
+    pub fn power_off(&mut self) {
+        *self = Display { frames: self.frames, ..Display::new(self.mode) };
+    }
+
     /// Panel `id` is running (DISPLAY_PANEL_CONFIG output enable).
     fn panel_on(&self, id: u64) -> bool {
         self.reg(DISPLAY_PANEL_CONFIG + 4 * id) & (1 << 12) != 0

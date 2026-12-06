@@ -152,6 +152,18 @@ pub const SYSGPIO: u64 = 0x1304_0000;
 pub const RESTART_GPIO: u64 = 35;
 pub const AONCRG: u64 = 0x1700_0000;
 pub const PMU: u64 = 0x1703_0000;
+/// The U74-MC's L2 cache controller (`sifive,ccache0`): its Config register (the rest of
+/// its registers are read-back stubs).
+const CCACHE: u64 = 0x0201_0000;
+/// Config: 8 banks, 16 ways, 2^8 sets per bank, 2^6-byte blocks (2 MiB), as the JH7110
+/// reports (StarFive's kernel prints "8 banks, 16 ways, sets/bank=256, bytes/block=64").
+/// Its flush-by-way loop sizes itself from this.
+const CCACHE_CONFIG: u32 = 8 | 16 << 8 | 8 << 16 | 6 << 24;
+/// The L2 "zero device" (the cache-controller node's third region): stores there allocate
+/// zeroed lines without a memory read, which StarFive's kernel uses to evict a way. Without
+/// a cache to model it reads 0 and takes stores.
+const CCACHE_ZERO: u64 = 0x0a00_0000;
+const CCACHE_ZERO_SIZE: u64 = 0x0200_0000;
 pub const ISPCRG: u64 = 0x1981_0000;
 pub const VOUTCRG: u64 = 0x295c_0000;
 
@@ -568,6 +580,12 @@ impl Soc {
         &mut page[((addr & 0xfff) / 4) as usize]
     }
 
+    /// What U-Boot SPL leaves in the L2 controller for a kernel loaded directly: all 16 ways
+    /// enabled (WayEnable holds the largest way's index; it resets to 0, one way).
+    pub fn firmware_l2_ways(&mut self) {
+        *self.stub(CCACHE + 8) = 15;
+    }
+
     /// What `stub` holds, without creating its page.
     fn stub_value(&self, addr: u64) -> u32 {
         self.stubs.get(&(addr & !0xfff)).map_or(0, |p| p[((addr & 0xfff) / 4) as usize])
@@ -616,6 +634,12 @@ impl Soc {
             }
             // AON syscon: the boot-mode straps (bits 1:0): the SPI NOR flash or the microSD card
             _ if a == BOOT_MODE_REG => r32((*self.stub(a) & !3) | self.boot_mode),
+            // (Config is the low word of the controller's first doubleword)
+            _ if a & !7 == CCACHE && a + size as u64 <= CCACHE + 4 => {
+                Ok((CCACHE_CONFIG >> (8 * (a - CCACHE))) as u64 & (u64::MAX >> (64 - 8 * size as u32)))
+            }
+            _ if a == CCACHE && size == 8 => Ok(CCACHE_CONFIG as u64 | (self.stub_value(CCACHE + 4) as u64) << 32),
+            _ if (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&a) => Ok(0),
             _ if (crate::qspi::QSPI_BASE..crate::qspi::QSPI_BASE + crate::qspi::QSPI_SIZE).contains(&a) => {
                 r32(self.qspi.read(a - crate::qspi::QSPI_BASE))
             }
@@ -755,6 +779,7 @@ impl Soc {
             }
         }
         match a {
+            _ if a & !3 == CCACHE || (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&a) => {}
             _ if a == DMC_CTRL + 0x514 => {
                 self.dmc_status_reads = 0;
                 *self.stub(a) = v32;
@@ -903,7 +928,18 @@ impl Soc {
             _ if (ISPCRG..ISPCRG + 0x10000).contains(&a) => self.ispcrg.write(a - ISPCRG, v32),
             _ if (VOUTCRG..VOUTCRG + 0x10000).contains(&a) => self.voutcrg.write(a - VOUTCRG, v32),
             _ if (SYS_SYSCON..SYS_SYSCON + 0x1000).contains(&a) => self.sys_syscon.write(a - SYS_SYSCON, v32),
-            _ if (PMU..PMU + 0x1000).contains(&a) => self.pmu.write(a - PMU, v32),
+            _ if (PMU..PMU + 0x1000).contains(&a) => {
+                let was = self.pmu.on;
+                self.pmu.write(a - PMU, v32);
+                if was & crate::devices::PMU_VOUT != 0 && self.pmu.on & crate::devices::PMU_VOUT == 0 {
+                    // the domain's devices lose their state: the DC8200, the HDMI transmitter
+                    // and the VOUT clock and reset generator
+                    self.display.power_off();
+                    self.voutcrg = Crg::new(0x10000, 0x48, 0x4c, 1);
+                    self.update_devices();
+                    self.irq_dirty = true;
+                }
+            }
             _ if I2C.iter().any(|&(b, _)| (b..b + 0x10000).contains(&a)) => {
                 let k = I2C.iter().position(|&(b, _)| (b..b + 0x10000).contains(&a)).unwrap();
                 self.i2c[k].write(a - I2C[k].0, v32);
@@ -1364,6 +1400,52 @@ mod tests {
     fn a_snapshot_with_an_impossible_clock_is_refused() {
         Machine::new(8 << 20).restore(&Machine::new(8 << 20).save().unwrap()).unwrap();
         assert!(refused(|m| m.soc.now = u64::MAX - 1).contains("virtual time"));
+    }
+
+    /// U-Boot's boot logo leaves the DC8200 with its interrupts enabled and a vblank latched;
+    /// StarFive's 6.6 driver doesn't acknowledge it before its first modeset, so the
+    /// controller must lose it when the VOUT domain powers off, as on the chip.
+    #[test]
+    fn powering_off_vout_resets_the_display_controller() {
+        use crate::display::{DC_BASE, IRQ_DC};
+        let mut m = Machine::new(8 << 20);
+        m.soc.dev_write(PMU + 0x0c, 4, 0x10).unwrap();
+        m.soc.dev_write(DC_BASE + 0x14, 4, 0xc000_1fff).unwrap();
+        m.soc.dev_write(DC_BASE + 0x1418, 4, 1 << 12).unwrap();
+        m.soc.display.update(0);
+        m.soc.update_devices();
+        assert!(m.soc.display.irq() && m.soc.plic.raised().contains(&IRQ_DC));
+        // switching another domain (ISP) on and off leaves it
+        m.soc.dev_write(PMU + 0x0c, 4, 0x20).unwrap();
+        m.soc.dev_write(PMU + 0x10, 4, 0x20).unwrap();
+        assert!(m.soc.display.irq());
+        m.soc.dev_write(VOUTCRG + 0x10, 4, 0).unwrap(); // a clock gated
+        m.soc.dev_write(PMU + 0x10, 4, 0x10).unwrap();
+        assert!(!m.soc.display.irq() && !m.soc.plic.raised().contains(&IRQ_DC));
+        assert_eq!((m.soc.display.dc_read(0x14), m.soc.display.dc_read(0x1418)), (0, 0));
+        assert_eq!(m.soc.dev_read(VOUTCRG + 0x10, 4).unwrap(), 0x8000_0001, "VOUTCRG back at its reset values");
+    }
+
+    /// The L2 cache controller's Config (8 banks, 16 ways, 256 sets per bank, 64-byte
+    /// blocks), which StarFive's kernel sizes its flush by; the zero device it flushes
+    /// through reads 0 and keeps no state.
+    #[test]
+    fn the_l2_cache_reports_its_geometry() {
+        let mut m = Machine::new(8 << 20);
+        assert_eq!(m.soc.dev_read(CCACHE, 4).unwrap(), 0x0608_1008);
+        m.soc.dev_write(CCACHE, 4, 0).unwrap();
+        assert_eq!(m.soc.dev_read(CCACHE, 4).unwrap(), 0x0608_1008, "read-only");
+        // the ways field as a byte, the low half, and the doubleword
+        assert_eq!(m.soc.dev_read(CCACHE + 1, 1).unwrap(), 16);
+        assert_eq!(m.soc.dev_read(CCACHE + 2, 2).unwrap(), 0x0608);
+        assert_eq!(m.soc.dev_read(CCACHE, 8).unwrap() & 0xffff_ffff, 0x0608_1008);
+        m.soc.firmware_l2_ways();
+        assert_eq!(m.soc.dev_read(CCACHE + 8, 4).unwrap(), 15, "SPL's WayEnable: all 16 ways");
+        for a in (CCACHE_ZERO..CCACHE_ZERO + 0x20_0000).step_by(64) {
+            m.soc.dev_write(a, 8, 0).unwrap();
+        }
+        assert_eq!(m.soc.dev_read(CCACHE_ZERO + 0x1000, 8).unwrap(), 0);
+        assert!(!m.soc.stubs.keys().any(|&p| (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&p)));
     }
 
     /// The VisionFive 2 as it is wired: a PHY on GMAC1 too (no cable), no Wi-Fi module on
