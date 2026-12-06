@@ -63,11 +63,39 @@ What that took, found on the way (each has a test):
 - The L2 cache controller reports its geometry (8 banks, 16 ways, 256 sets, 64-byte blocks);
   StarFive's display driver flushes the cache by way through the L2 zero device, sized from it.
 
-Not tried with this image: the desktop on HDMI (the emulated monitor is connected, the
-driver sets 1280x720), the GPU (StarFive's PowerVR driver), audio. Booting from that board's
-SPI flash fails, as it would on the board: the SPL copy in its flash fails the boot ROM's CRC
-check (its header says 153136 bytes, the code runs to 160000), so that board boots from its
-card.
+With this image:
+- **HDMI:** StarFive's DC8200 and Inno HDMI drivers set 1280x720 on the emulated monitor
+  (`card0-HDMI-A-1 connected`); fbcon comes up, then GDM shows GNOME's login screen there.
+  GNOME Shell renders with Mesa's software rasterizer, as on the real board (next point).
+- **GPU:** StarFive's driver (DDK 1.19, built into the kernel) finds the BXE-4-32
+  (`BVNC 36.50.54.182`) and fails to load `rgx.fw.36.50.54.182`: the firmware is in
+  `/lib/firmware`, but not in the initrd, and the driver asks for it before the root
+  filesystem is mounted. The real board prints the same, and has no render node either.
+  Running StarFive's driver needs the firmware in the initrd, and the emulator to play DDK
+  1.19's firmware interface, which it does not (it plays mainline's: below).
+- **Audio:** both sound cards. `speaker-test` plays a 440 Hz sine through the PWM DAC
+  (`plughw:0,0`) and through HDMI (`plughw:1,0`, I2STX_4CH0 into the Inno HDMI); `--audio-out`
+  captures either.
+- Booting from that board's SPI flash fails, as it would on the board: the SPL copy in its
+  flash fails the boot ROM's CRC check (its header says 153136 bytes, the code runs to
+  160000), so that board boots from its card.
+
+## GPU with the open stack
+
+The VisionFive 2 runs the Orange Pi RV's GPU tests unchanged.
+`scripts/visionfive2-fixture.sh` (which also makes the Orange Pi RV's fixture) gives the
+board's firmware and device tree, then `scripts/orangepi-rv-gpu.sh` builds the GPU kernel
+(kernel.org 7.1.5 with `powervr`) and the Debian userspace: mainline's `powervr` driver boots the firmware
+the emulator plays, Mesa finds `PowerVR B-Series BXE-4-32 MC1`, a Vulkan compute dispatch and
+an offscreen triangle come back right, and `vkcube --wsi display` shows the textured cube on
+HDMI ([orangepi-rv.md](orangepi-rv.md), GPU).
+
+```sh
+G=cache/orangepi-rv/gpu F=cache/visionfive2
+sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $G/Image \
+    --dtb $F/jh7110-starfive-visionfive-2-v1.3b.dtb --initrd $G/initramfs.cpio.gz \
+    --script scripts/orangepi-rv-gpu.txt      # or orangepi-rv-gpu-vkcube.txt with --hdmi-mode 640x480
+```
 
 ## How it differs from the Orange Pi RV
 
@@ -94,8 +122,10 @@ card.
   tried yet. StarFive's Debian boots (above).
 - eMMC: the socket is always empty.
 - USB device mode on the USB-C port: no device controller model (the registers read back).
-- The PowerVR GPU, audio and the SPI flash boot (`--spi-flash`): the same code as on the
-  Orange Pi RV, not tested with this board's device tree.
+- Audio on Alpine's `linux-stable` with this board's device tree: not tested (it is tested
+  under StarFive's Debian, above). That kernel does not build `powervr`; the GPU is tested
+  on the GPU kernel above. The SPI flash boot (`--spi-flash`): the same code as on the
+  Orange Pi RV, not tested on this board.
 - Not on the browser page.
 - Compared with a real 8 GB v1.3B running StarFive's Debian (its kernel log, memory map and
   device tree): the product ID in its device tree has this EEPROM's format, with `D008` for its

@@ -188,8 +188,9 @@ pub const I2S_SIZE: u64 = 0x1000;
 const I2S_TXDMA: u64 = 0x1c8;
 
 /// The JH7110's I2STX_4CH0 (`snps,designware-i2s`), the HDMI audio path in StarFive's 5.15
-/// kernel: the DesignWare I2S transmitter's registers and its TX DMA port; what it
-/// sends goes to the capture.
+/// and 6.6 kernels: the DesignWare I2S transmitter's registers and its TX DMA port; what it
+/// sends goes to the capture. The 6.6 kernel's DAI formats come from COMP_PARAM_1's word
+/// size, which must name one the Inno HDMI takes (S16_LE or S32_LE).
 pub struct I2s {
     regs: Vec<u32>,
     pub capture: Capture,
@@ -204,8 +205,11 @@ impl Default for I2s {
 impl I2s {
     pub fn read(&self, off: u64) -> u32 {
         match off {
-            // TX enabled, master, 4 channels, 32-bit words, 16-deep FIFO, 32-bit APB
-            0x1f4 => (5 << 16) | (1 << 9) | (1 << 5) | (1 << 4) | (3 << 2) | 2,
+            // COMP_PARAM_1: TX enabled, master, 4 channels, 32-bit words (TX_WORDSIZE_0 = 4:
+            // this field counts 12, 16, 20, 24, 32 bits from 0, unlike TCR's WLEN), 16-deep
+            // FIFO, 32-bit APB. Linux's DesignWare driver offers S32_LE from it; with 5 it
+            // offered no format, and StarFive's 6.6 kernel failed with "No matching formats".
+            0x1f4 => (4 << 16) | (1 << 9) | (1 << 5) | (1 << 4) | (3 << 2) | 2,
             0x1f0 => 0,
             0x1f8 => 0x3130_302a,
             0x1fc => 0x4457_01a0,
@@ -455,6 +459,23 @@ emu_core::snap_struct!(AxiDmac { cfg, ch, last, transfers });
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// COMP_PARAM_1 as Linux's DesignWare I2S driver decodes it (`dw_configure_dai`): TX
+    /// enabled, and a word size whose format the Inno HDMI's audio DAI also takes (S16_LE
+    /// or S32_LE: index 1 or 4 of its table 12, 16, 20, 24, 32 bits).
+    #[test]
+    fn the_i2s_parameters_name_a_format_the_hdmi_takes() {
+        let comp1 = I2s::default().read(0x1f4);
+        assert_ne!(comp1 & 1 << 5, 0, "TX enabled");
+        // the driver's formats[] by TX_WORDSIZE_0: 12, 16, 20, 24, 32 bits; 5..7 none
+        const S16: u32 = 1 << 2;
+        const S24: u32 = 1 << 6;
+        const S32: u32 = 1 << 10;
+        let formats = [S16, S16, S24, S24, S32, 0, 0, 0][((comp1 >> 16) & 7) as usize];
+        assert_eq!(formats, S32, "32-bit words, as the capture takes them");
+        assert_ne!(formats & (S16 | S32), 0, "a format the Inno HDMI's DAI takes");
+        assert_eq!((comp1 >> 9) & 3, 1, "TX channels: 2 pairs");
+    }
 
     #[test]
     fn i2s_frames_by_word_length() {
