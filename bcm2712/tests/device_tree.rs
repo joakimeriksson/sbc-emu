@@ -19,7 +19,7 @@ fn cells(n: &Node, prop: &str) -> Vec<u32> {
 fn string(n: &Node, prop: &str) -> String { String::from_utf8_lossy(n.prop(prop).unwrap()).trim_end_matches('\0').to_string() }
 
 #[test]
-fn the_reduced_tree_has_the_modelled_devices_and_no_pcie() {
+fn the_reduced_tree_has_the_modelled_devices() {
     let t = generated();
     assert_eq!(t.prop("compatible").unwrap(), b"raspberrypi,5-model-b\0brcm,bcm2712\0");
     assert!(string(&t, "model").starts_with("Raspberry Pi 5 Model B"));
@@ -33,8 +33,19 @@ fn the_reduced_tree_has_the_modelled_devices_and_no_pcie() {
     let cpus = at(&t, "/cpus").unwrap();
     let regs: Vec<u32> = cpus.children.iter().filter(|c| c.name.starts_with("cpu@")).map(|c| cells(c, "reg")[0]).collect();
     assert_eq!(regs, [0, 0x100, 0x200, 0x300]);
-    // no PCIe, no RP1 (phase 8b)
-    assert!(at(&t, "/axi").is_none());
+    // pcie2 with MIP0 as its MSI parent, and the RP1's devices behind it
+    let pcie = at(&t, boot::PCIE2_PATH).expect("pcie2");
+    assert_eq!(string(pcie, "compatible"), "brcm,bcm2712-pcie");
+    let mip = at(&t, "/axi/msi-controller@1000130000").expect("mip0");
+    assert_eq!(cells(pcie, "msi-parent"), cells(mip, "phandle"));
+    assert_eq!(cells(mip, "msi-ranges")[2..], [128, 1, 64]);
+    let eth = at(&t, boot::ETH_PATH).expect("rp1 ethernet");
+    assert_eq!(eth.prop("compatible").unwrap(), b"raspberrypi,rp1-gem\0cdns,macb\0");
+    assert_eq!(eth.prop("local-mac-address").unwrap(), boot::MAC);
+    assert_eq!(string(at(&t, "/aliases").unwrap(), "ethernet0"), boot::ETH_PATH);
+    let gpio = at(&t, boot::RP1_GPIO_PATH).expect("rp1 gpio");
+    assert_eq!(gpio.prop("gpio-line-names").unwrap().split(|&b| b == 0).filter(|s| !s.is_empty()).count(), 54);
+    for usb in ["usb@200000", "usb@300000"] { assert!(at(&t, &format!("{}/{usb}", boot::RP1_PATH)).is_some(), "{usb}"); }
     assert_eq!(cells(at(&t, "/memory@0").unwrap(), "reg"), [0, 0, 0, 0x8000_0000]);
 }
 
@@ -83,4 +94,26 @@ fn every_generated_device_matches_the_stock_dtb() {
     // the UART clock's rate
     let clk = |t: &Node| cells(at(t, "/clocks/clk-uart").unwrap(), "clock-frequency");
     assert_eq!(clk(&ours), clk(&stock));
+    let xosc = |t: &Node| cells(at(t, "/clocks/clk_xosc").unwrap(), "clock-frequency");
+    assert_eq!(xosc(&ours), xosc(&stock));
+    // pcie2, MIP0 and the RP1's devices: the stock tree's, address for address
+    for path in ["/axi", boot::PCIE2_PATH, "/axi/msi-controller@1000130000"] {
+        let (a, b) = (at(&ours, path).unwrap(), at(&stock, path).unwrap_or_else(|| panic!("{path} not in the stock DT")));
+        for prop in ["compatible", "reg", "ranges", "dma-ranges", "interrupts", "msi-ranges", "num-lanes", "linux,pci-domain"] {
+            assert_eq!(a.prop(prop), b.prop(prop), "{path}: {prop}");
+        }
+    }
+    let rp1 = at(&ours, boot::RP1_PATH).unwrap();
+    let srp1 = at(&stock, boot::RP1_PATH).expect("the stock rp1 node");
+    for prop in ["ranges", "dma-ranges", "#interrupt-cells"] { assert_eq!(rp1.prop(prop), srp1.prop(prop), "rp1: {prop}"); }
+    for dev in &rp1.children {
+        let path = format!("{}/{}", boot::RP1_PATH, dev.name);
+        let s = at(&stock, &path).unwrap_or_else(|| panic!("{path} not in the stock DT"));
+        for prop in ["compatible", "reg", "interrupts", "phy-mode", "gpio-line-names", "dr_mode"] {
+            assert_eq!(dev.prop(prop), s.prop(prop), "{path}: {prop}");
+        }
+    }
+    for alias in ["ethernet0", "usb0", "usb1", "gpio0"] {
+        assert_eq!(at(&ours, "/aliases").unwrap().prop(alias), at(&stock, "/aliases").unwrap().prop(alias), "alias {alias}");
+    }
 }

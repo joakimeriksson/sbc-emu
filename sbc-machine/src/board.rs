@@ -43,7 +43,7 @@ impl Board {
         match self {
             Self::Pi4 => "Raspberry Pi 4 Model B / BCM2711 (4x Cortex-A72): Raspberry Pi OS and Ubuntu from SD; HDMI, USB, Ethernet, Wi-Fi, audio, V3D GPU",
             Self::Pi3 => "experimental: Raspberry Pi 3 Model B+ / BCM2837 (4x Cortex-A53): Raspberry Pi OS from SD, or a kernel and initramfs; serial console (--model 3b+|3b|3a+|zero2w)",
-            Self::Pi5 => "experimental: Raspberry Pi 5 Model B / BCM2712 (4x Cortex-A76) without the RP1: a kernel and initramfs; the debug UART",
+            Self::Pi5 => "experimental: Raspberry Pi 5 Model B / BCM2712 (4x Cortex-A76): a kernel and initramfs; the debug UART, the RP1's Ethernet, USB and GPIO",
             Self::OrangePi5 => "experimental: Orange Pi 5 / RK3588S (4x A76 + 4x A55): Armbian from SD, or a kernel and initramfs; HDMI, USB, NVMe, audio, Mali-G610 GPU",
             Self::RadxaCm5 => "experimental: Radxa CM5 / RK3588S2 (4x A76 + 4x A55) as a compute module: a kernel and initramfs; serial console, Ethernet",
             Self::AsimovMcb => "experimental: the Asimov 1 humanoid's motion control board: a Radxa CM5 with six MCP2518FD CAN controllers on SPI; a kernel and initramfs",

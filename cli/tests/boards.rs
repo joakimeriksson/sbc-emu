@@ -97,7 +97,7 @@ fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
 
 #[test]
 fn pi5_refuses_the_devices_it_does_not_have_before_opening_images() {
-    for extra in [["--sd", "/nonexistent/sbc-board-test-image"], ["--net", "nat"], ["--threads", "multi"]] {
+    for extra in [["--sd", "/nonexistent/sbc-board-test-image"], ["--gpu", "probe"], ["--threads", "multi"]] {
         let mut args = vec!["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel"];
         args.extend(extra);
         let output = run(&args);
@@ -109,6 +109,11 @@ fn pi5_refuses_the_devices_it_does_not_have_before_opening_images() {
     assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
     let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--smp", "5"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("--smp takes 1..4"));
+    // the RP1's Ethernet: --net as on the other boards
+    let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--net", "bogus"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("nat, local or none"));
+    let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--net", "local", "--hostfwd", "tcp::2222-:22"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
 }
 
 #[test]
