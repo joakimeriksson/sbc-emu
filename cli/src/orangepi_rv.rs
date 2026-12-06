@@ -67,6 +67,10 @@ impl SerialBoard for Machine {
                 eprintln!("[{tag}] hart {h}: last illegal instruction {insn:#010x} at {pc:#x}");
             }
         }
+        let raised = self.soc.plic.raised();
+        if !raised.is_empty() {
+            eprintln!("[{tag}] interrupt lines high: {raised:?}");
+        }
         if let Some(x) = self.soc.pcie[0].xhci.as_ref() {
             let devs: Vec<String> = x.attached().iter().map(|d| format!("{d:?}")).collect();
             eprintln!("[{tag}] USB (VL805): {}; PCIe0: {}", devs.join(", "), self.soc.pcie[0].summary());
