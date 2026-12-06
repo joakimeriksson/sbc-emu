@@ -37,6 +37,23 @@ The options are the CM5's, except `--spi-loopback` (the chips use every chip sel
   `cansend` syntax (`123#DEADBEEF`, `12345678#00`, `123#R`, `123##1...`).
 - `wait-can TEXT` waits until the CAN log has `TEXT` (`can_left_leg  123   [2]  01 02`).
 
+## Lock-step co-simulation
+
+`--cosim HOST:PORT` connects the six buses to a co-simulator (a physics model playing the
+motors, say) that owns the clock: the board runs 1 ms of virtual time, sends what its buses
+carried, and waits for the frames the other nodes send back, each delivered when the guest's
+clock reaches it. The protocol is NDJSON over TCP, in [cosim.md](cosim.md). `--can-record FILE`
+keeps the session; `--can-replay FILE` runs it again without the co-simulator and says whether
+the guest sent exactly what it sent then. Lock-step runs the cores on one thread, so two runs
+with the same co-simulator are identical, frame for frame and nanosecond for nanosecond. Idle
+time runs as fast as the co-simulator answers (no wall clock).
+
+```sh
+python3 scripts/cosim-echo.py --port 7600 &      # the test co-simulator: echoes every frame
+sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
+  --net none --cosim 127.0.0.1:7600 --can-record run.ndjson --script scripts/asimov-mcb-cosim.txt
+```
+
 ## The buses
 
 | SPI device | Chip select | Interrupt (falling edge) | Bus | Bit rate | Motors (CAN IDs) |
@@ -94,14 +111,20 @@ What Linux's `mcp251xfd` driver uses, as the chip does it:
   Configuration mode, `cansend` syntax.
 - `rk3588/tests/devices.rs`: the six `microchip,mcp2518fd` nodes (chip selects, interrupts,
   clock), and a chip's interrupt pulling its GPIO low into a latched falling edge.
+- `scripts/asimov-mcb-cosim.txt` with `scripts/cosim-echo.py` (about 5 s for 4.4 s of virtual
+  time, 4385 exchanges): a frame's answer comes back 0.5 ms later through the driver, 50 frames
+  round-trip in order; two runs record byte-identical sessions; the replay of one is identical.
+- `cli/src/cosim.rs` unit tests: the JSON, frames as JSON, a session over a socket with its
+  recording, replay and a divergence.
 
 ## Not done
 
 - Frames take no bus time and no SPI time: a 1 Mbit/s bus carries as many frames as the guest
   sends. Arbitration, error frames, error counters and bus-off do not happen; every frame is
   acknowledged, by a node that does not exist.
-- The buses connect to nothing yet: the next phase puts the motors (their protocol, against the
-  MuJoCo model) and a host CAN back-end (SocketCAN on Linux) behind them.
+- No free-running host back-end yet (a bus to a socket or a SocketCAN interface without
+  lock-step): `--cosim` is the way out.
+- A guest reset ends a lock-step run (the new machine's clock starts again at 0).
 - No CAN FD data phase checks: a CAN FD frame is taken as it is in mixed mode.
 - TEF overflow, the transmit queue's priorities, TXAT retries, remote frames out of a TX FIFO,
   the GPIO pins (IOCON) and sleep/low-power wake-up are not modelled.

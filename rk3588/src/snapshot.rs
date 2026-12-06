@@ -8,8 +8,8 @@ use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
 /// Of the layout: raise it when what is saved changes (4: the I/O controller, GPIO banks and
-/// SPI controllers).
-const VERSION: u32 = 4;
+/// SPI controllers; 5: when each CAN frame was sent).
+const VERSION: u32 = 5;
 
 emu_core::snap_enum!(CoreState { Off, Run, Wfi, Wfe });
 
@@ -86,7 +86,7 @@ impl Machine {
     /// The state in a snapshot, unpacked.
     pub fn state(&self) -> Vec<u8> {
         let Self {
-            board: _, cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, multi: _,
+            board: _, cpus, state, gpu_probe, dtb: _, soc, now, cur, next_check, round_end, horizon: _, multi: _,
             #[cfg(not(target_arch = "wasm32"))]
             mt: _,
             irqs, exceptions, breakpoints: _,

@@ -345,6 +345,9 @@ pub struct Machine {
     next_check: u64,
     /// virtual time at which the current round ends (u64::MAX: one core runs alone)
     round_end: u64,
+    /// Virtual time (ns) that `run` does not go past: a lock-step co-simulation's next
+    /// exchange (`u64::MAX`: none). It returns `Stop::Budget` there.
+    pub horizon: u64,
     /// run the cores on their own host threads (`--threads multi`: faster, not repeatable)
     pub multi: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -362,7 +365,7 @@ impl Machine {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
         let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
-        let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
+        let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
         Ok(m)
@@ -509,16 +512,18 @@ impl Machine {
         let stop='run: loop {
             if total>=end || steps==0 {break Stop::Budget;}
             self.update();
+            if self.now>=self.horizon {break Stop::Budget;}
             if self.state.contains(&CoreState::Run) { for s in self.state.iter_mut() { if *s==CoreState::Wfe {*s=CoreState::Run;} } }
             let runnable=(0..self.cpus.len()).filter(|&k|self.state[k]==CoreState::Run && self.breakpoints.may_run(k)).count();
             if runnable==0 {
                 let poll=self.soc.net.as_ref().is_some_and(|n|n.nat.is_some()) || !self.soc.gmac.rx_queue.is_empty();
-                let mut until=self.next_deadline().unwrap_or(self.now+10_000_000);
+                let mut until=self.next_deadline().unwrap_or(self.now+10_000_000).min(self.horizon);
                 if poll {until=until.min(self.soc.next_net_poll);}
                 break Stop::Idle(until.max(self.now));
             }
             let round_start=self.now;
             self.round_end=if runnable==1 {u64::MAX} else {round_start+quantum()};
+            self.round_end=self.round_end.min(self.horizon);
             let (last, n) = (self.breakpoints.last_turn(self.cur), self.cpus.len());
             let watching = !self.cpus[0].watch.is_empty();
             for i in 0..n {

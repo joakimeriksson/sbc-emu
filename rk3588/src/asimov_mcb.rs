@@ -32,6 +32,9 @@ pub const BUSES: [Bus; 6] = [
     Bus { name: "can_right_arm", spi: 2, cs: 1, cs_gpio: (0, 18), int_gpio: (4, 6), bitrate: 1_000_000 },
 ];
 
+/// The buses' names, in `BUSES` order.
+pub const BUS_NAMES: [&str; 6] = ["can_waist_neck", "can_left_leg", "can_bms", "can_right_leg", "can_left_arm", "can_right_arm"];
+
 /// The CAN controllers' oscillator.
 pub const CAN_CLOCK_HZ: u32 = 40_000_000;
 
@@ -73,12 +76,17 @@ impl crate::Soc {
         taken
     }
 
-    /// The frames the controllers put on their buses since the last call: (bus, frame).
-    pub fn take_can_sent(&mut self) -> Vec<(usize, CanFrame)> {
+    /// The frames the controllers put on their buses since the last call: (bus, when (ns),
+    /// frame), in time order.
+    pub fn take_can_sent(&mut self) -> Vec<(usize, u64, CanFrame)> {
         let mut out = Vec::new();
         for bus in 0..BUSES.len() {
-            if let Some(c) = self.can_chip(bus) { out.extend(c.sent.drain(..).map(|f| (bus, f))) }
+            if let Some(c) = self.can_chip(bus) {
+                let at: Vec<u64> = c.sent_at.drain(..).collect();
+                out.extend(c.sent.drain(..).zip(at).map(|(f, t)| (bus, t, f)));
+            }
         }
+        out.sort_by_key(|&(bus, t, _)| (t, bus));
         out
     }
 
