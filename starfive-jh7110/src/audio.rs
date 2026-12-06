@@ -188,8 +188,9 @@ pub const I2S_SIZE: u64 = 0x1000;
 const I2S_TXDMA: u64 = 0x1c8;
 
 /// The JH7110's I2STX_4CH0 (`snps,designware-i2s`), the HDMI audio path in StarFive's 5.15
-/// kernel: the DesignWare I2S transmitter's registers and its TX DMA port; what it
-/// sends goes to the capture.
+/// and 6.6 kernels: the DesignWare I2S transmitter's registers and its TX DMA port; what it
+/// sends goes to the capture. The 6.6 kernel's DAI formats come from COMP_PARAM_1's word
+/// size, which must name one the Inno HDMI takes (S16_LE or S32_LE).
 pub struct I2s {
     regs: Vec<u32>,
     pub capture: Capture,
@@ -466,8 +467,13 @@ mod tests {
     fn the_i2s_parameters_name_a_format_the_hdmi_takes() {
         let comp1 = I2s::default().read(0x1f4);
         assert_ne!(comp1 & 1 << 5, 0, "TX enabled");
-        let word = (comp1 >> 16) & 7;
-        assert!(word == 1 || word == 4, "TX_WORDSIZE_0 {word}");
+        // the driver's formats[] by TX_WORDSIZE_0: 12, 16, 20, 24, 32 bits; 5..7 none
+        const S16: u32 = 1 << 2;
+        const S24: u32 = 1 << 6;
+        const S32: u32 = 1 << 10;
+        let formats = [S16, S16, S24, S24, S32, 0, 0, 0][((comp1 >> 16) & 7) as usize];
+        assert_eq!(formats, S32, "32-bit words, as the capture takes them");
+        assert_ne!(formats & (S16 | S32), 0, "a format the Inno HDMI's DAI takes");
         assert_eq!((comp1 >> 9) & 3, 1, "TX channels: 2 pairs");
     }
 

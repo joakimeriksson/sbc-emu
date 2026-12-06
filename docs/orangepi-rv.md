@@ -167,7 +167,7 @@ The whole board in one run, on Xunlong's kernel (`scripts/orangepi-rv-board.txt`
 - **`audio.rs`:**
   - The DesignWare AXI DMA controller: four channels with linked-list blocks. A block marked LLI_LAST stops the channel with DMA_TRF; the next block comes from CH_LLP. Memory-to-memory transfers complete at once.
   - The PWM DAC: transfers to it are paced by its sample rate, computed from the SYSCRG dividers and CNT_N.
-  - I2STX_4CH0, the DesignWare I2S that feeds the Inno HDMI: paced by MCLK over its dividers and the word length.
+  - I2STX_4CH0, the DesignWare I2S that feeds the Inno HDMI: paced by MCLK over its dividers and the word length. Its COMP_PARAM_1 word size (32-bit, index 4) decides the formats Linux's DesignWare driver offers; StarFive's 6.6 kernel uses them for its HDMI sound card ([visionfive2.md](visionfive2.md)).
 - **`crypto.rs`:** the security engine's PKA, a Montgomery engine running the vendor driver's RSA sequence. The AES and SHA engines are not modelled.
 - **`powervr/`: the GPU**, a PowerVR BXE-4-32 (BVNC 36.50.54.182).
   - Linux's `powervr` driver does not program the GPU's pipelines. It hands work to firmware on a MIPS microcontroller inside the GPU, through command rings in memory.

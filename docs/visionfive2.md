@@ -82,8 +82,9 @@ With this image:
 
 ## GPU with the open stack
 
-The VisionFive 2 runs the Orange Pi RV's GPU tests unchanged (`scripts/orangepi-rv-gpu.sh`
-builds the kernel and the Debian userspace): mainline's `powervr` driver boots the firmware
+The VisionFive 2 runs the Orange Pi RV's GPU tests unchanged. `scripts/visionfive2-fixture.sh`
+(which also makes the Orange Pi RV's fixture) gives the board's firmware and device tree, then
+`scripts/orangepi-rv-gpu.sh` builds the GPU kernel and the Debian userspace: mainline's `powervr` driver boots the firmware
 the emulator plays, Mesa finds `PowerVR B-Series BXE-4-32 MC1`, a Vulkan compute dispatch and
 an offscreen triangle come back right, and `vkcube --wsi display` shows the textured cube on
 HDMI ([orangepi-rv.md](orangepi-rv.md), GPU).
@@ -120,8 +121,9 @@ sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $G/Image \
   tried yet. StarFive's Debian boots (above).
 - eMMC: the socket is always empty.
 - USB device mode on the USB-C port: no device controller model (the registers read back).
-- The PowerVR GPU, audio and the SPI flash boot (`--spi-flash`): the same code as on the
-  Orange Pi RV, not tested with this board's device tree.
+- Audio and the GPU on mainline with this board's device tree: not tested (they are tested
+  under StarFive's Debian and with the Orange Pi RV's GPU kernel, above). The SPI flash boot
+  (`--spi-flash`): the same code as on the Orange Pi RV, not tested on this board.
 - Not on the browser page.
 - Compared with a real 8 GB v1.3B running StarFive's Debian (its kernel log, memory map and
   device tree): the product ID in its device tree has this EEPROM's format, with `D008` for its
