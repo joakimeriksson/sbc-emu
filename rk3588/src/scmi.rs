@@ -18,7 +18,13 @@ const PROTO_RESET: u8 = 0x16;
 const SUCCESS: i32 = 0;
 const NOT_SUPPORTED: i32 = -1;
 const INVALID_PARAMETERS: i32 = -2;
+/// A clock rate outside what CLOCK_DESCRIBE_RATES reported (SCMI 3.0, 4.6.2.9).
+const OUT_OF_RANGE: i32 = -3;
 const NOT_FOUND: i32 = -4;
+/// Every clock's rate range, as CLOCK_DESCRIBE_RATES reports it: [1 kHz, 3 GHz] in steps of
+/// 1 Hz (Linux asks for exact rates; the big cores' top OPP is 2.4 GHz).
+const RATE_MIN: u32 = 1000;
+const RATE_MAX: u32 = 3_000_000_000;
 
 /// A clock: its name (unique in Linux's clock tree), rate (Hz) and whether it is on.
 pub struct Clock {
@@ -161,15 +167,19 @@ impl Scmi {
                 None => (NOT_FOUND, Vec::new()),
             },
             (PROTO_CLOCK, 4) => match self.clocks.get(arg(0) as usize) {
-                // a range [1 kHz, 3 GHz] in steps of 1 Hz: Linux asks for exact rates (the big
-                // cores' top OPP is 2.4 GHz)
-                Some(_) => (SUCCESS, words(&[3 | 1 << 12, 1000, 0, 3_000_000_000, 0, 1, 0])),
+                Some(_) => (SUCCESS, words(&[3 | 1 << 12, RATE_MIN, 0, RATE_MAX, 0, 1, 0])),
                 None => (NOT_FOUND, Vec::new()),
             },
             (PROTO_CLOCK, 5) => match self.clocks.get_mut(arg(1) as usize) {
                 Some(c) => {
-                    c.rate = u64::from(arg(2)) | u64::from(arg(3)) << 32;
-                    (SUCCESS, Vec::new())
+                    let rate = u64::from(arg(2)) | u64::from(arg(3)) << 32;
+                    // a rate outside the range reported is refused, the clock keeps its rate
+                    if (u64::from(RATE_MIN)..=u64::from(RATE_MAX)).contains(&rate) {
+                        c.rate = rate;
+                        (SUCCESS, Vec::new())
+                    } else {
+                        (OUT_OF_RANGE, Vec::new())
+                    }
                 }
                 None => (NOT_FOUND, Vec::new()),
             },
@@ -262,6 +272,12 @@ mod tests {
         assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 4, &[2, 0]).1[0], 3 | 1 << 12);
         assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 5, &[0, clk::DCLK_VP0, 148_500_000, 0]).0, 0);
         assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 6, &[clk::DCLK_VP0]).1, vec![148_500_000, 0]);
+        // outside the reported range: refused, the rate stays (0, past 3 GHz, past 32 bits)
+        for (lo, hi) in [(0, 0), (RATE_MAX + 1, 0), (148_500_000, 1)] {
+            assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 5, &[0, clk::CPUB01, lo, hi]).0, OUT_OF_RANGE);
+        }
+        assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 6, &[clk::CPUB01]).1, vec![2_400_000_000, 0]);
+        assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 5, &[0, clk::CPUB01, RATE_MAX, 0]).0, SUCCESS);
         assert_eq!(call(&mut s, &mut ram, PROTO_RESET, 4, &[rst::HDPTX_CMN, 2, 0]).0, 0);
         assert!(s.resets[rst::HDPTX_CMN as usize]);
         assert_eq!(call(&mut s, &mut ram, PROTO_CLOCK, 0x0c, &[]).0, NOT_SUPPORTED);
