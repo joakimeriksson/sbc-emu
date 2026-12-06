@@ -234,6 +234,8 @@ pub struct Firmware {
     /// desktop that takes the GPU through it would draw nothing; unserved, the driver gives up
     /// at boot and the desktop draws in software, as without this support.
     pub serve_ddk: bool,
+    /// the "not served" message was printed
+    told_unserved: bool,
     /// physical address of the boot data (`struct rogue_mipsfw_boot_data`, RGXMIPSFW_BOOT_DATA)
     boot_data: u64,
     /// the MIPS page table's geometry, from the boot data: log2 of its page size, its pages
@@ -334,14 +336,17 @@ impl Firmware {
             }
             return;
         }
-        self.ddk = ddk && (!mainline || heap == DDK_HEAP_SIZE);
-        if self.ddk && !self.serve_ddk {
-            if self.boots == 0 {
+        let ddk = ddk && (!mainline || heap == DDK_HEAP_SIZE);
+        // a firmware that has served DDK 1.19 keeps serving it (restored from a snapshot taken
+        // with SBC_GPU_DDK=1 into a run without it, its driver is already up)
+        if ddk && !self.serve_ddk && !(self.ddk && self.boots > 0) {
+            if !self.told_unserved {
                 eprintln!("[gpu fw] Imagination's DDK 1.19 driver: not served (its GPU jobs are not run yet; SBC_GPU_DDK=1 serves it)");
+                self.told_unserved = true;
             }
-            self.ddk = false;
             return;
         }
+        self.ddk = ddk;
         let osinit = self.config + CONFIG_GRANULE;
         let iface = self.iface();
         self.kccb_ctl = self.rd(ram, osinit + OSINIT_KCCB_CTL);
@@ -791,8 +796,22 @@ mod tests {
         let (_, mut ram) = ddk_setup();
         let mut fw = Firmware::default();
         fw.boot(&mut ram, 0x1000);
-        assert!(!fw.running && !fw.ddk);
+        assert!(!fw.running && !fw.ddk && fw.told_unserved);
         assert_eq!(fw.rd(&ram, 0xc1ff_0000 + DDK119.sysinit_firmware_started), 0);
+    }
+
+    #[test]
+    fn a_firmware_that_served_ddk_keeps_serving_it() {
+        // restored from a snapshot taken with SBC_GPU_DDK=1, in a run without it: the driver
+        // powers the GPU off and on again
+        let (mut fw, mut ram) = ddk_setup();
+        fw.boot(&mut ram, 0x1000);
+        fw.serve_ddk = false;
+        fw.running = false;
+        put_pa(&mut ram, 0x22000 + DDK119.sysinit_firmware_started as u64, 0);
+        fw.boot(&mut ram, 0x1000);
+        assert!(fw.running && fw.ddk && fw.boots == 2);
+        assert_eq!(fw.rd(&ram, 0xc1ff_0000 + DDK119.sysinit_firmware_started), 1);
     }
 
     #[test]
@@ -997,4 +1016,4 @@ mod tests {
 emu_core::snap_struct!(Firmware {
     running, ddk, boot_data, pt_log2_page_size, pt_pages, config, kccb_ctl, kccb, kccb_rtn, osdata, sysdata, irq, boots, commands, jobs,
     invocations, gpu_faults, unrun_jobs, gfx,
-} skip { trace, trace_jobs, serve_ddk });
+} skip { trace, trace_jobs, serve_ddk, told_unserved });

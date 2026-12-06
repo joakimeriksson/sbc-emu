@@ -83,7 +83,7 @@ With this image:
   management cycling the GPU. GPU jobs are not run under this driver yet: their fences and
   updates are served, the geometry, fragment, transfer and compute commands are skipped, so
   what GDM's GNOME Shell (which then takes the GPU) draws through it is not rendered: HDMI
-  stays black.
+  stays black. A snapshot taken with it keeps serving the driver when restored without it.
 - **Audio:** both sound cards. `speaker-test` plays a 440 Hz sine through the PWM DAC
   (`plughw:0,0`) and through HDMI (`plughw:1,0`, I2STX_4CH0 into the Inno HDMI); `--audio-out`
   captures either.

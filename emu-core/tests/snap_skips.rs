@@ -31,7 +31,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("rk3588", "Spi", "now_ns"),                            // virtual time, set by the machine before each access
     ("rk3588", "Tiler", "bytes primitives"),                // totals of its frames, counted again by `after`
     ("rk3588", "Xhci", "trace"),                            // debugging output
-    ("powervr", "Firmware", "trace trace_jobs serve_ddk"), // debugging output; SBC_GPU_DDK, read at start
+    ("powervr", "Firmware", "trace trace_jobs serve_ddk told_unserved"), // debugging output; SBC_GPU_DDK, read at start, and its one message
     ("powervr", "Gpu", "trace"),                            // debugging output
     ("riscv64", "Hart", "chain_until fetch_off fetch_page id jit_bus jit_fence_seen jit_gen jit_jc jit_lr jit_step jit_tmp jit_ut tlb watch"), // the machine's set-up, caches (dropped), what lives during compiled code, the debugger's
     ("starfive-jh7110", "At24c04", "half"),                 // which half of the EEPROM the address serves: the board's
