@@ -65,7 +65,8 @@ fn a_snapshot_needs_the_same_cores_and_board() {
     assert!(Machine::new(256 << 20, 2).unwrap().restore(&other).is_err());
 }
 
-/// Linux, saved at points all through its boot (the RP1's drivers probe, USB devices enumerate)
+/// Linux, saved at points all through its boot (the RP1's drivers probe, USB devices and the
+/// USB stick enumerate)
 /// and at the shell, interpreted (compiled code
 /// is not in a snapshot, and the JIT's blocks end interrupt checks elsewhere). Needs the guest of
 /// `scripts/pi5-fixture.sh` (`CACHE`, default `cache/`); skipped without it.
@@ -76,8 +77,14 @@ fn linux_boot() {
         eprintln!("no guest in {dir}: skipped");
         return;
     };
-    // with the Ethernet port on the (local) virtual network, as `--net local`
-    let make = || { let mut m = Machine::new(512 << 20, 4).unwrap(); m.connect_network(false, false); m };
+    // with the Ethernet port on the (local) virtual network, as `--net local`, and a USB stick
+    // (`--usb-drive`: usb-storage reads its partition table as it enumerates)
+    let make = || {
+        let mut m = Machine::new(512 << 20, 4).unwrap();
+        m.connect_network(false, false);
+        m.attach_usb_drive(Box::new(emu_core::disk::MemDisk::new(2048)));
+        m
+    };
     let mut m = make();
     bcm2712::boot::boot_linux(&mut m, &kernel, Some(&initrd), bcm2712::boot::DEFAULT_CMDLINE).unwrap();
     // every 100 M instructions, through the boot (about 1.6 G) and some time at the shell

@@ -351,6 +351,15 @@ impl Machine {
         u.attach(emu_core::usb::DevId::Camera);
     }
 
+    /// Plug a USB stick (bulk-only mass storage, a SCSI disk) backed by `disk` into the first USB
+    /// host's second USB 2.0 port: Linux's `usb-storage` makes it `/dev/sda`. Before the guest
+    /// starts.
+    pub fn attach_usb_drive(&mut self, disk: Box<dyn emu_core::disk::Disk + Send>) {
+        let u = &mut self.soc.pcie.rp1.usb[0];
+        u.devs.storage = Some(emu_core::usb::Storage::new(disk));
+        u.attach_at(1, emu_core::usb::DevId::Storage);
+    }
+
     /// The HAT's button pressed or released (false: no HAT).
     pub fn press_button(&mut self, down: bool) -> bool {
         if self.soc.hat.is_none() { return false; }
@@ -667,6 +676,24 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--usb-drive`: the stick goes into the first USB host's second USB 2.0 port, next to the
+    /// keyboard (or the camera that replaces it); the second host keeps its own device.
+    #[test]
+    fn a_usb_drive_plugs_in_next_to_the_keyboard() {
+        use emu_core::usb::DevId;
+        let mut m = Machine::new(256 << 20, 1).unwrap();
+        m.attach_usb_drive(Box::new(emu_core::disk::MemDisk::new(64)));
+        let usb = &m.soc.pcie.rp1.usb;
+        assert_eq!(usb[0].xhci.attached(), vec![DevId::Keyboard, DevId::Storage]);
+        assert_eq!(usb[1].xhci.attached(), vec![DevId::Tablet]);
+        assert_eq!(usb[0].devs.storage.as_ref().map(|s| s.disk.sectors()), Some(64));
+        m.wire_asimov_head();
+        m.attach_camera(emu_core::usb::Camera::new());
+        let usb = &m.soc.pcie.rp1.usb;
+        assert_eq!(usb[0].xhci.attached(), vec![DevId::Camera, DevId::Storage]);
+        assert_eq!(usb[1].xhci.attached(), vec![DevId::Audio]);
+    }
 
     #[test]
     fn the_cores_are_a76s_with_a_memory_mapped_gic() {

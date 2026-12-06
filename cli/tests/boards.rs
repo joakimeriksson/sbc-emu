@@ -114,6 +114,10 @@ fn pi5_refuses_the_devices_it_does_not_have_before_opening_images() {
     assert!(String::from_utf8(output.stderr).unwrap().contains("nat, local or none"));
     let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--net", "local", "--hostfwd", "tcp::2222-:22"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
+    // --usb-drive: the image is opened before the kernel is read
+    let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--usb-drive", "/nonexistent/sbc-board-test-stick.img"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("[pi5] /nonexistent/sbc-board-test-stick.img"));
 }
 
 #[test]

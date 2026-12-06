@@ -135,5 +135,6 @@ events), `cli/src/wav.rs` (stereo files), `cli/tests/boards.rs` (the board's opt
   GTA2718B microphones) is what `--audio-in` and `--audio-out` stand for.
 - The camera's real interface (open question 7). If it is CSI-2, it needs the RP1's MIPI
   receiver and the ISP: out of scope.
-- The RP1's I2C, SPI and PWM (still from 8b), Wi-Fi (8c), and the SD card, so Menlo's own
-  image could boot.
+- The RP1's I2C, SPI and PWM (still from 8b), Wi-Fi (8c), and the SD card. A Pi 5 OS image
+  boots from `--usb-drive` meanwhile (the `pi5` board's option, here too; see
+  [raspberry-pi-5.md](raspberry-pi-5.md), "A Raspberry Pi OS image on the USB stick").
