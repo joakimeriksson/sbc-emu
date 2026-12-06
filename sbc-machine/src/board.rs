@@ -4,6 +4,7 @@ pub enum Board {
     #[default]
     Pi4,
     Pi3,
+    Pi5,
     OrangePi5,
     RadxaCm5,
     AsimovMcb,
@@ -17,13 +18,14 @@ pub enum Board {
 }
 
 impl Board {
-    pub const ALL: [Self; 12] =
-        [Self::Pi4, Self::Pi3, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
+    pub const ALL: [Self; 13] =
+        [Self::Pi4, Self::Pi3, Self::Pi5, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Pi4 => "pi4b",
             Self::Pi3 => "pi3b",
+            Self::Pi5 => "pi5",
             Self::OrangePi5 => "orangepi5",
             Self::RadxaCm5 => "radxa-cm5",
             Self::AsimovMcb => "asimov-mcb",
@@ -41,6 +43,7 @@ impl Board {
         match self {
             Self::Pi4 => "Raspberry Pi 4 Model B / BCM2711 (4x Cortex-A72): Raspberry Pi OS and Ubuntu from SD; HDMI, USB, Ethernet, Wi-Fi, audio, V3D GPU",
             Self::Pi3 => "experimental: Raspberry Pi 3 Model B+ / BCM2837 (4x Cortex-A53): Raspberry Pi OS from SD, or a kernel and initramfs; serial console (--model 3b+|3b|3a+|zero2w)",
+            Self::Pi5 => "experimental: Raspberry Pi 5 Model B / BCM2712 (4x Cortex-A76) without the RP1: a kernel and initramfs; the debug UART",
             Self::OrangePi5 => "experimental: Orange Pi 5 / RK3588S (4x A76 + 4x A55): Armbian from SD, or a kernel and initramfs; HDMI, USB, NVMe, audio, Mali-G610 GPU",
             Self::RadxaCm5 => "experimental: Radxa CM5 / RK3588S2 (4x A76 + 4x A55) as a compute module: a kernel and initramfs; serial console, Ethernet",
             Self::AsimovMcb => "experimental: the Asimov 1 humanoid's motion control board: a Radxa CM5 with six MCP2518FD CAN controllers on SPI; a kernel and initramfs",
@@ -55,7 +58,7 @@ impl Board {
     }
 
     pub fn require_implemented(self) -> Result<(), String> {
-        if matches!(self, Self::Pi4 | Self::Pi3 | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
+        if matches!(self, Self::Pi4 | Self::Pi3 | Self::Pi5 | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
             Ok(())
         } else {
             Err(format!(

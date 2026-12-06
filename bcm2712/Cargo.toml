@@ -1,0 +1,12 @@
+[package]
+name = "bcm2712"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emu-core = { path = "../emu-core" }
+arm-a64 = { path = "../arm-a64" }
+# the GIC-400 and the RNG200, shared with the Raspberry Pi 4
+bcm2711 = { path = "../bcm2711" }
+peripherals = { path = "../peripherals" }

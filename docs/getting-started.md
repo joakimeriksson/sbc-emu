@@ -32,6 +32,7 @@ and a shell in an initramfs, from pinned, checksummed Alpine, Debian and Raspber
 | Board | Command | Fetched once | To a shell |
 |---|---|---|---|
 | Raspberry Pi 4 | `scripts/quickstart.sh pi4b` | 11 MB | 2 s |
+| Raspberry Pi 5 | `scripts/quickstart.sh pi5` | 15 MB | 2 s |
 | Orange Pi 5 | `scripts/quickstart.sh orangepi5` | 97 MB | 3 s |
 | Radxa CM5 | `scripts/quickstart.sh radxa-cm5` | 97 MB | 1 s |
 | Orange Pi One | `scripts/quickstart.sh orangepi-one` | 57 MB | 7 s |

@@ -18,7 +18,7 @@ fn lists_support_honestly_and_rejects_before_opening_images() {
     assert!(listing
         .lines()
         .any(|l| l.starts_with("orangepi-one") && l.contains("experimental")));
-    for board in ["pi4b", "pi3b", "orangepi5", "radxa-cm5", "asimov-mcb", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
+    for board in ["pi4b", "pi3b", "pi5", "orangepi5", "radxa-cm5", "asimov-mcb", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
         assert!(listing.lines().any(|l| l.split_whitespace().next() == Some(board)), "{board} missing: {listing}");
     }
     for (board, error) in [
@@ -93,6 +93,22 @@ fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
     }
     let output = run(&["run", "--board", "radxa-cm5"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
+}
+
+#[test]
+fn pi5_refuses_the_devices_it_does_not_have_before_opening_images() {
+    for extra in [["--sd", "/nonexistent/sbc-board-test-image"], ["--net", "nat"], ["--threads", "multi"]] {
+        let mut args = vec!["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel"];
+        args.extend(extra);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("[pi5] unsupported option"), "{stderr}");
+    }
+    let output = run(&["run", "--board", "pi5"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
+    let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--smp", "5"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("--smp takes 1..4"));
 }
 
 #[test]

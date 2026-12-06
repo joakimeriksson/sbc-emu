@@ -14,6 +14,8 @@ pub use emu_core::Stop;
 pub enum Machine<'a> {
     Pi4(&'a mut bcm2711::Machine),
     Pi3(&'a mut bcm2837::Machine),
+    /// the Raspberry Pi 5 (BCM2712) without its RP1
+    Pi5(&'a mut bcm2712::Machine),
     /// an RK3588S machine: the Orange Pi 5 or the Radxa CM5 (`rk3588::BoardModel`)
     OrangePi5(&'a mut rk3588::Machine),
     OrangePiOne(&'a mut allwinner_h3::Machine),
@@ -63,6 +65,7 @@ impl Machine<'_> {
         match self {
             Self::Pi4(m) => m.run(budget),
             Self::Pi3(m) => m.run(budget),
+            Self::Pi5(m) => m.run(budget),
             Self::OrangePi5(m) => m.run(budget),
             Self::OrangePiOne(m) => m.run(budget),
             Self::TinkerBoard(m) => m.run(budget),
@@ -79,6 +82,7 @@ impl Machine<'_> {
         match self {
             Self::Pi4(m) => m.idle_until(time_ns),
             Self::Pi3(m) => m.idle_until(time_ns),
+            Self::Pi5(m) => m.idle_until(time_ns),
             Self::OrangePi5(m) => m.idle_until(time_ns),
             Self::OrangePiOne(m) => m.idle_until(time_ns),
             Self::TinkerBoard(m) => m.idle_until(time_ns),
@@ -96,6 +100,7 @@ impl Machine<'_> {
         match self {
             Self::OrangePi5(m) => m.serial_input(byte),
             Self::Pi3(m) => m.serial_input(byte),
+            Self::Pi5(m) => m.serial_input(byte),
             Self::OrangePiOne(m) => m.serial_input(byte),
             Self::TinkerBoard(m) => m.serial_input(byte),
             Self::OrangePiRv(m) => m.serial_input(byte),
@@ -126,6 +131,7 @@ impl Machine<'_> {
         match self {
             Self::Pi4(m) => &m.soc.uart.out,
             Self::Pi3(m) => m.serial_output(),
+            Self::Pi5(m) => m.serial_output(),
             Self::OrangePi5(m) => &m.soc.uart.out,
             Self::OrangePiOne(m) => m.serial_output(),
             Self::TinkerBoard(m) => m.serial_output(),
@@ -140,6 +146,7 @@ impl Machine<'_> {
         match self {
             Self::Pi4(m) => std::mem::take(&mut m.soc.uart.out),
             Self::Pi3(m) => m.take_serial_output(),
+            Self::Pi5(m) => m.take_serial_output(),
             Self::OrangePi5(m) => std::mem::take(&mut m.soc.uart.out),
             Self::OrangePiOne(m) => m.take_serial_output(),
             Self::TinkerBoard(m) => m.take_serial_output(),

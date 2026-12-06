@@ -51,6 +51,11 @@ pub fn pi3_initramfs(busybox: &[u8]) -> Vec<u8> {
     initramfs(busybox, &INIT.replace("ttyAMA0", "ttyS0"), "pi3# ")
 }
 
+/// The Pi 5's console is its debug UART (uart10, ttyAMA10).
+pub fn pi5_initramfs(busybox: &[u8]) -> Vec<u8> {
+    initramfs(busybox, &INIT.replace("ttyAMA0", "ttyAMA10"), "pi5# ")
+}
+
 pub fn orangepi_initramfs(busybox: &[u8]) -> Vec<u8> {
     initramfs(busybox, &INIT.replace("ttyAMA0", "ttyS2"), "orangepi5# ")
 }

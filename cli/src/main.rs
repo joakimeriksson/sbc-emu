@@ -18,6 +18,7 @@ mod vnc_des;
 mod wav;
 mod pi4;
 mod pi3;
+mod pi5;
 mod terminal;
 mod orangepi;
 mod a32_jit;
@@ -159,7 +160,7 @@ fn main() -> ExitCode {
             let board = match Board::from_args(&args) { Ok(b) => b, Err(e) => {eprintln!("{e}");return ExitCode::from(2);} };
             if let Err(e) = board.require_implemented() { eprintln!("{e}"); return ExitCode::from(2); }
             let busybox = match std::fs::read(bb) { Ok(b) => b, Err(e) => { eprintln!("{bb}: {e}"); return ExitCode::FAILURE } };
-            let image = match board { Board::OrangePi5 => cpio::orangepi_initramfs(&busybox), Board::Pi3 => cpio::pi3_initramfs(&busybox), _ => cpio::busybox_initramfs(&busybox) };
+            let image = match board { Board::OrangePi5 => cpio::orangepi_initramfs(&busybox), Board::Pi3 => cpio::pi3_initramfs(&busybox), Board::Pi5 => cpio::pi5_initramfs(&busybox), _ => cpio::busybox_initramfs(&busybox) };
             std::fs::write(out, image).unwrap();
             ExitCode::SUCCESS
         }
@@ -226,5 +227,6 @@ fn run(args: &[String]) -> ExitCode {
         Board::JetsonNano => jetson_nano::run(args),
         Board::JetsonOrinNano => jetson_orin_nano::run(args),
         Board::Pi3 => pi3::run(args),
+        Board::Pi5 => pi5::run(args),
     }
 }

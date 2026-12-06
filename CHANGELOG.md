@@ -12,6 +12,13 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Raspberry Pi 5 Model B (`--board pi5`, experimental): the BCM2712 without its RP1, four
+  Cortex-A76 cores, the GIC-400, the generic timer, the debug UART (`uart10`, ttyAMA10) and the
+  RNG200. Raspberry Pi's own Pi 5 kernel (`kernel_2712.img`) boots to a shell from an initramfs
+  (`scripts/pi5-fixture.sh`, `scripts/quickstart.sh pi5`), with a reduced device tree checked
+  against the stock `bcm2712-rpi-5-b.dtb` (docs/raspberry-pi-5.md).
+- `arm-a64`: the 16 KiB translation granule (TGran16 in ID_AA64MMFR0_EL1), which the Pi 5's
+  kernel is built with.
 - StarFive VisionFive 2 v1.3B (`--board visionfive2`): the JH7110 machine of the Orange Pi RV,
   wired as this board. The board EEPROM's product ID (`VF7110B1-…`) makes U-Boot SPL pick the
   v1.3B device tree; a PHY on each of the two GMACs (the second with no cable); the eMMC socket
