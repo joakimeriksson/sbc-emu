@@ -1,4 +1,10 @@
-# Lock-step co-simulation (`--cosim`)
+# Lock-step co-simulation, the first protocol (`--cosim`)
+
+> Superseded by [`--lockstep`](lockstep.md), where a kernel steps the board as a node of csim's
+> external-node protocol v1 (the Agent Simulation Protocol's "A2 contract"). `--cosim`,
+> `--can-record` and `--can-replay` stay only until asimov-twin's bridge, the one co-simulator
+> built against them, has moved to the kernel (its `bridge/v1node.py` already runs there); new
+> work uses `--lockstep`. They cannot be combined with it.
 
 `--cosim HOST:PORT` runs a board in lock-step with a co-simulator (a physics model, a bus
 simulator): the co-simulator is the clock master, and the board's virtual time only moves on when
