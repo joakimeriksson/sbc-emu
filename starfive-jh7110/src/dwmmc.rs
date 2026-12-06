@@ -81,9 +81,13 @@ const DES0_CH: u32 = 1 << 4;
 const DES0_ER: u32 = 1 << 5;
 const DES0_OWN: u32 = 1 << 31;
 
-/// Largest transfer accepted (Linux's request limit is far below); larger byte counts are
-/// refused instead of sizing a host buffer from a guest register.
+/// Largest transfer accepted through the FIFO (PIO and SDIO; Linux's request limit is far
+/// below); larger byte counts are refused instead of sizing a host buffer from a guest
+/// register.
 const MAX_TRANSFER: usize = 16 << 20;
+/// Largest block transfer through the IDMAC: U-Boot reads up to 65535 blocks in one command
+/// (its `b_max`; StarFive's U-Boot loads an 18.7 MB initrd that way).
+const MAX_BLOCK_DMA: usize = 65535 * 512;
 /// VERID: 2.70a.
 const VERSION: u32 = 0x5342_270a;
 /// HCON: one SD/MMC slot, AHB, 32-bit host data, 32-bit addresses, internal DMA.
@@ -336,9 +340,10 @@ impl DwMmc {
         if self.trace {
             eprintln!("[dwmmc] CMD{index} data: {bytes} bytes, BLKSIZ {}, idmac {}, CTRL {:#x}, cmd {cmd:#x}", self.regs[BLKSIZ / 4], self.uses_idmac(), self.regs[CTRL / 4]);
         }
-        let ok = bytes <= MAX_TRANSFER
+        let max_blocks = if self.uses_idmac() { MAX_BLOCK_DMA } else { MAX_TRANSFER };
+        let ok = bytes <= max_blocks
             && match reply.data {
-                Data::Bytes(mut data) if !write => {
+                Data::Bytes(mut data) if !write && bytes <= MAX_TRANSFER => {
                     data.resize(bytes, 0);
                     self.to_host(&data, ram)
                 }
@@ -543,7 +548,10 @@ impl DwMmc {
     fn walk(&mut self, mut bytes: usize, ram: &mut DmaMem, mut chunk: impl FnMut(&mut DmaMem, u64, usize) -> bool) -> bool {
         let base = self.regs[DBADDR / 4] as u64;
         let mut desc = base;
-        for _ in 0..4096 {
+        // Every descriptor with a buffer brings `bytes` closer to 0; a run of descriptors
+        // without one (a ring of empty descriptors) ends the walk.
+        let mut empty = 0;
+        loop {
             if bytes == 0 {
                 self.regs[TCBCNT / 4] = self.regs[BYTCNT / 4];
                 return true;
@@ -562,6 +570,7 @@ impl DwMmc {
             if des0 & DES0_CH == 0 {
                 buffers.push((des3 as u64, ((des1 >> 13) & 0x1fff) as usize));
             }
+            let before = bytes;
             for (address, size) in buffers {
                 let n = size.min(bytes);
                 if n > 0 {
@@ -573,6 +582,10 @@ impl DwMmc {
                     }
                     bytes -= n;
                 }
+            }
+            empty = if bytes == before { empty + 1 } else { 0 };
+            if empty > 4096 {
+                return false;
             }
             let _ = ram.write32(desc, des0 & !DES0_OWN);
             self.regs[DSCADDR / 4] = desc as u32;
@@ -590,7 +603,6 @@ impl DwMmc {
                 desc + 16
             };
         }
-        false
     }
 }
 
@@ -691,6 +703,58 @@ mod tests {
         let mut out = [0u8; 512];
         card.read_blocks(11, &mut out);
         assert_eq!(&out[..4], b"WRIT");
+    }
+
+    /// StarFive's U-Boot reads an 18.7 MB initrd with one CMD18: 36536 blocks through 4567
+    /// chained descriptors of 4 KiB (more than the 16 MiB and 4096 descriptors once accepted).
+    /// Small buffers (256 bytes: 73072 descriptors) work as well as large ones.
+    #[test]
+    fn a_u_boot_sized_read_through_4567_descriptors() {
+        const BLOCKS: usize = 36536;
+        for chunk in [4096usize, 256] {
+            let mut mmc = DwMmc::new(0x1602_0000, 75, 32);
+            // (a card's capacity is a whole number of its size units: 20 MiB)
+            let mut disk = MemDisk::new(40960);
+            let last = (BLOCKS - 1) * 512;
+            disk.0[last..last + 4].copy_from_slice(b"LAST");
+            mmc.insert(Some(Box::new(disk)));
+            let n = (BLOCKS * 512).div_ceil(chunk);
+            let (descs, data) = (0x10_0000u64, 0x10_0000 + n as u64 * 16);
+            let mut ram = FlatRam::new(RAM, data as usize + BLOCKS * 512);
+            mmc.write(INTMASK as u64, 0xffff, &mut ram);
+            mmc.write(CTRL as u64, CTRL_USE_IDMAC, &mut ram);
+            mmc.write(BMOD as u64, BMOD_ENABLE, &mut ram);
+            init_sd(&mut mmc, &mut ram);
+            for i in 0..n {
+                let d = descs + i as u64 * 16;
+                ram.write32(d, DES0_OWN | DES0_CH | if i == n - 1 { DES0_LD } else { 0 }).unwrap();
+                ram.write32(d + 4, chunk as u32).unwrap();
+                ram.write32(d + 8, (data + (i * chunk) as u64) as u32).unwrap();
+                ram.write32(d + 12, (d + 16) as u32).unwrap();
+            }
+            mmc.write(DBADDR as u64, descs as u32, &mut ram);
+            mmc.write(BYTCNT as u64, (BLOCKS * 512) as u32, &mut ram);
+            mmc.write(RINTSTS as u64, u32::MAX, &mut ram);
+            issue(&mut mmc, &mut ram, 18 | CMD_DAT_EXP, 0);
+            assert_ne!(mmc.read(RINTSTS as u64) & INT_DATA_OVER, 0, "{chunk}-byte descriptors: the read completes");
+            assert_eq!(&ram.mem[data as usize + last..data as usize + last + 4], b"LAST");
+            assert_eq!(ram.read32(descs + (n as u64 - 1) * 16).unwrap() & DES0_OWN, 0);
+        }
+    }
+
+    /// A ring of descriptors without buffers ends the walk instead of spinning.
+    #[test]
+    fn a_ring_of_empty_descriptors_ends_the_transfer() {
+        let (mut mmc, mut ram) = setup();
+        init_sd(&mut mmc, &mut ram);
+        ram.write32(0x100, DES0_OWN | DES0_ER).unwrap();
+        ram.write32(0x104, 0).unwrap();
+        mmc.write(DBADDR as u64, 0x100, &mut ram);
+        mmc.write(BYTCNT as u64, 512, &mut ram);
+        mmc.write(RINTSTS as u64, u32::MAX, &mut ram);
+        issue(&mut mmc, &mut ram, 17 | CMD_DAT_EXP, 0);
+        assert_eq!(mmc.read(RINTSTS as u64) & INT_DATA_OVER, 0);
+        assert_ne!(mmc.read(RINTSTS as u64) & INT_DRTO, 0);
     }
 
     #[test]
