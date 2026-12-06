@@ -28,6 +28,17 @@ in an earlier repository whose history was rewritten; it is summarised here with
   `gpio GPIOn 1|0|float`), its interrupts as MSI-X through MIP0. The stock tree's `pcie2`, MIP0
   and the RP1's modelled blocks stay on, the rest of the RP1 goes off. In both run modes; the Pi
   5's snapshot layout is now `pi5-machine-v2` (older snapshots do not load).
+- The Asimov 1 humanoid's head computer (`--board asimov-head`, experimental; replaces #148): the
+  Raspberry Pi 5 with the robot's HAT (button on GPIO4 with its pull-up, LED on GPIO17, buzzer on
+  GPIO27 with a tone detector; changes logged with virtual time and in `--events` as `gpio`
+  events; the script commands `button press|release` and `wait-gpio`) and the TI PCM2900C USB
+  audio codec on the RP1's second USB host (`--audio-in`, `--audio-out`), optionally a UVC webcam
+  (`--camera`). Raspberry Pi OS from the SD card or direct boot, one thread or a thread per core;
+  no snapshots (the sound card is not in their format). `emu_core::usb::Audio` takes a chip
+  (`AudioChip`): the dongle as before, or the PCM2900C's descriptors, controls and 22 streaming
+  settings (8- and 16-bit, mono and stereo). `scripts/pi5-head-fixture.sh` (Alpine with ALSA and
+  the stock kernel's `snd-usb-audio` and `uvcvideo` modules), `scripts/pi5-head.sh`,
+  `scripts/quickstart.sh asimov-head` (docs/asimov-head.md).
   `scripts/pi5-rp1.txt` (direct boot), `scripts/pi5-rp1-sd.txt` (Raspberry Pi OS from the card).
 - bcm2711: `Gic::pulse`, an MSI's edge on an SPI.
 - `peripherals::xhci`: snapshots.
