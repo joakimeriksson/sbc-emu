@@ -79,6 +79,13 @@ impl Gic {
     /// The interrupt IDs this distributor has.
     pub fn lines(&self) -> usize { self.nirq }
 
+    /// An edge on SPI `irq` from a message (an MSI written to an MSI controller such as the
+    /// BCM2712's MIP): it latches pending whatever the line's configured trigger, and the
+    /// line's level is left as it is.
+    pub fn pulse(&mut self, irq: usize) {
+        if (32..self.nirq).contains(&irq) { self.pending[irq] = true; self.mark(irq); }
+    }
+
     #[inline]
     fn mark(&self, i: usize) { let w = &self.hot[i / 64]; w.set(w.get() | (1 << (i % 64))); }
 
@@ -366,5 +373,44 @@ impl Gic {
         b.hot.set(u32::MAX);
         for w in &self.hot { w.set(u64::MAX); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emu_core::snap::W;
+
+    fn snapshot(g: &Gic) -> Vec<u8> { let mut w = W::default(); g.save_state(&mut w); w.0 }
+
+    /// An MSI on a 320-line distributor (the BCM2712's: MIP0's vector 6 is SPI 128 + 6): the
+    /// pulse latches the SPI pending once, it is delivered and acknowledged, and it does not
+    /// come back after the EOI (no level stays high). A pulse past the distributor's lines or
+    /// on a banked ID is ignored. The 256-line GIC's snapshot layout (the Pi 4's and Pi 3's)
+    /// is unchanged by the pulse.
+    #[test]
+    fn a_pulse_latches_one_edge() {
+        let mut g = Gic::with_lines(1, 320);
+        let irq = 32 + 128 + 6;
+        g.dist_write(0, 0, 1);
+        g.cpu_write(0, 0, 1);
+        g.cpu_write(0, 4, 0xff);
+        g.dist_write(0, 0x800 + irq as u64 / 4 * 4, 1 << (8 * (irq % 4)));
+        g.dist_write(0, 0x100 + irq as u64 / 32 * 4, 1 << (irq % 32));
+        assert!(!g.irq_out(0));
+        g.pulse(irq);
+        assert!(g.irq_out(0));
+        assert_eq!(g.cpu_read(0, 0xc) & 0x3ff, irq as u32);
+        g.cpu_write(0, 0x10, irq as u32);
+        assert!(!g.irq_out(0), "an edge: nothing pending after the EOI");
+        g.pulse(320);
+        g.pulse(20);
+        assert!(!g.irq_out(0));
+        let mut small = Gic::with_cpus(1);
+        let before = snapshot(&small);
+        small.pulse(100);
+        let after = snapshot(&small);
+        assert_eq!(before.len(), after.len(), "the 256-line layout");
+        assert!(after.windows(6).any(|w| w == b"gic-v2"));
     }
 }

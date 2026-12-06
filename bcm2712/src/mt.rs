@@ -14,8 +14,10 @@
 //! slice of wall time and parks them again before it returns, so everything outside `run` sees
 //! a stopped machine.
 //!
-//! This is the Pi 4's (`bcm2711/src/mt.rs`) without its network, USB and GPU, with the
-//! BCM2712's PSCI affinities (`machine::psci_call`).
+//! This is the Pi 4's (`bcm2711/src/mt.rs`) without its GPU, with the BCM2712's PSCI
+//! affinities (`machine::psci_call`). The RP1's devices (Ethernet to the virtual network, the
+//! USB hosts) are serviced by the I/O side every 0.5 ms of host time, as the Pi 4's are; their
+//! DMA reaches RAM while the cores run, as on the board.
 use crate::machine::{psci_call, timer_deadline as deadline, CoreState, Machine, Psci, Soc, Stop};
 use arm_a64::Cpu;
 use emu_core::{Bus, Core, Fault, Trap};
@@ -423,6 +425,8 @@ impl Machine {
             let now = sh.now();
             // SAFETY: lock held; the cores only reach the SoC under it
             let soc = unsafe { sh.soc() };
+            // the RP1's network frames and USB transfers, then the interrupt lines
+            soc.service(now);
             soc.device_lines(now);
             sh.publish(soc);
             if let Some(halt) = soc.pm.expired() { break if halt { Stop::PowerOff } else { Stop::Reset }; }

@@ -121,3 +121,22 @@ fn asimov_mcb_lock_step_options_are_checked_before_booting() {
     assert!(err(&["run", "--board", "asimov-mcb", "--kernel", kernel, "--cosim", "127.0.0.1:1", "--threads", "multi"]).contains("one thread"));
     assert!(err(&["run", "--board", "radxa-cm5", "--kernel", kernel, "--cosim", "127.0.0.1:1"]).contains("unsupported option '--cosim'"));
 }
+
+#[test]
+fn pi5_checks_the_rp1s_network_options_before_opening_images() {
+    let k = "/nonexistent/sbc-board-test-kernel";
+    // the RP1's Ethernet: --net as on the other boards, --hostfwd only with nat
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "bogus"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("nat, local or none") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "local", "--hostfwd", "tcp::2222-:22"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--hostfwd", "udp::2222-:22"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("expected tcp:"));
+    // still not offered: a GPU, a screen
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--gpu", "probe"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("unsupported option"));
+    // the options pass and the kernel is opened
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--net", "none"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("sbc-board-test-kernel"));
+}

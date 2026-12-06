@@ -21,6 +21,16 @@ in an earlier repository whose history was rewritten; it is summarised here with
   addresses; its always-on GPIO bank (SD card detect and power), pin controllers and thermal
   sensor; 2, 4 or 8 GiB (`--ram-mb`) with the matching revision code; `--threads multi`,
   snapshots, gdb. No PCIe/RP1, Wi-Fi or display yet (docs/raspberry-pi-5.md).
+- Raspberry Pi 5, step b: the PCIe root complex `pcie2`, MIP0 and the RP1 behind it
+  (`bcm2712/src/pcie.rs`, `bcm2712/src/rp1/`, the device models of #144): its Ethernet (Cadence
+  GEM, `macb`) on the virtual network (`--net nat|local|none`, `--hostfwd`), its two USB hosts
+  (DWC3 around the generic xHCI) with the keyboard and tablet, its 54 GPIO lines (the script's
+  `gpio GPIOn 1|0|float`), its interrupts as MSI-X through MIP0. The stock tree's `pcie2`, MIP0
+  and the RP1's modelled blocks stay on, the rest of the RP1 goes off. In both run modes; the Pi
+  5's snapshot layout is now `pi5-machine-v2` (older snapshots do not load).
+  `scripts/pi5-rp1.txt` (direct boot), `scripts/pi5-rp1-sd.txt` (Raspberry Pi OS from the card).
+- bcm2711: `Gic::pulse`, an MSI's edge on an SPI.
+- `peripherals::xhci`: snapshots.
 - arm-a64: the 16 KiB translation granule (TCR TG0/TG1, ID_AA64MMFR0_EL1.TGran16 = 1), which the
   Pi 5's kernel uses; a TLBI by address drops the whole 16 KiB page. A Cortex-A76 profile without
   GICv3 system registers (`CORTEX_A76_GIC400`).

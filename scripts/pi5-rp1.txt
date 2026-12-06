@@ -1,0 +1,49 @@
+# Raspberry Pi 5, the RP1 behind pcie2 (direct boot, the files of scripts/pi5-kernel.txt): the
+# PCIe link and the RP1 on it, its interrupts as MSI-X through MIP0, the Ethernet port (macb) on
+# the virtual network (a DHCP lease, pings to the gateway, a TCP exchange with it: with --net
+# local it refuses the connection, which takes a round trip), both USB hosts (dwc3 + xhci: two
+# root hubs each, the emulated keyboard and tablet), and the GPIO controller (54 named lines, an
+# input driven from outside, an edge interrupt). The BusyBox initramfs has no lspci or gpioinfo:
+# sysfs and debugfs say the same (scripts/pi5-rp1-sd.txt uses the real tools on Raspberry Pi OS).
+# Each value is waited for (the $((...)) and quotes keep the echoed command line from matching).
+#   sbc-emu run --board pi5 --kernel cache/pi5/Image --dtb cache/pi5/bcm2712-rpi-5-b.dtb \
+#     --initrd cache/pi5/initramfs.cpio --net local --script scripts/pi5-rp1.txt --timeout 300
+wait-serial pi5#
+# the root port (a PCI bridge) and the RP1 (1de4:0001, an Ethernet controller) on bus 1, with
+# the rp1 driver bound and its MSI-X vectors allocated
+serial for d in /sys/bus/pci/devices/*; do printf 'PCI_%s_%s_%s ' $(cat $d/vendor $d/device $d/class); done; echo\r
+wait-serial PCI_0x14e4_0x2712_0x060400 PCI_0x1de4_0x0001_0x020000
+serial D=/sys/bus/pci/devices/0002:01:00.0; printf 'DRIVER_%s MSIX_%s' $(basename $(readlink $D/driver)) $(ls $D/msi_irqs | wc -l); echo\r
+wait-serial DRIVER_rp1 MSIX_61
+# Ethernet: the MAC address from the tree, a DHCP lease, the gateway answers
+serial printf 'MAC_%s' $(cat /sys/class/net/eth0/address); echo\r
+wait-serial MAC_2c:cf:67:00:00:05
+serial printf '#!/bin/sh\n[ "$1" = bound ] && ip addr add $ip/$mask dev $interface && ip route add default via $router\nexit 0\n' > /tmp/dhcp; chmod +x /tmp/dhcp\r
+serial ip link set eth0 up; sleep 2; udhcpc -i eth0 -n -q -t 5 -s /tmp/dhcp >/dev/null 2>&1; printf 'LEASE_%s' $(ip -4 addr show eth0 | grep -c 'inet .*/24'); echo\r
+wait-serial LEASE_1
+serial GW=$(ip route | awk '/default/{print $3}'); ping -c 3 $GW | grep -o '3 packets received' | tr ' ' _\r
+wait-serial 3_packets_received
+serial wget -T 3 -q -O /dev/null http://$GW:81/\r
+wait-serial Connection refused
+serial printf 'ETH_IRQS_%s' $(awk '/eth0/{print ($2+$3+$4+$5 > 0)}' /proc/interrupts); echo\r
+wait-serial ETH_IRQS_1
+# USB: two root hubs per host (USB 2.0 and 3.0), the keyboard and the tablet (pid.codes 1209)
+serial sleep 1; printf 'ROOT_HUBS_%s USB_DEVS_%s' $(lsusb | grep -c '1d6b:000[23]') $(lsusb | grep -c '1209:000[12]'); echo\r
+wait-serial ROOT_HUBS_4 USB_DEVS_2
+# GPIO: the RP1's 54 lines with the stock names, the Ethernet PHY's reset driven by macb
+serial B=$(for c in /sys/class/gpio/gpiochip*; do [ "$(cat $c/label)" = pinctrl-rp1 ] && cat $c/base; done); printf 'RP1_GPIO_%s' $(cat /sys/class/gpio/gpiochip$B/ngpio); echo\r
+wait-serial RP1_GPIO_54
+serial mount -t debugfs none /sys/kernel/debug; printf 'NAMES_%s' $(grep -c -E '\((GPIO17|ID_SDA|ETH_RST_N|USB_VBUS_EN|RP1_STAT_LED) ' /sys/kernel/debug/gpio); echo\r
+wait-serial NAMES_5
+# GPIO17 (pin 11 of the 40-pin header) driven low from outside, then a rising edge that
+# interrupts through IO_BANK0's MSI-X vector
+gpio GPIO17 0
+serial G=/sys/class/gpio/gpio$((B + 17)); echo $((B + 17)) > /sys/class/gpio/export; echo rising > $G/edge; printf 'LOW_%s' $(cat $G/value); echo\r
+wait-serial LOW_0
+gpio GPIO17 1
+serial printf 'HIGH_%s EDGES_%s' $(cat $G/value) $(awk '/pinctrl-rp1 +17 /{print $2+$3+$4+$5}' /proc/interrupts); echo\r
+wait-serial HIGH_1 EDGES_1
+gpio GPIO17 float
+serial printf 'FLOAT_%s' $(cat $G/value); echo\r
+wait-serial FLOAT_0
+serial poweroff -f\r

@@ -137,6 +137,13 @@ pub struct Xhci {
     pub trace: bool,
 }
 
+// Snapshots: everything but the port layout (fixed by the board when it is built) and the trace
+// switch.
+emu_core::snap_struct!(Ep { state, deq, ccs, isoch, period, next, active });
+emu_core::snap_struct!(Slot { enabled, port, eps });
+emu_core::snap_struct!(Port { sc, pmsc, dev });
+emu_core::snap_struct!(Xhci { usbcmd, usbsts, dnctrl, config, crcr, cmd_deq, cmd_ccs, crr, dcbaap, ready, iman, imod, irq_hold, erstsz, erstba, erdp, stopping, pending, ev_seg, ev_idx, ev_pcs, slots, now, next_poll, transfers } fixed { ports } skip { layout, trace });
+
 fn rd32(ram: &Dma, a: u64) -> u32 { ram.get(a, 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) }
 fn rd64(ram: &Dma, a: u64) -> u64 { rd32(ram, a) as u64 | (rd32(ram, a.wrapping_add(4)) as u64) << 32 }
 fn wr32(ram: &mut Dma, a: u64, v: u32) { if let Some(b) = ram.slice(a, 4) { b.copy_from_slice(&v.to_le_bytes()); } }
@@ -889,6 +896,30 @@ mod tests {
         assert_eq!((x.read(0x20) & 0x300, x.read(0x24) & STS_SRE), (0, STS_SRE));
         x.write(0x24, STS_SRE, &mut d, &mut devs);
         assert_eq!(x.read(0x24) & STS_SRE, 0);
+    }
+
+    /// A snapshot of a running controller with enabled slots and events waiting for room in
+    /// the ring restores to the same state (the Raspberry Pi 5's RP1 USB hosts save it).
+    #[test]
+    fn a_snapshot_restores_the_controller() {
+        use emu_core::snap::{Snap, R, W};
+        let (mut ram, mut devs) = (vec![0; 0x4000], Devices::default());
+        let mut x = running(&mut ram, &mut devs);
+        commands(&mut ram, 0, 20);
+        x.write(DB, 0, &mut Dma { ram: &mut ram, base: 0 }, &mut devs);
+        let mut w = W::default();
+        x.save(&mut w);
+        let mut y = Xhci::new(Layout { usb3: 0..1, usb2: 1..2 });
+        y.load(&mut R::new(&w.0)).unwrap();
+        let mut w2 = W::default();
+        y.save(&mut w2);
+        assert_eq!(w.0, w2.0);
+        let enabled = |x: &Xhci| x.slots.iter().filter(|s| s.enabled).count();
+        assert_eq!((enabled(&y), y.pending.len(), y.read(0x20)), (enabled(&x), x.pending.len(), x.read(0x20)));
+        assert!(enabled(&y) > 0);
+        assert!(!y.pending.is_empty(), "events still wait for room");
+        // another port layout is refused
+        assert!(Xhci::new(Layout { usb3: 0..2, usb2: 2..4 }).load(&mut R::new(&w.0)).is_err());
     }
 
     #[test]
