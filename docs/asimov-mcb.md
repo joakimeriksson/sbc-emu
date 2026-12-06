@@ -40,21 +40,30 @@ The options are the CM5's, except `--spi-loopback` (the chips use every chip sel
 
 ## Lock-step co-simulation
 
-`--cosim HOST:PORT` connects the six buses to a co-simulator (a physics model playing the
-motors, say) that owns the clock: the board runs 1 ms of virtual time, sends what its buses
-carried, and waits for the frames the other nodes send back, each delivered when the guest's
-clock reaches it. The protocol is NDJSON over TCP, in [cosim.md](cosim.md). `--can-record FILE`
-keeps the session; `--can-replay FILE` runs it again without the co-simulator and says whether
-the guest sent exactly what it sent then. Lock-step runs the cores on one thread, so two runs
-with the same co-simulator are identical, frame for frame and nanosecond for nanosecond. Idle
-time runs as fast as the co-simulator answers (no wall clock). The board's hello offers its
-IMU (`"imu":"i2c7"`), and a co-simulator can send one sample per step for the LSM6DSV.
+`--lockstep tcp:HOST:PORT` makes the board a node of a lock-step kernel
+([lockstep.md](lockstep.md)): the kernel owns the clock and steps the board; the board declares
+its six CAN buses as ports of kind `can` (`can_waist_neck`, `can_left_leg`, `can_bms`,
+`can_right_leg`, `can_left_arm`, `can_right_arm`), its console, and a signal in, `imu`
+(`[gx, gy, gz, ax, ay, az, temp]` in rad/s, m/s² and °C) that feeds the LSM6DSV. Frames the
+guest sends go out as `frame` events stamped when the controller sent them; frames from other
+nodes reach the controller when the guest's clock reaches their time. The cores take turns on
+one thread, so two runs with the same nodes are identical, frame for frame and nanosecond for
+nanosecond. `--lockstep-record FILE` keeps the session; `--lockstep-replay FILE` runs it again
+without the kernel and says whether the board did exactly what it did then.
 
 ```sh
-python3 scripts/cosim-echo.py --port 7600 &      # the test co-simulator: echoes every frame
-sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
-  --net none --cosim 127.0.0.1:7600 --can-record run.ndjson --script scripts/asimov-mcb-cosim.txt
+# from the checkout, with agent-sim-protocol beside it: the board against a test node that
+# echoes every frame 0.5 ms later
+uv run --project ../agent-sim-protocol python ../agent-sim-protocol/tools/cosim/kernel.py \
+  scripts/asimov-mcb-lockstep.yaml --run-dir out/lockstep --overwrite
 ```
+
+The Asimov twin's stand-still runs this way against its MuJoCo world
+(`scripts/run-standstill-lockstep.sh` in asimov-twin).
+
+`--cosim HOST:PORT` (with `--can-record`, `--can-replay`) is the older protocol for the same
+job, where the board owns the clock and syncs with its peer each 1 ms ([cosim.md](cosim.md));
+it stays until asimov-twin's bridge has moved to the kernel, then goes.
 
 ## The IMU
 
@@ -135,9 +144,16 @@ What Linux's `mcp251xfd` driver uses, as the chip does it:
   Configuration mode, `cansend` syntax.
 - `rk3588/tests/devices.rs`: the six `microchip,mcp2518fd` nodes (chip selects, interrupts,
   clock), and a chip's interrupt pulling its GPIO low into a latched falling edge.
-- `scripts/asimov-mcb-cosim.txt` with `scripts/cosim-echo.py` (about 5 s for 4.4 s of virtual
+- `scripts/asimov-mcb-lockstep.yaml` (the kernel, the board with `scripts/asimov-mcb-cosim.txt`,
+  `scripts/lockstep-can-echo.py`; about 9 s for 8 s of virtual time): 51 frames out, 51 echoes
+  delivered through the driver, the burst in order.
+- `scripts/asimov-mcb-cosim.txt` with `scripts/cosim-echo.py` (`--cosim`; about 5 s for 4.4 s of virtual
   time, 4385 exchanges): a frame's answer comes back 0.5 ms later through the driver, 50 frames
   round-trip in order; two runs record byte-identical sessions; the replay of one is identical.
+- `cli/src/lockstep.rs` unit tests: the hello's ports and signals, inputs delivered at their
+  time inside a step, stamps clamped into the step, `wake`, late inputs, a reset and a restore
+  keeping the kernel's clock, record and replay (identical, a divergence, a kernel's session by
+  node name), the quiet answers after the guest is done, the refused options.
 - `cli/src/cosim.rs` unit tests: the JSON, frames as JSON, IMU samples, a session over a socket
   with its recording, replay and a divergence.
 - `scripts/asimov-mcb-imu.txt` (about 5 s): `i2c-rk3x` brings up I2C7 as `/dev/i2c-7`. Linux's
@@ -156,8 +172,9 @@ What Linux's `mcp251xfd` driver uses, as the chip does it:
   sends. Arbitration, error frames, error counters and bus-off do not happen; every frame is
   acknowledged, by a node that does not exist.
 - No free-running host back-end yet (a bus to a socket or a SocketCAN interface without
-  lock-step): `--cosim` is the way out.
-- A guest reset ends a lock-step run (the new machine's clock starts again at 0).
+  lock-step): `--lockstep` is the way out.
+- A guest reset ends a `--cosim` run (the new machine's clock starts again at 0); `--lockstep`
+  follows it, the kernel's clock going on.
 - No CAN FD data phase checks: a CAN FD frame is taken as it is in mixed mode.
 - TEF overflow, the transmit queue's priorities, TXAT retries, remote frames out of a TX FIFO,
   the GPIO pins (IOCON) and sleep/low-power wake-up are not modelled.
