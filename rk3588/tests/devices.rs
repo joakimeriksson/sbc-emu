@@ -488,6 +488,35 @@ fn asimov_mcb_device_tree_has_six_mcp2518fds_with_gpio_selects_and_interrupts() 
 }
 
 #[test]
+fn asimov_mcb_has_i2c7_as_bus_7_with_its_imu_and_no_device_node() {
+    use emu_core::fdt::Node;
+    use rk3588::{boot::{device_tree_for, Hardware}, BoardModel};
+    let be=|v:&[u8]|v.chunks(4).map(|c|u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+    let dt_of=|board:BoardModel|{
+        let mut m=Machine::new(128<<20).unwrap();
+        m.board=board;
+        if board==BoardModel::AsimovMcb {m.soc.wire_asimov_mcb();}
+        let hw=Hardware{cpus:8,..Hardware::of(&m)};
+        Node::parse(&device_tree_for(1<<30,"",None,&hw)).unwrap()
+    };
+    let dt=dt_of(BoardModel::AsimovMcb);
+    let i2c=dt.children.iter().find(|c|c.name=="i2c@fec90000").expect("I2C7");
+    assert_eq!(i2c.prop("compatible").unwrap(),b"rockchip,rk3588-i2c\0rockchip,rk3399-i2c\0");
+    assert_eq!(be(i2c.prop("interrupts").unwrap()),[0,324,4]);
+    assert!(i2c.children.is_empty(),"mcb-io.dts enables I2C7 without a device: software uses /dev/i2c-7");
+    let aliases=dt.children.iter().find(|c|c.name=="aliases").unwrap();
+    assert_eq!(aliases.prop("i2c7").unwrap(),b"/i2c@fec90000\0");
+    let cm5=dt_of(BoardModel::RadxaCm5);
+    assert!(!cm5.children.iter().any(|c|c.name=="i2c@fec90000"),"a bare CM5 has no I2C7 node");
+    // the IMU takes a sample; without the board's wiring there is none
+    let mut m=Machine::new(128<<20).unwrap();
+    assert!(!m.soc.imu_sample(0,[0.0;3],[0.0;3],25.0));
+    m.soc.wire_asimov_mcb();
+    assert!(m.soc.imu_sample(1_000_000,[0.5,0.0,0.0],[0.0,0.0,9.81],25.0));
+    assert_eq!(m.soc.imu().unwrap().gyro,[0.5,0.0,0.0]);
+}
+
+#[test]
 fn an_mcp2518fd_interrupt_pulls_its_gpio_low_and_raises_the_bank_interrupt() {
     use peripherals::mcp2518fd::CanFrame;
     use rk3588::asimov_mcb::{bus, BUSES};

@@ -1,0 +1,16 @@
+# The Asimov 1 motion control board's IMU: an LSM6DSV on I2C7 (address 0x6A), which the robot's
+# software reads through /dev/i2c-7 (the board's DT enables I2C7 with no device node):
+#   sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
+#     --net none --script scripts/asimov-mcb-imu.txt
+# Proves that Linux's i2c-rk3x driver brings up I2C7 as bus 7 (/dev/i2c-7 with i2c-dev), and
+# that Linux's own st_lsm6dsx driver, bound by hand, recognises the chip and reads gravity
+# through IIO (with no co-simulator the IMU holds still: 0 rad/s, +1 g on z).
+wait-serial cm5#
+serial modprobe i2c-rk3x; modprobe i2c-dev; sleep 1; ls /dev/i2c-* | tr '\n' ' '; echo\r
+wait-serial /dev/i2c-7
+serial modprobe st_lsm6dsx_i2c; echo lsm6dsv 0x6a > /sys/bus/i2c/devices/i2c-7/new_device; sleep 1; printf 'IIO_%s ' $(cat /sys/bus/iio/devices/iio:device*/name | grep -c '^lsm6dsv_\(accel\|gyro\)$')\r
+wait-serial IIO_2
+# gravity through the driver: raw counts times the scale it reports (m/s² per LSB)
+serial for d in /sys/bus/iio/devices/iio:device*; do case $(cat $d/name) in *accel) a=$d;; *gyro) g=$d;; esac; done; echo $(cat $a/in_accel_z_raw) $(cat $a/in_accel_scale) $(cat $g/in_anglvel_x_raw) | awk '{printf "ACCZ=%.2f GYRX=%d END", $1*$2, $3}'\r
+wait-serial ACCZ=9.8
+serial poweroff -f\r

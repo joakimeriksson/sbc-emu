@@ -34,6 +34,7 @@ pub mod gic;
 pub mod hym8563;
 pub mod i2c;
 pub mod ina3221;
+pub mod lsm6dsv;
 pub mod mcp2518fd;
 pub mod pci;
 pub mod pl330;

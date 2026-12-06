@@ -35,6 +35,16 @@ board's virtual time. Unknown fields are ignored; a missing boolean is `false`.
    ```
    The board delivers each frame when its clock reaches the frame's `t`, in list order. A frame
    the controller does not take (bus down, FIFO full) is dropped and counted.
+
+   A board with an IMU offers it in its hello (`"imu":"i2c7"`, the IMU's bus). A `done` may
+   then carry one sample, which the board's IMU takes at `t` (the period's end):
+   ```json
+   {"op":"done","t":1000000,"in":[],"imu":{"t":1000000,"gyro":[0.0,0.01,0.0],"accel":[0.27,0.0,9.81],"temp":25.0}}
+   ```
+   `gyro` is angular rate in rad/s and `accel` is specific force in m/s² (+9.81 on the up
+   axis at rest), both in the IMU's own axes; `temp` is °C (25 if left out). The chip
+   publishes the latest sample at its output data rate. A co-simulator that ignores `imu`
+   sends none, and the IMU holds still.
 3. Stop, emu → cosim, when the guest powers off or the run ends: `{"op":"stop","t":...}`. If the
    co-simulator closes the connection, the run ends with an error.
 

@@ -2,14 +2,15 @@
 
 `--board asimov-mcb` is the Asimov 1 humanoid's motion control board: a Radxa CM5 (see
 [radxa-cm5.md](radxa-cm5.md), everything there holds) on a carrier with six Microchip MCP2518FD
-CAN FD controllers. Each controller drives one of the robot's CAN buses: the motors of the
-torso, each leg and each arm, and the battery's management system. The wiring follows the
+CAN FD controllers and an ST LSM6DSV IMU. Each controller drives one of the robot's CAN buses:
+the motors of the torso, each leg and each arm, and the battery's management system. The IMU
+is on I2C7. The wiring follows the
 board's `mcb-io.dts` overlay in the robot's open hardware repository. It is phase 3 of the
 [asimov-twin](https://github.com/joakimeriksson/asimov-twin) plan, which runs the robot's
 computers against its MuJoCo model.
 
 The board is `rk3588::BoardModel::AsimovMcb`; `rk3588/src/asimov_mcb.rs` has the wiring and
-`peripherals/src/mcp2518fd.rs` the chip.
+`peripherals/src/mcp2518fd.rs` and `peripherals/src/lsm6dsv.rs` the chips.
 
 ## Run it
 
@@ -46,13 +47,36 @@ clock reaches it. The protocol is NDJSON over TCP, in [cosim.md](cosim.md). `--c
 keeps the session; `--can-replay FILE` runs it again without the co-simulator and says whether
 the guest sent exactly what it sent then. Lock-step runs the cores on one thread, so two runs
 with the same co-simulator are identical, frame for frame and nanosecond for nanosecond. Idle
-time runs as fast as the co-simulator answers (no wall clock).
+time runs as fast as the co-simulator answers (no wall clock). The board's hello offers its
+IMU (`"imu":"i2c7"`), and a co-simulator can send one sample per step for the LSM6DSV.
 
 ```sh
 python3 scripts/cosim-echo.py --port 7600 &      # the test co-simulator: echoes every frame
 sbc-emu run --board asimov-mcb --kernel cache/radxa-cm5/Image --initrd cache/radxa-cm5/initramfs.cpio.gz \
   --net none --cosim 127.0.0.1:7600 --can-record run.ndjson --script scripts/asimov-mcb-cosim.txt
 ```
+
+## The IMU
+
+The LSM6DSV (accelerometer and gyroscope) sits on I2C7 at address 0x6A. As in the board's
+`mcb-io.dts`, the device tree enables I2C7 without a device node: the robot's software opens
+`/dev/i2c-7` and reads the chip's registers itself. An `i2c7` alias gives the bus that number.
+
+```sh
+modprobe i2c-rk3x; modprobe i2c-dev      # /dev/i2c-7
+# or Linux's own driver, through IIO:
+modprobe st_lsm6dsx_i2c; echo lsm6dsv 0x6a > /sys/bus/i2c/devices/i2c-7/new_device
+```
+
+The model (`peripherals/src/lsm6dsv.rs`) covers the registers software uses to read the chip:
+- WHO_AM_I (0x70), and the output data rates in CTRL1/CTRL2. An output changes only on its ODR
+  tick and holds while powered down.
+- The full scales in CTRL6/CTRL8, CTRL3's reset and auto-increment, and STATUS_REG's data-ready
+  bits.
+- The temperature, gyroscope and accelerometer outputs, and the 25 µs timestamp.
+
+Its samples come from a co-simulator (the `imu` of a `done`, below). Without one, the board
+holds still: 0 rad/s, +1 g on z.
 
 ## The buses
 
@@ -114,8 +138,17 @@ What Linux's `mcp251xfd` driver uses, as the chip does it:
 - `scripts/asimov-mcb-cosim.txt` with `scripts/cosim-echo.py` (about 5 s for 4.4 s of virtual
   time, 4385 exchanges): a frame's answer comes back 0.5 ms later through the driver, 50 frames
   round-trip in order; two runs record byte-identical sessions; the replay of one is identical.
-- `cli/src/cosim.rs` unit tests: the JSON, frames as JSON, a session over a socket with its
-  recording, replay and a divergence.
+- `cli/src/cosim.rs` unit tests: the JSON, frames as JSON, IMU samples, a session over a socket
+  with its recording, replay and a divergence.
+- `scripts/asimov-mcb-imu.txt` (about 5 s): `i2c-rk3x` brings up I2C7 as `/dev/i2c-7`. Linux's
+  `st_lsm6dsx`, bound by hand, recognises the chip and reads 9.81 m/s² on z and 0 rad/s.
+- `peripherals/src/lsm6dsv.rs` unit tests: identity and power-on values, scaling at each full
+  scale, saturation, data-ready bits, ODR ticks, auto-increment off, reset, the timestamp.
+- `rk3588/tests/devices.rs`: the I2C7 node and its alias, only on this board, and a sample
+  reaching the chip.
+- With asimov-twin's MuJoCo bridge, a controller on the board reads the IMU through
+  `/dev/i2c-7` at 200 Hz. 2,400 reads in 12 s, all succeeded. It uses the gyroscope to damp
+  the ankles; with that, the robot survives a 140 N, 100 ms push that makes it fall without.
 
 ## Not done
 
@@ -128,4 +161,9 @@ What Linux's `mcp251xfd` driver uses, as the chip does it:
 - No CAN FD data phase checks: a CAN FD frame is taken as it is in mixed mode.
 - TEF overflow, the transmit queue's priorities, TXAT retries, remote frames out of a TX FIFO,
   the GPIO pins (IOCON) and sleep/low-power wake-up are not modelled.
-- The carrier's LSM6DSV IMU on I2C7 is not there yet (the RK3588's I²C controller isn't either).
+- The LSM6DSV's FIFO, its sensor fusion (SFLP), its filters, interrupts (INT1/INT2 are not
+  wired) and embedded functions (tap, step counter, free-fall) are not modelled. Its samples
+  are the physics' values, without noise, bias or filtering, in the chip's axes as the
+  co-simulator gives them.
+- The IMU's address is 0x6A (SA0 low). The schematic's SA0 net is not named, and Menlo's
+  software scans for the chip, so 0x6B may be the real one.

@@ -73,6 +73,12 @@ pub(crate) trait SerialBoard: gdb::Target {
     }
     /// Virtual time (ns) the next `run` does not go past (a co-simulation's next exchange).
     fn set_horizon(&mut self, _t: u64) {}
+    /// The bus of the board's IMU a co-simulator can feed (`imu` in the hello), if it has one.
+    fn imu_bus(&self) -> Option<&'static str> {
+        None
+    }
+    /// A sample for the IMU at `t` (ns): angular rate (rad/s), specific force (m/s²), °C.
+    fn imu_sample(&mut self, _t: u64, _gyro: [f64; 3], _accel: [f64; 3], _temp: f64) {}
 }
 
 /// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
@@ -351,7 +357,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     // lock-step with a co-simulator (or a recording of one): it owns the clock
     let mut cosim = if config.cosim.is_some() || config.can_replay.is_some() {
         if m.can_buses().is_empty() { return Err("--cosim/--can-replay: this board has no CAN buses".into()) }
-        Some(crate::cosim::Cosim::start(config.cosim.as_deref(), config.can_record.as_deref(), config.can_replay.as_deref(), tag, m.can_buses(), m.now())?)
+        Some(crate::cosim::Cosim::start(config.cosim.as_deref(), config.can_record.as_deref(), config.can_replay.as_deref(), tag, m.can_buses(), m.imu_bus(), m.now())?)
     } else if config.can_record.is_some() {
         return Err("--can-record records a lock-step session: give --cosim HOST:PORT too".into());
     } else {
@@ -363,6 +369,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         }
         if let Some(c) = cosim.as_mut() {
             if let Err(e) = c.advance(m.now()) { break Err(e); }
+            // an IMU sample reaches the chip when the guest's clock reaches its time
+            if c.imu.as_ref().is_some_and(|s| s.t <= m.now()) {
+                let s = c.imu.take().unwrap();
+                m.imu_sample(s.t, s.gyro, s.accel, s.temp);
+            }
             for (bus, f) in c.due(m.now()) {
                 match m.can_send(&bus, &f) {
                     Ok(true) => c.delivered += 1,

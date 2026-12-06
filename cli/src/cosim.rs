@@ -37,15 +37,37 @@ pub(crate) struct Cosim {
     /// replay: the first step where the guest sent something else than in the recording
     pub(crate) diverged: Option<u64>,
     steps: u64,
+    /// the latest IMU sample from a `done`, for the board to take
+    pub(crate) imu: Option<ImuSample>,
+    pub(crate) imu_samples: u64,
+}
+
+/// An IMU sample (`imu` in a `done`): at `t` (ns), angular rate (rad/s), specific force (m/s²),
+/// die temperature (°C), in the IMU's own axes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImuSample {
+    pub t: u64,
+    pub gyro: [f64; 3],
+    pub accel: [f64; 3],
+    pub temp: f64,
+}
+
+fn parse_imu(j: &Json) -> Option<ImuSample> {
+    let v3 = |k| -> Option<[f64; 3]> {
+        let a = j.get(k)?.array()?;
+        Some([a.first()?.f64()?, a.get(1)?.f64()?, a.get(2)?.f64()?])
+    };
+    Some(ImuSample { t: j.get("t")?.u64()?, gyro: v3("gyro")?, accel: v3("accel")?, temp: j.get("temp").and_then(Json::f64).unwrap_or(25.0) })
 }
 
 impl Cosim {
     /// Connect (or open the recording) and say hello. `now`: the board's virtual time.
-    pub(crate) fn start(cosim: Option<&str>, record: Option<&str>, replay: Option<&str>, node: &str, buses: &[&str], now: u64) -> Result<Self, String> {
+    pub(crate) fn start(cosim: Option<&str>, record: Option<&str>, replay: Option<&str>, node: &str, buses: &[&str], imu: Option<&str>, now: u64) -> Result<Self, String> {
         let hello = format!(
-            r#"{{"v":1,"op":"hello","node":{},"time_unit":"ns","period_ns":{PERIOD_NS},"t":{now},"buses":[{}]}}"#,
+            r#"{{"v":1,"op":"hello","node":{},"time_unit":"ns","period_ns":{PERIOD_NS},"t":{now},"buses":[{}]{}}}"#,
             quote(node),
-            buses.iter().map(|b| quote(b)).collect::<Vec<_>>().join(",")
+            buses.iter().map(|b| quote(b)).collect::<Vec<_>>().join(","),
+            imu.map(|b| format!(r#","imu":{}"#, quote(b))).unwrap_or_default()
         );
         let mut record = record.map(|p| File::create(p).map(BufWriter::new).map_err(|e| format!("--can-record {p}: {e}"))).transpose()?;
         let (peer, reply) = match (cosim, replay) {
@@ -91,12 +113,14 @@ impl Cosim {
         if let Some(r) = record.as_mut() {
             writeln!(r, "{hello}").and_then(|_| writeln!(r, "{}", reply.text())).map_err(|e| format!("--can-record: {e}"))?;
         }
-        Ok(Self { peer, record, period, boundary: now + period, out: Vec::new(), inbox: VecDeque::new(), delivered: 0, dropped: 0, diverged: None, steps: 0 })
+        Ok(Self { peer, record, period, boundary: now + period, out: Vec::new(), inbox: VecDeque::new(), delivered: 0, dropped: 0, diverged: None, steps: 0, imu: None, imu_samples: 0 })
     }
 
     /// Where the guest must stop next: the period's end, or an incoming frame's time.
     pub(crate) fn horizon(&self) -> u64 {
-        self.inbox.front().map_or(self.boundary, |f| f.0.min(self.boundary))
+        let h = self.inbox.front().map_or(self.boundary, |f| f.0.min(self.boundary));
+        // and an IMU sample's time: it reaches the chip when the guest's clock does
+        self.imu.as_ref().map_or(h, |s| s.t.min(h))
     }
 
     /// A frame the board sent at `t` (kept inside the period: a device's clock lags the cores'
@@ -141,6 +165,12 @@ impl Cosim {
             if let Some(r) = self.record.as_mut() {
                 writeln!(r, "{step}").and_then(|_| writeln!(r, "{}", done.text())).map_err(|e| format!("--can-record: {e}"))?;
             }
+            if let Some(j) = done.get("imu") {
+                let s = parse_imu(j).ok_or_else(|| format!("cosim: bad imu sample {}", j.text()))?;
+                // like a frame, a sample can't arrive in the past
+                self.imu = Some(ImuSample { t: s.t.max(t), ..s });
+                self.imu_samples += 1;
+            }
             for f in done.get("in").and_then(Json::array).unwrap_or(&[]) {
                 let (at, bus, frame) = parse_frame(f).ok_or_else(|| format!("cosim: bad frame {}", f.text()))?;
                 // a frame can't arrive in the past: deliver it now
@@ -156,7 +186,7 @@ impl Cosim {
         let line = format!(r#"{{"op":"stop","t":{now}}}"#);
         if let Peer::Socket { writer, .. } = &mut self.peer { let _ = send(writer, &line); }
         if let Some(r) = self.record.as_mut() { let _ = writeln!(r, "{line}").and_then(|_| r.flush()); }
-        eprintln!("[cosim] {} steps of {} ns, {} frames delivered, {} not taken{}", self.steps, self.period, self.delivered, self.dropped,
+        eprintln!("[cosim] {} steps of {} ns, {} frames delivered, {} not taken, {} IMU samples{}", self.steps, self.period, self.delivered, self.dropped, self.imu_samples,
             match self.diverged { Some(t) => format!(", replay diverged at t={t} ns"), None if matches!(self.peer, Peer::Replay { .. }) => ", replay identical".into(), None => String::new() });
     }
 }
@@ -321,6 +351,9 @@ impl Json {
     pub(crate) fn u64(&self) -> Option<u64> {
         match self { Json::Int(n) => u64::try_from(*n).ok(), Json::Float(f) if *f >= 0.0 && f.fract() == 0.0 => Some(*f as u64), _ => None }
     }
+    pub(crate) fn f64(&self) -> Option<f64> {
+        match self { Json::Int(n) => Some(*n as f64), Json::Float(f) => Some(*f), _ => None }
+    }
     pub(crate) fn bool(&self) -> Option<bool> {
         match self { Json::Bool(b) => Some(*b), _ => None }
     }
@@ -337,6 +370,14 @@ impl Json {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn imu_samples_parse() {
+        let j = Json::parse(r#"{"op":"done","t":2000000,"in":[],"imu":{"t":2000000,"gyro":[0.1,-0.25,0],"accel":[0.0,0.5,9.81],"temp":25.5}}"#).unwrap();
+        let s = parse_imu(j.get("imu").unwrap()).unwrap();
+        assert_eq!(s, ImuSample { t: 2_000_000, gyro: [0.1, -0.25, 0.0], accel: [0.0, 0.5, 9.81], temp: 25.5 });
+        assert!(parse_imu(&Json::parse(r#"{"t":1,"gyro":[1,2],"accel":[0,0,9.8]}"#).unwrap()).is_none(), "a 2-vector is refused");
+    }
 
     #[test]
     fn json_reads_the_protocol() {
@@ -392,12 +433,31 @@ mod tests {
         (addr, h)
     }
 
+    /// An IMU sample later in the period is a stop for the guest: it reaches the chip when the
+    /// guest's clock gets there, not at the exchange.
+    #[test]
+    fn an_imu_sample_is_due_at_its_time() {
+        let rec = std::env::temp_dir().join(format!("cosim-imu-test-{}.ndjson", std::process::id()));
+        let lines = [
+            r#"{"v":1,"op":"hello","node":"test","time_unit":"ns","period_ns":1000000,"t":0,"buses":["a"],"imu":"i2c7"}"#,
+            r#"{"v":1,"op":"hello","period_ns":1000000}"#,
+            r#"{"op":"step","t":1000000,"out":[]}"#,
+            r#"{"op":"done","t":1000000,"in":[],"imu":{"t":1500000,"gyro":[0,0,0],"accel":[0,0,9.81],"temp":25}}"#,
+        ];
+        std::fs::write(&rec, lines.join("\n") + "\n").unwrap();
+        let mut c = Cosim::start(None, None, Some(rec.to_str().unwrap()), "test", &["a"], Some("i2c7"), 0).unwrap();
+        c.advance(1_000_000).unwrap();
+        assert_eq!(c.horizon(), 1_500_000);
+        assert_eq!(c.imu.as_ref().map(|s| s.t), Some(1_500_000));
+        std::fs::remove_file(rec).unwrap();
+    }
+
     #[test]
     fn lock_step_with_a_socket_records_and_replays() {
         let (addr, server) = echo_server();
         let rec = std::env::temp_dir().join(format!("cosim-test-{}.ndjson", std::process::id()));
         let rec = rec.to_str().unwrap();
-        let mut c = Cosim::start(Some(&addr), Some(rec), None, "test", &["a", "b"], 0).unwrap();
+        let mut c = Cosim::start(Some(&addr), Some(rec), None, "test", &["a", "b"], None, 0).unwrap();
         assert_eq!(c.horizon(), 1_000_000);
         let f = CanFrame::new(0x17, false, &[1, 2]);
         c.sent("b", 700_000, &f);
@@ -416,14 +476,14 @@ mod tests {
         assert_eq!(seen[1], r#"{"op":"step","t":1000000,"out":[{"bus":"b","t":700000,"id":23,"data":"0102"}]}"#);
         assert_eq!(&seen[2..], [r#"{"op":"step","t":2000000,"out":[]}"#, r#"{"op":"step","t":3000000,"out":[]}"#, r#"{"op":"stop","t":3000000}"#]);
         // the replay delivers the same frame, and sees the same steps
-        let mut r = Cosim::start(None, None, Some(rec), "test", &["a", "b"], 0).unwrap();
+        let mut r = Cosim::start(None, None, Some(rec), "test", &["a", "b"], None, 0).unwrap();
         r.sent("b", 700_000, &f);
         r.advance(1_000_000).unwrap();
         assert_eq!(r.due(1_200_000).len(), 1);
         r.advance(3_000_000).unwrap();
         assert_eq!(r.diverged, None);
         // another frame than recorded: a divergence
-        let mut r = Cosim::start(None, None, Some(rec), "test", &["a", "b"], 0).unwrap();
+        let mut r = Cosim::start(None, None, Some(rec), "test", &["a", "b"], None, 0).unwrap();
         r.sent("b", 700_000, &CanFrame::new(0x18, false, &[]));
         r.advance(1_000_000).unwrap();
         assert_eq!(r.diverged, Some(1_000_000));
