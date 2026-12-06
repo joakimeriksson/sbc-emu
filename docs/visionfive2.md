@@ -68,11 +68,19 @@ With this image:
   (`card0-HDMI-A-1 connected`); fbcon comes up, then GDM shows GNOME's login screen there.
   GNOME Shell renders with Mesa's software rasterizer, as on the real board (next point).
 - **GPU:** StarFive's driver (DDK 1.19, built into the kernel) finds the BXE-4-32
-  (`BVNC 36.50.54.182`) and fails to load `rgx.fw.36.50.54.182`: the firmware is in
-  `/lib/firmware`, but not in the initrd, and the driver asks for it before the root
-  filesystem is mounted. The real board prints the same, and has no render node either.
-  Running StarFive's driver needs the firmware in the initrd, and the emulator to play DDK
-  1.19's firmware interface, which it does not (it plays mainline's: below).
+  (`BVNC 36.50.54.182 with 1 core`). On this image it fails to load `rgx.fw.36.50.54.182`:
+  the firmware is in `/lib/firmware`, but not in the initrd, and the driver asks for it before
+  the root filesystem is mounted. The real board prints the same. With the firmware added to
+  the initrd (`update-initramfs` with a hook that copies `rgx.fw.*` and `rgx.sh.*`), the
+  driver loads the real firmware image and boots the firmware, which the emulator plays at
+  DDK 1.19's interface (`powervr/src/fw.rs`, `Iface`/`ddk`): it answers the compatibility
+  checks (DDK 1.19@6345021, BVNC, MIPS, build options) and the alignment checks, and serves
+  the kernel command ring (power, MMU cache, cleanup, health checks). `[drm] Initialized pvr
+  1.19.6345021` follows, `/dev/dri/renderD128` belongs to `pvrsrvkm`, and
+  `/sys/kernel/debug/pvr/status` reports the driver and the firmware `OK`, with active power
+  management cycling the GPU. GPU jobs are not run under this driver yet: their fences and
+  updates are served, the geometry, fragment, transfer and compute commands are skipped, so
+  what GDM's GNOME Shell (which now takes the GPU) draws through it is not rendered.
 - **Audio:** both sound cards. `speaker-test` plays a 440 Hz sine through the PWM DAC
   (`plughw:0,0`) and through HDMI (`plughw:1,0`, I2STX_4CH0 into the Inno HDMI); `--audio-out`
   captures either.

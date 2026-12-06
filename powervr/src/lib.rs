@@ -1,11 +1,12 @@
 //! Imagination PowerVR Rogue GPU: the BXE-4-32 (BVNC 36.50.54.182) in the StarFive JH7110.
 //!
-//! The kernel driver (Linux's `powervr`) does not program the GPU's pipelines. It hands work
-//! to firmware running on a MIPS microcontroller inside the GPU, through command rings in
-//! memory. This model has the GPU's registers as the driver uses them, and plays the
-//! firmware at that interface (`fw`): it boots when the driver releases the MIPS core from
-//! reset, finds the driver's init structures through the driver's MIPS page table, and
-//! serves the kernel command ring.
+//! The kernel driver (Linux's `powervr`, or Imagination's DDK driver `pvrsrvkm`) does not
+//! program the GPU's pipelines. It hands work to firmware running on a MIPS microcontroller
+//! inside the GPU, through command rings in memory. This model has the GPU's registers as the
+//! driver uses them, and plays the firmware at that interface (`fw`): it boots when the driver
+//! releases the MIPS core from reset, finds the driver's init structures through the driver's
+//! MIPS page table, and serves the kernel command ring. Both mainline's interface and DDK
+//! 1.19's are served; which one is told from where the driver put its structures.
 //!
 //! `firmware` makes the firmware file the driver loads (header, layout and device info; no
 //! Imagination code).
@@ -56,6 +57,9 @@ impl Gpu {
             SLC_IDLE => 0xff,
             BIF_STATUS_MMU | BIFPM_STATUS_MMU | BIF_READS_EXT_STATUS | BIFPM_READS_EXT_STATUS | SLC_STATUS1 => 0,
             MIPS_WRAPPER_IRQ_STATUS => self.irq_status,
+            // one core, the primary, which does everything
+            MULTICORE_SYSTEM => 1,
+            MULTICORE_GPU => 0x78,
             _ => self.regs.get(&off).copied().unwrap_or(0),
         }
     }
