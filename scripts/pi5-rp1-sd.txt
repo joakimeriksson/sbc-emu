@@ -1,0 +1,35 @@
+# Raspberry Pi 5: the RP1 under Raspberry Pi OS Lite from the SD card (the Asimov 1 head
+# computer's set-up: scripts/pi5-fixture.sh's card). Its own tools: lspci shows the RP1 on
+# pcie2, NetworkManager brings eth0 up with an address from the virtual network's DHCP and the
+# gateway answers pings, lsusb shows the keyboard and the tablet on the RP1's USB hosts,
+# gpioinfo the RP1's 54 lines and gpioget an input driven from outside.
+#   scripts/pi5-fixture.sh
+#   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --net local --script scripts/pi5-rp1-sd.txt --timeout 1200
+# Each value is waited for (the quotes and $((...)) keep the echoed command line from matching).
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial sudo -i\r
+wait-serial password for pi:
+serial raspberry\r
+wait-serial root@raspberrypi
+serial lspci; printf 'RP1_%s BRIDGE_%s' $(lspci -n | grep -c '1de4:0001') $(lspci -n | grep -c '14e4:2712'); echo\r
+wait-serial RP1_1 BRIDGE_1
+# NetworkManager takes the lease by itself (up to a minute of guest time)
+serial for i in $(seq 60); do ip -4 addr show eth0 | grep -q 'inet ' && break; sleep 1; done; ip -4 -br addr show eth0; printf 'ADDR_%s' $(ip -4 addr show eth0 | grep -c 'inet .*/24'); echo\r
+wait-serial ADDR_1
+serial GW=$(ip route | awk '/default/{print $3; exit}'); ping -c 3 $GW | grep -o '3 received' | tr ' ' _\r
+wait-serial 3_received
+serial lsusb; printf 'ROOT_HUBS_%s USB_DEVS_%s' $(lsusb | grep -c '1d6b:000[23]') $(lsusb | grep -c '1209:000[12]'); echo\r
+wait-serial ROOT_HUBS_4 USB_DEVS_2
+serial gpioinfo -c gpiochip0 | head -3; printf 'LINES_%s' $(gpioinfo -c gpiochip0 | grep -c 'line '); echo\r
+wait-serial LINES_54
+gpio GPIO17 1
+serial gpioget -c gpiochip0 17\r
+wait-serial "17"=active
+gpio GPIO17 0
+serial gpioget -c gpiochip0 17\r
+wait-serial "17"=inactive
+serial poweroff\r
