@@ -102,6 +102,8 @@ pub struct Soc {
     pub unknown: Vec<u64>,
     /// a device register was touched: interrupt lines must be re-derived
     pub dirty: bool,
+    /// the Asimov 1 head's HAT on the GPIO header (`--board asimov-head`, `Machine::wire_asimov_head`)
+    pub hat: Option<crate::asimov_head::Hat>,
 }
 
 impl Soc {
@@ -182,6 +184,9 @@ impl Soc {
         self.systimer.set_now(now);
         for k in 0..4 { let l = self.systimer.irq(k); self.gic.set_level(SPI_SYSTIMER + k, l); }
         self.rp1_messages();
+        // the HAT watches its lines after every device access (each GPIO register write is one),
+        // so a toggled buzzer's edges are all seen, with one thread or a thread per core
+        if let Some(h) = self.hat.as_mut() { h.observe(now, &self.pcie.rp1.gpio); }
         self.dirty = false;
     }
 
@@ -230,7 +235,9 @@ impl Soc {
     pub(crate) fn next_event(&self) -> Option<u64> {
         let rp1 = &self.pcie.rp1;
         let net = self.net.as_ref().filter(|n| n.nat.is_some() || !rp1.gem.rx_queue.is_empty()).map(|_| self.next_net_poll);
-        [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event()].into_iter().flatten().min()
+        // a tone on the HAT's buzzer ends after a silence: time must stop there to say so
+        let tone = self.hat.as_ref().and_then(|h| h.buzzer.deadline());
+        [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event(), tone].into_iter().flatten().min()
     }
 
     fn note(&mut self, a: u64) {
@@ -358,7 +365,7 @@ impl Machine {
             ram: vec![0; ram], cur: 0, gic: Gic::with_lines(ncpu, GIC_LINES), uart: Pl011::new(), mbox,
             sd: Sdhci::new(None), sd_cfg: Regs::new(0x200), sd_cqe: Regs::new(0x160), gio_aon,
             pinctrl: Regs::new(0x30), pinctrl_aon: Regs::new(0x20), rng: Rng200::new(), pm: Pm::new(), systimer: SysTimer::new(),
-            thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, next_net_poll: 0, unknown: Vec::new(), dirty: true,
+            thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, next_net_poll: 0, unknown: Vec::new(), dirty: true, hat: None,
         };
         let mut m = Machine { cpus: Vec::new(), state: vec![CoreState::Off; ncpu], soc, revision, now: 0, exceptions: 0, irqs: 0, cur: 0, next_check: 0,
                               round_end: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false,
@@ -446,6 +453,43 @@ impl Machine {
         self.soc.pcie.rp1.gpio.set_input(n, level);
         self.soc.dirty = true;
         Ok(())
+    }
+
+    /// Make this the Asimov 1's head computer (`crate::asimov_head`): the HAT on the GPIO header
+    /// (its button's pull-up, its lines watched), the PCM2900C codec on the second USB host's
+    /// USB 2.0 port in place of the tablet. Before the guest starts.
+    pub fn wire_asimov_head(&mut self) {
+        let rp1 = &mut self.soc.pcie.rp1;
+        crate::asimov_head::Hat::wire(&mut rp1.gpio);
+        self.soc.hat = Some(crate::asimov_head::Hat::new());
+        rp1.usb[1].devs.audio = Some(emu_core::usb::Audio::pcm2900c());
+        rp1.usb[1].attach(emu_core::usb::DevId::Audio);
+        self.soc.dirty = true;
+    }
+
+    /// Plug a USB webcam (UVC) into the first USB host's USB 2.0 port, in place of the keyboard.
+    pub fn attach_camera(&mut self, camera: emu_core::usb::Camera) {
+        let u = &mut self.soc.pcie.rp1.usb[0];
+        u.devs.camera = Some(camera);
+        u.attach(emu_core::usb::DevId::Camera);
+    }
+
+    /// The HAT's button pressed or released (false: no HAT).
+    pub fn press_button(&mut self, down: bool) -> bool {
+        if self.soc.hat.is_none() { return false; }
+        crate::asimov_head::Hat::press(&mut self.soc.pcie.rp1.gpio, down);
+        self.soc.dirty = true;
+        true
+    }
+
+    /// What happened on the HAT's lines since the last call.
+    pub fn take_hat_events(&mut self) -> Vec<crate::asimov_head::HatEvent> {
+        self.soc.hat.as_mut().map(|h| h.take_events()).unwrap_or_default()
+    }
+
+    /// The USB sound card (the PCM2900C), if one is plugged in.
+    pub fn usb_audio(&mut self) -> Option<&mut emu_core::usb::Audio> {
+        self.soc.pcie.rp1.usb.iter_mut().find_map(|u| u.devs.audio.as_mut())
     }
 
     /// Physical inputs: the SoC temperature (`cpu-temp`, degrees C).
@@ -865,6 +909,10 @@ const SNAP_TAG: &str = "pi5-machine-v2";
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
     pub fn save(&self) -> Result<Vec<u8>, String> {
+        // the PCM2900C (a USB sound card) and the HAT's watch are not in the snapshot format
+        if self.soc.hat.is_some() {
+            return Err("snapshots of the Asimov 1 head (asimov-head) are not implemented: its USB sound card is not in the snapshot format".into());
+        }
         let mut w = emu_core::snap::W::default();
         w.tag(SNAP_TAG);
         w.u32(self.revision);
@@ -1139,5 +1187,56 @@ mod tests {
         assert_eq!(n.soc.read32(MIP0 + 0x80).unwrap(), 1 << 6);
         assert_eq!(n.save().unwrap(), snap, "the restored machine saves the same snapshot");
         assert!(Machine::new(64 << 20, 1).restore(&snap).unwrap_err().contains("network"));
+    }
+
+    /// The Asimov 1 head (`wire_asimov_head`): the HAT sees each GPIO register write the guest
+    /// makes through the RP1's BAR1, at the time of the device access that made it (as each
+    /// core thread's access calls `device_lines` with `--threads multi`); a tone's silence is a
+    /// device deadline; the button's pull-up and its press; the PCM2900C on the second USB host;
+    /// snapshots refused.
+    #[test]
+    fn the_asimov_head_hat_on_the_rp1s_gpio() {
+        let mut m = Machine::new(64 << 20, 1);
+        m.wire_asimov_head();
+        assert!(m.soc.pcie.rp1.usb[1].devs.audio.as_ref().is_some_and(|a| a.chip() == emu_core::usb::AudioChip::Pcm2900c));
+        let s = &mut m.soc;
+        s.write32(PCIE2 + 0x9210, 0).unwrap();
+        s.write32(PCIE2 + 0x4064, 4).unwrap();
+        s.write32(PCIE2 + 0x18, 0x0001_0100).unwrap();
+        s.write32(PCIE2 + 0x9000, 1 << 20).unwrap();
+        s.write32(PCIE2 + 0x8014, 0).unwrap();
+        s.write16(PCIE2 + 0x8004, 6).unwrap();
+        let gpio = pcie::MEM_CPU + 0xd_0000;
+        let (rio_set, rio_clr) = (pcie::MEM_CPU + 0xe_2000, pcie::MEM_CPU + 0xe_3000);
+        s.device_lines(0);
+        assert_eq!(s.read32(pcie::MEM_CPU + 0xe_0008).unwrap() >> 4 & 1, 1, "the button released reads high (the HAT's pull-up)");
+        // GPIO17 (the LED) and GPIO27 (the buzzer) as outputs
+        for pin in [17u64, 27] { s.write32(gpio + pin * 8 + 4, 5).unwrap(); s.write32(rio_set + 4, 1 << pin).unwrap(); }
+        s.write32(rio_set, 1 << 17).unwrap();
+        s.device_lines(1_000);
+        s.write32(rio_clr, 1 << 17).unwrap();
+        s.device_lines(2_000);
+        // the buzzer toggled every 179 us (2.8 kHz) for 20 ms
+        let mut t = 1_000_000;
+        for k in 0..112 {
+            s.write32(if k % 2 == 0 { rio_set } else { rio_clr }, 1 << 27).unwrap();
+            s.device_lines(t);
+            t += 179_000;
+        }
+        let deadline = s.next_event().unwrap();
+        assert!(deadline > t && deadline <= t + 50_000_001, "the tone's end is a deadline: {deadline} after {t}");
+        s.device_lines(deadline);
+        let ev: Vec<(&str, crate::asimov_head::Change)> = m.take_hat_events().into_iter().map(|e| (e.name, e.change)).collect();
+        use crate::asimov_head::Change::{Level, Tone};
+        assert_eq!(ev.iter().filter(|e| e.0 == "led").map(|e| e.1).collect::<Vec<_>>(), [Level(true), Level(false)]);
+        let tones: Vec<_> = ev.iter().filter(|e| matches!(e.1, Tone(_))).map(|e| e.1).collect();
+        assert!(matches!(tones[..], [Tone(2793), Tone(0)]), "{ev:?}");
+        // the button: pressed reads low, an event
+        assert!(m.press_button(true));
+        m.soc.device_lines(deadline + 1_000);
+        assert_eq!(m.soc.read32(pcie::MEM_CPU + 0xe_0008).unwrap() >> 4 & 1, 0, "pressed: low");
+        assert_eq!(m.take_hat_events().iter().map(|e| (e.name, e.change)).collect::<Vec<_>>(), [("button", Level(false))]);
+        assert!(m.save().unwrap_err().contains("not implemented"));
+        assert!(!Machine::new(64 << 20, 1).press_button(true), "the plain pi5 has no button");
     }
 }

@@ -6,7 +6,9 @@ with the image's own Pi 5 kernel (`kernel_2712.img`, 16 KiB pages) and its own d
 Cortex-A76 cores. It is the head computer of the Asimov 1 robot (`asimov-twin`'s plan, phase 8),
 so the steps go headless: **step a** is the board to a shell, **step b** (this far) the PCIe root
 complex and the RP1 I/O chip behind it with its Ethernet, USB and GPIO. The RP1's I2C, SPI and
-PWM, Wi-Fi and USB audio come next. **Experimental.**
+PWM, and Wi-Fi, come next. The head computer itself, with the robot's HAT (button, LED, buzzer)
+and its PCM2900C USB audio codec, is `--board asimov-head` ([asimov-head.md](asimov-head.md)).
+**Experimental.**
 
 ```sh
 scripts/pi5-fixture.sh        # Raspberry Pi OS Lite, cloned with a pi user (macOS: diskutil)
@@ -88,11 +90,10 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 |---|---|
 | The RP1's I2C, SPI and PWM (the 40-pin header's buses; the fan), its UARTs, DMA controller, PIO, ADC, audio, camera and display blocks; their nodes are off. Writes to their registers are kept and the pages are listed at exit | b, next (I2C, SPI and PWM first) |
 | Ethernet: PTP timestamps (the extended descriptor words read 0), pause frames, more than one queue; the PHY's reset line (GPIO32) is driven but resets nothing | not planned |
-| USB: nothing on the USB 3.0 root ports; the keyboard and tablet only | later (USB storage, audio) |
+| USB: nothing on the USB 3.0 root ports; the keyboard and tablet only (`asimov-head`: the PCM2900C codec in place of the tablet, a UVC webcam with `--camera` in place of the keyboard) | later (USB storage) |
 | The other two PCIe root complexes (`pcie@1000100000`, and `pcie@1000110000`, the FPC connector for an M.2 HAT) | later |
 | The SoC's GPIO bank (power button, Wi-Fi and Bluetooth enables); the OTP (the MAC address is written into the tree instead) | c |
 | Wi-Fi (CYW43455 on `sdio2`) and Bluetooth (on `uarta`) | c |
-| USB audio | after b (USB) |
 | The firmware's real-time clock | later |
 | HDMI, the display pipeline, V3D 7.1, HEVC, the ISP and cameras, the USB-C port's DWC2, the PMU | not planned (the robot's head computer is headless) |
 | The D0 stepping (`bcm2712d0-rpi-5-b.dtb`, the 16 GB board), the Pi 500 and CM5 | not planned yet |

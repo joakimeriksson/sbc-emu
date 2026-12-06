@@ -39,6 +39,7 @@ emulated Jetson Nano's GPU, and the music was played by MilkyTracker on the emul
 | Raspberry Pi 5 Model B | Broadcom BCM2712, 4× Cortex-A76 | Raspberry Pi OS Lite from the SD card (a cloud-init user added, as Raspberry Pi Imager does) with its own Pi 5 kernel (16 KiB pages) and device tree: a login and root shell on the debug UART on four cores; the RP1 behind PCIe with its Ethernet (NetworkManager's DHCP lease on the virtual network), USB (keyboard, tablet) and 40-pin GPIO. No RP1 I2C/SPI, Wi-Fi or display yet. Experimental. | [raspberry-pi-5.md](docs/raspberry-pi-5.md) |
 | Orange Pi 5 | Rockchip RK3588S, 4× Cortex-A76 + 4× A55 | Armbian to its login prompt on eight cores; HDMI, USB 3.0, NVMe, Ethernet, audio; the Mali-G610 GPU (`--gpu probe`) with Mesa's Panfrost: kmscube and glmark2 on HDMI. Also in the browser. | [orangepi5.md](docs/orangepi5.md) |
 | Radxa CM5 | Rockchip RK3588S2, 4× Cortex-A76 + 4× A55 | The compute module alone, the base for carriers (first: the Asimov 1 robot's motion control board): Debian's kernel to a shell on eight cores, Ethernet, GPIO banks with interrupts, SPI0/1/4 (spidev loopbacks), the I²C/CAN modules loaded. | [radxa-cm5.md](docs/radxa-cm5.md) |
+| Asimov 1 head computer | Raspberry Pi 5 + HAT + TI PCM2900C | The humanoid's head: the Pi 5 with the HAT's button, LED and buzzer on its GPIO header (changes logged with virtual time, the buzzer's tone detected, the button pressed from a script) and the PCM2900C USB audio codec (`snd-usb-audio`), recording from and playing to WAV files; Raspberry Pi OS from the SD card or a kernel and initramfs. Experimental. | [asimov-head.md](docs/asimov-head.md) |
 | Asimov 1 motion control board | Radxa CM5 + 6× MCP2518FD + LSM6DSV | The humanoid's motor board: the CM5 with six CAN FD controllers on SPI (GPIO selects and interrupts) and an IMU on I2C7. Linux's `mcp251xfd` brings up all six buses; frames in from the script, out to `--can-log`, or lock-step with a physics co-simulator (`--cosim`) that also feeds the IMU. | [asimov-mcb.md](docs/asimov-mcb.md) |
 | Orange Pi One | Allwinner H3, 4× Cortex-A7 | Armbian to its login prompt; HDMI, USB, Ethernet; the Mali-400 GPU. Also in the browser. | [orangepi-one.md](docs/orangepi-one.md) |
 | Orange Pi RV | StarFive JH7110, 4× SiFive U74 (RISC-V) | the board's own boot chain from its SPI flash or SD card to Alpine, Xunlong's kernel or Canonical's Ubuntu 24.04.5, unmodified; Wi-Fi, NVMe; the PowerVR GPU with Vulkan. Also in the browser. | [orangepi-rv.md](docs/orangepi-rv.md) |
@@ -58,7 +59,7 @@ One command boots a board to a shell in your terminal (macOS or Linux, with
 
 ```sh
 git clone https://github.com/joakimeriksson/sbc-emu && cd sbc-emu
-scripts/quickstart.sh pi4b      # or orangepi5, radxa-cm5, asimov-mcb, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
+scripts/quickstart.sh pi4b      # or asimov-head, orangepi5, radxa-cm5, asimov-mcb, orangepi-one, tinkerboard, orangepi-rv, visionfive2, jetson-nano, jetson-orin-nano-4gb, esp32s31
 ```
 
 `Ctrl-A x` quits. **[Getting started](docs/getting-started.md)** has every board, the full
@@ -117,7 +118,7 @@ More in [how the boards share code](docs/architecture.md).
 - [Getting started](docs/getting-started.md): every board in one command, then the full operating systems
 - The boards: [Raspberry Pi 4](docs/raspberry-pi-4.md) (with a comparison with QEMU's `raspi4b`),
   [Raspberry Pi 3](docs/raspberry-pi-3.md), [Raspberry Pi 5](docs/raspberry-pi-5.md),
-  [Orange Pi 5](docs/orangepi5.md), [Radxa CM5](docs/radxa-cm5.md), [Asimov 1 MCB](docs/asimov-mcb.md), [Orange Pi One](docs/orangepi-one.md),
+  [Orange Pi 5](docs/orangepi5.md), [Radxa CM5](docs/radxa-cm5.md), [Asimov 1 MCB](docs/asimov-mcb.md), [Asimov 1 head](docs/asimov-head.md), [Orange Pi One](docs/orangepi-one.md),
   [Orange Pi RV](docs/orangepi-rv.md), [VisionFive 2](docs/visionfive2.md), [Tinker Board S](docs/tinkerboard.md),
   [Jetson Nano](docs/jetson-nano.md), [ESP32-S31](docs/esp32s31.md)
 - The GPUs: [V3D](docs/gpu.md) (Raspberry Pi 4), [Mali-G610](docs/orangepi5-gpu.md),

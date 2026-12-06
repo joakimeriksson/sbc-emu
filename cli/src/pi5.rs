@@ -5,8 +5,14 @@
 //! The RP1 behind `pcie2`: its Ethernet on sbc-net's virtual network (`--net nat|local|none`,
 //! `--hostfwd`), its USB hosts with the emulated keyboard and tablet, its GPIO lines (the
 //! script's `gpio GPIOn 1|0|float`).
-use crate::{arg, serial_board::{self, RunConfig, SerialBoard}};
-use bcm2712::{boot, Machine};
+//!
+//! `--board asimov-head` is the same machine as the Asimov 1 humanoid's head computer
+//! (`bcm2712::asimov_head`): the HAT's button, LED and buzzer on the GPIO header (their changes
+//! logged, the `button` script command), the PCM2900C USB audio codec in place of the tablet
+//! (`--audio-in`, `--audio-out`), and optionally a USB webcam in place of the keyboard
+//! (`--camera`, `--camera-source`).
+use crate::{arg, serial_board::{self, GpioChange, GpioEvent, RunConfig, SerialBoard}};
+use bcm2712::{asimov_head::Change, boot, Machine};
 use sbc_machine::Machine as HostMachine;
 use std::process::ExitCode;
 
@@ -27,6 +33,9 @@ impl SerialBoard for Machine {
             eprintln!("[{tag}] RP1: Ethernet {} frames sent, {} received; USB {} + {} transfers", rp1.gem.tx_frames, rp1.gem.rx_frames,
                       rp1.usb[0].xhci.transfers, rp1.usb[1].xhci.transfers);
         }
+        if let Some(a) = rp1.usb.iter().find_map(|u| u.devs.audio.as_ref()) {
+            eprintln!("[{tag}] USB audio (PCM2900C): {} frames played, {} recorded", a.played, a.recorded);
+        }
         if let Some(n) = self.soc.net.as_ref() {
             eprintln!("[{tag}] network: {} DHCP acks, {} DNS answers, {} pings answered", n.dhcp_acks, n.dns_answers, n.pings);
         }
@@ -45,12 +54,25 @@ impl SerialBoard for Machine {
             .map_err(|_| format!("{pin}: not a pin (GPIO0 to GPIO{})", bcm2712::rp1::gpio::NGPIO - 1))?;
         Machine::set_gpio(self, n, level)
     }
+    /// `button press`: the Asimov 1 head HAT's button (GPIO4 low).
+    fn press_button(&mut self, down: bool) -> Result<(), String> {
+        if Machine::press_button(self, down) { Ok(()) } else { Err("this board has no button (--board asimov-head has the HAT's)".into()) }
+    }
+    fn take_gpio_events(&mut self) -> Vec<GpioEvent> {
+        self.take_hat_events().into_iter().map(|e| GpioEvent {
+            t: e.t, pin: format!("GPIO{}", e.pin), name: e.name,
+            change: match e.change { Change::Level(l) => GpioChange::Level(l), Change::Tone(hz) => GpioChange::Tone(hz) },
+        }).collect()
+    }
+    /// `--audio-out`: what the guest plays on the USB sound card (the PCM2900C).
+    fn capture_audio(&mut self) -> bool { self.usb_audio().map(|a| a.keep_output = true).is_some() }
+    fn take_audio(&mut self) -> (u32, Vec<i16>) { self.usb_audio().map(|a| a.take_output()).unwrap_or_default() }
     fn save(&self) -> Result<Vec<u8>, String> { Machine::save(self) }
     fn restore(&mut self, file: &[u8]) -> Result<(), String> { Machine::restore(self, file) }
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    match execute(args) {
+    match execute(args, false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("[pi5] {e}");
@@ -59,8 +81,38 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn execute(args: &[String]) -> Result<(), String> {
-    serial_board::validate_options(args, &["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd"])?;
+/// The Asimov 1's head computer: the Pi 5 with the HAT and the PCM2900C.
+pub(crate) fn run_asimov_head(args: &[String]) -> ExitCode {
+    match execute(args, true) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[{HEAD}] {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const HEAD: &str = "asimov-head";
+
+fn execute(args: &[String], head: bool) -> Result<(), String> {
+    let tag = if head { HEAD } else { "pi5" };
+    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd"];
+    if head {
+        // (--camera takes no value)
+        let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
+        serial_board::validate_options(&valued, &[&common[..], &["--audio-in", "--audio-out", "--camera-source"]].concat())?;
+        // the PCM2900C (a USB sound card) is not in the Pi 5's snapshot format
+        if arg(args, "--restore").is_some() || arg(args, "--snapshot").is_some() {
+            return Err("--restore, --snapshot: snapshots of this board are not implemented (its USB sound card is not in the snapshot format)".into());
+        }
+    } else {
+        serial_board::validate_options(args, &common)?;
+    }
+    // --audio-in FILE.wav: what the PCM2900C's line input hears (from its start in each
+    // recording, mono or stereo; silence after it, and without it)
+    let audio_in = if head { arg(args, "--audio-in").map(crate::wav::read).transpose()? } else { None };
+    let camera_source = if head { arg(args, "--camera-source") } else { None };
+    let camera = head && args.iter().any(|a| a == "--camera");
     // the RP1's Ethernet on the virtual network: nat (default), local (gateway, DHCP and DNS
     // only) or none; --hostfwd relays host TCP ports into the guest (with nat)
     let net = arg(args, "--net").unwrap_or("nat");
@@ -96,7 +148,7 @@ fn execute(args: &[String]) -> Result<(), String> {
     let disk = arg(args, "--sd")
         .map(|path| crate::disk::SharedDisk::open(path, persist).map_err(|e| format!("{path}: {e}")))
         .transpose()?;
-    let config = RunConfig::from_args("pi5", args)?;
+    let config = RunConfig::from_args(tag, args)?;
     // bound once for the whole run: a reboot's new machine takes the same sockets
     let forwards = crate::BoundForwards::bind("--hostfwd", specs)?;
     let announced = std::cell::Cell::new(false);
@@ -115,28 +167,49 @@ fn execute(args: &[String]) -> Result<(), String> {
             (Some(k), _) => (k.clone(), dtb.clone().unwrap_or_default(), initrd.clone(), append.clone().unwrap_or_else(|| boot::DEFAULT_CMDLINE.to_string())),
             (None, Some(mut d)) => {
                 let (b, stock) = boot::read_sd_boot(&mut d)?;
-                if !announced.get() { for n in &b.notes { eprintln!("[pi5] firmware: {n}"); } }
+                if !announced.get() { for n in &b.notes { eprintln!("[{tag}] firmware: {n}"); } }
                 // --dtb overrides the partition's tree (a newer one, a modified one)
                 (b.kernel, dtb.clone().unwrap_or(stock), b.initramfs, append.clone().unwrap_or(b.cmdline))
             }
             (None, None) => return Err("nothing to boot".into()),
         };
         if let Some(d) = disk.clone() { m.attach_sd(Box::new(d)); }
+        if head {
+            m.wire_asimov_head();
+            if let Some((rate, channels, samples)) = audio_in.clone() {
+                if let Some(a) = m.usb_audio() { a.set_input_channels(rate, channels, samples); }
+            }
+            // --camera: a USB webcam (UVC, a test pattern); --camera-source SPEC feeds it
+            if let Some(spec) = camera_source {
+                m.attach_camera(emu_core::usb::Camera::with_source(crate::camera::start(spec)?));
+            } else if camera {
+                m.attach_camera(emu_core::usb::Camera::new());
+            }
+        }
         if net != "none" { m.connect_network(net == "nat", trace_net); }
         for (listener, guest) in forwards.for_machine()? { m.forward_tcp(listener, guest)?; }
         if !announced.get() {
+            let usb = match (head, camera || camera_source.is_some()) {
+                (false, _) => "keyboard, tablet",
+                (true, false) => "keyboard, PCM2900C audio codec",
+                (true, true) => "USB camera, PCM2900C audio codec",
+            };
             eprintln!(
-                "[pi5] {} (BCM2712, revision {:x}): {smp} Cortex-A76 core(s) ({}, {}), {} MiB RAM, GIC-400, generic timer at 54 MHz, \
+                "[{tag}] {} (BCM2712, revision {:x}): {smp} Cortex-A76 core(s) ({}, {}), {} MiB RAM, GIC-400, generic timer at 54 MHz, \
                  debug UART (PL011, ttyAMA10), mailbox, SD card on the SDHCI{}, RNG200, thermal sensor, watchdog; \
-                 PCIe to the RP1: Ethernet ({}), USB (keyboard, tablet), GPIO; no RP1 I2C/SPI/UARTs, Wi-Fi, Bluetooth or display yet",
+                 PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Wi-Fi, Bluetooth or display yet",
                 bcm2712::MODEL, m.revision, crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" }, ram >> 20,
                 if disk.is_some() { "" } else { " (no card)" }, if net == "none" { "no network".to_string() } else { format!("--net {net}") },
             );
-            for (host, guest) in forwards.specs() { eprintln!("[pi5] forwarding {host} -> guest port {guest}"); }
+            if head {
+                eprintln!("[{tag}] the Asimov 1 head: the HAT's button (GPIO4, `button press|release`), LED (GPIO17) and buzzer (GPIO27) on the RP1's GPIO; \
+                           TI PCM2900C USB audio codec on the second USB host{}", if audio_in.is_some() { " (line input from --audio-in)" } else { "" });
+            }
+            for (host, guest) in forwards.specs() { eprintln!("[{tag}] forwarding {host} -> guest port {guest}"); }
         }
         let missing = boot::boot_linux(&mut m, &k, &d, i.as_deref(), &c)?;
         if !announced.replace(true) && !missing.is_empty() {
-            eprintln!("[pi5] this device tree lacks nodes the stock one has (left as they are): {}", missing.join(" "));
+            eprintln!("[{tag}] this device tree lacks nodes the stock one has (left as they are): {}", missing.join(" "));
         }
         Ok(m)
     };

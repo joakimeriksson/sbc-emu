@@ -4,7 +4,7 @@
 # Raspberry Pi packages (the board's fixture script), or for the ESP32-S31 its mask ROM and
 # Espressif's Linux flash image. Later runs reuse them. Ctrl-A x quits.
 #   scripts/quickstart.sh BOARD [sbc-emu run options...]
-#   BOARD: pi4b orangepi5 radxa-cm5 asimov-mcb orangepi-one tinkerboard orangepi-rv visionfive2 jetson-nano jetson-orin-nano-4gb esp32s31
+#   BOARD: pi4b asimov-head orangepi5 radxa-cm5 asimov-mcb orangepi-one tinkerboard orangepi-rv visionfive2 jetson-nano jetson-orin-nano-4gb esp32s31
 # The files go to the repository's cache/ (ignored by git); options with relative paths
 # (--screenshot, --sd, --restore) are relative to where you run it. Full operating systems
 # (Raspberry Pi OS, Armbian, Ubuntu, Debian) are in docs/getting-started.md.
@@ -17,7 +17,7 @@ usage() { sed -n 's/^#   //p' "$SELF" >&2; exit 2; }
 BOARD=$1
 shift
 case $BOARD in
-  pi4b|orangepi5|radxa-cm5|asimov-mcb|orangepi-one|tinkerboard|orangepi-rv|visionfive2|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
+  pi4b|asimov-head|orangepi5|radxa-cm5|asimov-mcb|orangepi-one|tinkerboard|orangepi-rv|visionfive2|jetson-nano|jetson-orin-nano-4gb|esp32s31) ;;
   *) echo "unknown board '$BOARD'" >&2; usage ;;
 esac
 
@@ -79,6 +79,12 @@ open(sys.argv[2], "wb").write(t.extractfile("bin/busybox.static").read())' "$D/b
       mv "$D/initramfs.cpio.part" "$D/initramfs.cpio"
     fi
     exec "$BIN" run --kernel "$D/Image" --initrd "$D/initramfs.cpio" "$@" ;;
+  asimov-head)
+    # Raspberry Pi's own Pi 5 kernel (kernel_2712.img) and its device tree, Alpine's minirootfs
+    # with ALSA and libgpiod, and the kernel's snd-usb-audio and uvcvideo modules
+    fixture scripts/pi5-head-fixture.sh cache/pi5-head Image bcm2712-rpi-5-b.dtb initramfs.cpio.gz
+    D=$C/pi5-head
+    exec "$BIN" run --board asimov-head --kernel "$D/Image" --dtb "$D/bcm2712-rpi-5-b.dtb" --initrd "$D/initramfs.cpio.gz" "$@" ;;
   orangepi5)
     fixture scripts/orangepi5-fixture.sh cache/orangepi5 Image initramfs.cpio.gz
     D=$C/orangepi5

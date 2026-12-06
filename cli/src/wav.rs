@@ -1,5 +1,6 @@
 //! `--audio-out FILE.wav`: what the guest plays on the I²S DAC, as a 16-bit stereo WAV file; and
-//! `--audio-in FILE.wav`, read as mono for a microphone.
+//! `--audio-in FILE.wav`, read as mono for a microphone (`read_mono`) or as it is, mono or
+//! stereo, for a stereo input (`read`).
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
@@ -52,7 +53,19 @@ pub fn read_mono(path: &str) -> Result<(u32, Vec<i16>), String> {
     parse_mono(&b).ok_or_else(|| format!("{path}: not a 16-bit PCM WAV file"))
 }
 
+/// A 16-bit PCM WAV file as its rate, channels (1 or 2) and interleaved samples; more than two
+/// channels are averaged to one.
+pub fn read(path: &str) -> Result<(u32, u8, Vec<i16>), String> {
+    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    parse(&b).ok_or_else(|| format!("{path}: not a 16-bit PCM WAV file"))
+}
+
 fn parse_mono(b: &[u8]) -> Option<(u32, Vec<i16>)> {
+    let (rate, ch, s) = parse(b)?;
+    Some((rate, s.chunks_exact(ch as usize).map(|f| (f.iter().map(|&v| v as i32).sum::<i32>() / ch as i32) as i16).collect()))
+}
+
+fn parse(b: &[u8]) -> Option<(u32, u8, Vec<i16>)> {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" { return None; }
     let (mut at, mut fmt) = (12, None);
     while at + 8 <= b.len() {
@@ -70,10 +83,10 @@ fn parse_mono(b: &[u8]) -> Option<(u32, Vec<i16>)> {
             }
             b"data" => {
                 let (rate, ch) = fmt?;
-                let s = body.chunks_exact(2 * ch)
-                    .map(|f| (f.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32).sum::<i32>() / ch as i32) as i16)
-                    .collect();
-                return Some((rate, s));
+                let s: Vec<i16> = body.chunks_exact(2 * ch).flat_map(|f| f.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]))).collect();
+                if ch <= 2 { return Some((rate, ch as u8, s)); }
+                let mono = s.chunks_exact(ch).map(|f| (f.iter().map(|&v| v as i32).sum::<i32>() / ch as i32) as i16).collect();
+                return Some((rate, 1, mono));
             }
             _ => {}
         }
@@ -96,6 +109,7 @@ mod tests {
         b.extend_from_slice(b"data\x08\0\0\0");
         for v in [100i16, 300, -2, -4] { b.extend_from_slice(&v.to_le_bytes()); }
         assert_eq!(super::parse_mono(&b), Some((22_050, vec![200, -3])));
+        assert_eq!(super::parse(&b), Some((22_050, 2, vec![100, 300, -2, -4])));
         assert_eq!(super::parse_mono(b"RIFF....WAVE"), None);
     }
 }

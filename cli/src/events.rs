@@ -8,7 +8,10 @@
 //!   stamped when the run loop collected it, at most one 1M-instruction slice after the
 //!   guest wrote it;
 //! - `script`: a `--script` step completed (`step`, the step's text);
-//! - `reset`: the machine was made afresh (guest reset or the script's `reset`).
+//! - `reset`: the machine was made afresh (guest reset or the script's `reset`);
+//! - `gpio`: a line the board watches changed (the Asimov 1 head's LED, buzzer and button):
+//!   `pin` (`GPIO17`), `name` (`led`), and `level` (0 or 1) or `tone_hz` (a toggling line's
+//!   frequency, 0 when it stops), stamped with the time of the change.
 //!
 //! `t` never decreases: after a reset the new machine's clock continues from where the old one
 //! stopped. A line still open at the end of the run is written as it is.
@@ -45,6 +48,20 @@ impl Events {
 
     pub(crate) fn script(&mut self, now: u64, step: &str) -> std::io::Result<()> {
         self.emit(now, "script", Some(("step", step)))
+    }
+
+    /// A watched GPIO line changed (at the event's own time): `pin`, `name`, and `level` (0 or 1)
+    /// or `tone_hz` (0: the tone stopped).
+    pub(crate) fn gpio(&mut self, ev: &crate::serial_board::GpioEvent) -> std::io::Result<()> {
+        let t = self.stamp(ev.t);
+        let (key, value) = match ev.change {
+            crate::serial_board::GpioChange::Level(l) => ("level", l as u32),
+            crate::serial_board::GpioChange::Tone(hz) => ("tone_hz", hz),
+        };
+        writeln!(self.out, "{{\"type\":\"gpio\",\"t\":{t},\"node\":1,\"seq\":{},\"pin\":\"{}\",\"name\":\"{}\",\"{key}\":{value}}}",
+                 self.seq, escape(&ev.pin), escape(ev.name))?;
+        self.seq += 1;
+        Ok(())
     }
 
     /// The machine was made afresh; `now` is the old machine's clock at the end.
@@ -159,5 +176,18 @@ mod tests {
             e.finish(0)
         });
         assert!(out[1].contains(r#""t":500"#), "{out:?}");
+    }
+    #[test]
+    fn gpio_changes_carry_the_pin_and_the_level_or_tone() {
+        use crate::serial_board::{GpioChange, GpioEvent};
+        let out = written(|e| {
+            e.gpio(&GpioEvent { t: 1_000, pin: "GPIO17".into(), name: "led", change: GpioChange::Level(true) })?;
+            e.gpio(&GpioEvent { t: 2_000, pin: "GPIO27".into(), name: "buzzer", change: GpioChange::Tone(2800) })?;
+            e.finish(3_000)
+        });
+        assert_eq!(out, [
+            r#"{"type":"gpio","t":1000,"node":1,"seq":0,"pin":"GPIO17","name":"led","level":1}"#,
+            r#"{"type":"gpio","t":2000,"node":1,"seq":1,"pin":"GPIO27","name":"buzzer","tone_hz":2800}"#,
+        ]);
     }
 }
