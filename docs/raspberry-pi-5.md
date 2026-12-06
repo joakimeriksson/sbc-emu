@@ -154,6 +154,18 @@ shows on the console after 21 s of virtual time (about 75 s on an M-series Mac).
 that fails is `rpi-eeprom-update` (there is no bootloader EEPROM). Nothing is written to the
 image file.
 
+The same works as a lock-step node: `--usb-drive` with `--net lockstep --lockstep ADDR` (on
+`pi5` and `asimov-head`). The stick's overlay starts from the image file on each run, so its
+reads are part of the deterministic run and a full OS boot from a stick replays like an
+initramfs boot. Tried with a Raspberry Pi OS trixie image on the `asimov-head` board, one 1 GbE
+wire to an `asimov-mcb` node and a third node under a 100 µs slice: systemd boots to its
+services in about 20 s of virtual time, NetworkManager's static address comes up on the wire and
+the two boards exchange UDP for the rest of the run (about 25 s of wall time per virtual second
+for the three nodes together on an M-series Mac; the head alone, under a 1 ms slice, about
+5 s). With `systemd.debug_shell=/dev/ttyAMA10` on the command line, a first boot's
+`systemd-firstboot` waits for answers on that console and the boot stops there: add
+`systemd.mask=systemd-firstboot.service`.
+
 ## Tested
 
 `scripts/pi5-shell.txt` passes (about 5 s):
