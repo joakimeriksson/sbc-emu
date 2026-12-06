@@ -111,7 +111,7 @@ fn pi5_refuses_the_devices_it_does_not_have_before_opening_images() {
     assert!(String::from_utf8(output.stderr).unwrap().contains("--smp takes 1..4"));
     // the RP1's Ethernet: --net as on the other boards
     let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--net", "bogus"]);
-    assert!(String::from_utf8(output.stderr).unwrap().contains("nat, local or none"));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("nat, local, none or lockstep"));
     let output = run(&["run", "--board", "pi5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--net", "local", "--hostfwd", "tcp::2222-:22"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
 }
@@ -155,4 +155,15 @@ fn asimov_mcb_lock_step_options_are_checked_before_booting() {
     let err = |args: &[&str]| String::from_utf8(run(args).stderr).unwrap();
     assert!(err(&["run", "--board", "asimov-mcb", "--kernel", kernel, "--cosim", "127.0.0.1:1", "--threads", "multi"]).contains("one thread"));
     assert!(err(&["run", "--board", "radxa-cm5", "--kernel", kernel, "--cosim", "127.0.0.1:1"]).contains("unsupported option '--cosim'"));
+}
+
+#[test]
+fn net_lockstep_needs_a_lockstep_kernel() {
+    // the port goes to a lock-step kernel's wire (docs/lockstep.md): without one it is refused
+    for board in ["pi5", "asimov-head", "radxa-cm5", "asimov-mcb"] {
+        let output = run(&["run", "--board", board, "--kernel", "/dev/null", "--net", "lockstep"]);
+        assert_eq!(output.status.code(), Some(1), "{board}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
+    }
 }

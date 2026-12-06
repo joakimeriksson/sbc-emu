@@ -81,6 +81,21 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn take_can_frames(&mut self) -> Vec<(&'static str, u64, CanFrame)> {
         Vec::new()
     }
+    /// The board's Ethernet ports given to a lock-step kernel (`--net lockstep`), by name; none
+    /// when its network goes elsewhere (or nowhere).
+    fn eth_ports(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// A frame from another node for Ethernet port `port` (whole, without FCS), now. Ok(false):
+    /// the MAC did not take it (receiver off, queue full). Err: no such port.
+    fn eth_send(&mut self, port: &str, _frame: &[u8]) -> Result<bool, String> {
+        Err(format!("this board has no Ethernet port {port} given to lock-step (--net lockstep)"))
+    }
+    /// The frames the board's MACs sent on those ports since the last call: (port, when (ns),
+    /// frame).
+    fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        Vec::new()
+    }
     /// Virtual time (ns) the next `run` does not go past (a co-simulation's next exchange).
     fn set_horizon(&mut self, _t: u64) {}
     /// The bus of the board's IMU a co-simulator can feed (`imu` in the hello), if it has one.
@@ -89,10 +104,12 @@ pub(crate) trait SerialBoard: gdb::Target {
     }
     /// A sample for the IMU at `t` (ns): angular rate (rad/s), specific force (m/s²), °C.
     fn imu_sample(&mut self, _t: u64, _gyro: [f64; 3], _accel: [f64; 3], _temp: f64) {}
-    /// The ports the board offers a lock-step kernel (`--lockstep`, lockstep.rs): its CAN buses
-    /// and its console.
+    /// The ports the board offers a lock-step kernel (`--lockstep`, lockstep.rs): its CAN buses,
+    /// its Ethernet ports given to it (`--net lockstep`) and its console.
     fn lockstep_ports(&self) -> Vec<lockstep::Port> {
-        self.can_buses().iter().map(|b| lockstep::Port::new(b, "can")).chain([lockstep::Port::new(lockstep::CONSOLE, "serial")]).collect()
+        let can = self.can_buses().iter().map(|b| lockstep::Port::new(b, "can"));
+        let eth = self.eth_ports().iter().map(|p| lockstep::Port::new(p, "eth"));
+        can.chain(eth).chain([lockstep::Port::new(lockstep::CONSOLE, "serial")]).collect()
     }
     /// The signals it takes in: its IMU's samples as `imu`, if it has one.
     fn lockstep_signals_in(&self) -> Vec<lockstep::Signal> {
@@ -312,6 +329,9 @@ impl RunConfig {
         let can_log = args.iter().any(|a| a == "--can-log");
         let events = arg(args, "--events").map(str::to_owned);
         let lockstep = lockstep::Options { connect: arg(args, "--lockstep").map(str::to_owned), record: arg(args, "--lockstep-record").map(str::to_owned), replay: arg(args, "--lockstep-replay").map(str::to_owned) };
+        if arg(args, "--net") == Some("lockstep") && !lockstep.active() {
+            return Err("--net lockstep gives the Ethernet port to a lock-step kernel: give --lockstep ADDR (or --lockstep-replay FILE) too".into());
+        }
         if lockstep.active() || lockstep.record.is_some() {
             lockstep::refused(args)?;
             if script.iter().any(|l| l.starts_with("wait-idle")) {
@@ -767,6 +787,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                         Ok(false) => ls.dropped += 1,
                         Err(e) => break 'run Err(format!("lockstep: {e}")),
                     },
+                    lockstep::Input::Eth { port, data } => match m.eth_send(&port, &data) {
+                        Ok(true) => ls.delivered += 1,
+                        Ok(false) => ls.dropped += 1,
+                        Err(e) => break 'run Err(format!("lockstep: {e}")),
+                    },
                     lockstep::Input::Serial { port, data } if port == lockstep::CONSOLE => {
                         pending.extend(data);
                         ls.delivered += 1;
@@ -808,6 +833,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             if can_log.len() > 1 << 20 { can_log.drain(..can_log.len() / 2); }
             can_log.push_str(&line);
             can_log.push('\n');
+        }
+        for (port, t, f) in m.take_eth_frames() {
+            if let Some(ls) = lockstep.as_mut() { ls.eth_frame(port, t, &f); }
         }
         for ev in m.take_gpio_events() {
             let line = ev.to_string();

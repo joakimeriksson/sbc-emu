@@ -56,6 +56,8 @@ pub(crate) const IMU: Signal = Signal {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Input {
     Frame { port: String, frame: CanFrame },
+    /// a whole Ethernet frame (destination, source, EtherType, payload; no preamble, no FCS)
+    Eth { port: String, data: Vec<u8> },
     Serial { port: String, data: Vec<u8> },
     Signal { name: String, value: Vec<f64> },
 }
@@ -178,6 +180,13 @@ impl Lockstep {
         let t = self.stamp(t);
         self.frames_out += 1;
         self.out.push((t, frame_event(port, t, f)));
+    }
+
+    /// An Ethernet frame the board's MAC sent at machine time `t` (whole, without FCS).
+    pub(crate) fn eth_frame(&mut self, port: &str, t: u64, data: &[u8]) {
+        let t = self.stamp(t);
+        self.frames_out += 1;
+        self.out.push((t, eth_event(port, t, data)));
     }
 
     /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
@@ -565,10 +574,20 @@ pub(crate) fn frame_event(port: &str, t: u64, f: &CanFrame) -> String {
     s + &format!(r#","data":"{}"}}"#, hex(&f.data))
 }
 
+/// An Ethernet frame as a `frame` event: the whole L2 frame as hex.
+pub(crate) fn eth_event(port: &str, t: u64, data: &[u8]) -> String {
+    format!(r#"{{"type":"frame","t":{t},"port":{},"kind":"eth","data":"{}"}}"#, quote(port), hex(data))
+}
+
 /// One of a step's inputs: its time and what it is.
 fn parse_input(j: &Json) -> Option<(u64, Input)> {
     let t = j.get("t")?.u64()?;
     let input = match j.get("type")?.str()? {
+        "frame" if j.get("kind").and_then(Json::str) == Some("eth") => {
+            // at least the header: destination, source, EtherType
+            let data = unhex(j.get("data")?.str()?).filter(|d| d.len() >= 14)?;
+            Input::Eth { port: j.get("port")?.str()?.to_owned(), data }
+        }
         "frame" => {
             if j.get("kind").and_then(Json::str).is_some_and(|k| k != "can") {
                 return None;

@@ -40,6 +40,19 @@ impl SerialBoard for Machine {
     /// `--audio-out`: what the guest plays on the USB sound card (the PCM2900C).
     fn capture_audio(&mut self) -> bool { self.usb_audio().map(|a| a.keep_output = true).is_some() }
     fn take_audio(&mut self) -> (u32, Vec<i16>) { self.usb_audio().map(|a| a.take_output()).unwrap_or_default() }
+    /// `--net lockstep`: the RP1's Ethernet port as `eth0`.
+    fn eth_ports(&self) -> &'static [&'static str] {
+        if self.soc.wire.is_some() { &["eth0"] } else { &[] }
+    }
+    fn eth_send(&mut self, port: &str, frame: &[u8]) -> Result<bool, String> {
+        if port != "eth0" || self.soc.wire.is_none() { return Err(format!("no Ethernet port {port} given to lock-step (eth0 with --net lockstep)")); }
+        Ok(self.wire_receive(frame))
+    }
+    fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        self.take_wire_sent().into_iter().map(|(t, f)| ("eth0", t, f)).collect()
+    }
+    fn set_horizon(&mut self, t: u64) { self.horizon = t; }
+    fn next_wake(&mut self) -> Option<u64> { Machine::next_wake(self) }
     fn report(&self, tag: &str) {
         let pcs: Vec<String> = self.cpus.iter().zip(&self.state).map(|(c, s)| format!("{:#x}{}", c.pc, if *s == CoreState::Off { "(off)" } else { "" })).collect();
         eprintln!("[{tag}] pc={} insns={} virtual={:.3}s irqs={} exceptions={}", pcs.join(","), self.instret(), self.now() as f64 / 1e9, self.irqs, self.exceptions);
@@ -89,7 +102,7 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let camera_source = if head { arg(args, "--camera-source") } else { None };
     let camera = head && args.iter().any(|a| a == "--camera");
     let net = arg(args, "--net").unwrap_or("nat");
-    if !matches!(net, "nat" | "local" | "none") { return Err(format!("--net {net}: nat, local or none")); }
+    if !matches!(net, "nat" | "local" | "none" | "lockstep") { return Err(format!("--net {net}: nat, local, none or lockstep")); }
     let mut forwards = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if a != "--hostfwd" { continue; }
@@ -132,7 +145,12 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
             }
         }
         if !args.iter().any(|a| a == "--no-jit") { m.enable_jit(); }
-        if net != "none" { m.connect_network(net == "nat", trace_net); }
+        match net {
+            "none" => {}
+            // the RP1's port is a lock-step kernel's eth0 (docs/lockstep.md)
+            "lockstep" => m.connect_wire(),
+            _ => m.connect_network(net == "nat", trace_net),
+        }
         for &(host, guest_port) in &forwards { m.forward_tcp(host, guest_port)?; }
         Ok(m)
     };

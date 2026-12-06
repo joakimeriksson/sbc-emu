@@ -19,7 +19,7 @@ impl Default for CoreState {
 
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::save_ram(w, ram);
         uart.save(w);
         mmc.save(w);
@@ -47,7 +47,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::load_ram(r, ram)?;
         uart.load(r)?;
         mmc.load(r)?;

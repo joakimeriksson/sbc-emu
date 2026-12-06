@@ -32,6 +32,17 @@ impl SerialBoard for rk3588::Machine {
         if self.board != rk3588::BoardModel::AsimovMcb { return Vec::new() }
         self.soc.take_can_sent().into_iter().map(|(bus, t, f)| (rk3588::asimov_mcb::BUS_NAMES[bus], t, f)).collect()
     }
+    /// `--net lockstep`: the GMAC's port as `eth0`.
+    fn eth_ports(&self) -> &'static [&'static str] {
+        if self.soc.wire.is_some() { &["eth0"] } else { &[] }
+    }
+    fn eth_send(&mut self, port: &str, frame: &[u8]) -> Result<bool, String> {
+        if port != "eth0" || self.soc.wire.is_none() { return Err(format!("no Ethernet port {port} given to lock-step (eth0 with --net lockstep)")); }
+        Ok(self.wire_receive(frame))
+    }
+    fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        self.take_wire_sent().into_iter().map(|(t, f)| ("eth0", t, f)).collect()
+    }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
     fn next_wake(&mut self) -> Option<u64> { rk3588::Machine::next_wake(self) }
     fn imu_bus(&self) -> Option<&'static str> {
@@ -124,7 +135,7 @@ fn execute(args:&[String])->Result<(),String> {
         if let Some(path)=arg(args,"--usb-drive") {
             m.attach_usb_drive(Box::new(crate::disk::CowFile::open(path).map_err(|e|format!("{path}: {e}"))?));
         }
-        if net != "none" { m.connect_network(net == "nat", false); }
+        match net { "none"=>{}, "lockstep"=>m.connect_wire(), _=>m.connect_network(net == "nat", false) }
         m.soc.mmc.card.disk=disk.clone().map(|d|Box::new(d) as Box<dyn emu_core::disk::Disk>);
         if restore && !restored.replace(true) {
             // nothing: the snapshot has it all
@@ -159,7 +170,7 @@ fn smp(args:&[String])->Result<usize,String> {
 }
 fn net(args:&[String])->Result<&str,String> {
     let net=arg(args,"--net").unwrap_or("nat");
-    if ["none","local","nat"].contains(&net) {Ok(net)} else {Err("--net must be none, local or nat".into())}
+    if ["none","local","nat","lockstep"].contains(&net) {Ok(net)} else {Err("--net must be none, local, nat or lockstep".into())}
 }
 
 pub(crate) fn run_cm5(args:&[String])->ExitCode {
@@ -201,7 +212,7 @@ fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
         m.multi=multi;
         if mcb { m.soc.wire_asimov_mcb(); }
         for &(k,cs) in &loopbacks { m.soc.spi[k].devices[cs]=Some(Box::new(rk3588::spi::Loopback)); }
-        if net != "none" { m.connect_network(net == "nat", false); }
+        match net { "none"=>{}, "lockstep"=>m.connect_wire(), _=>m.connect_network(net == "nat", false) }
         if restore && !restored.replace(true) {
             // nothing: the snapshot has it all
         } else if let Some(kernel)=kernel.as_ref() {

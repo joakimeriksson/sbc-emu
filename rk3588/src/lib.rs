@@ -65,6 +65,10 @@ pub struct Soc {
     pub gpu: gpu::Gpu,
     pub gmac: gmac::Gmac,
     pub net: Option<sbc_net::net::VirtualNet>,
+    /// the Ethernet port wired to something outside the machine (a lock-step kernel's link,
+    /// `Machine::connect_wire`) instead of `net`: the frames the guest sent, each with its time
+    /// (ns), until the host takes them
+    pub wire: Option<Vec<(u64, Vec<u8>)>>,
     pub gic: gic::Gic,
     pub display: display::Display,
     pub xhci: xhci::Xhci,
@@ -236,6 +240,9 @@ impl Soc {
                 self.next_net_poll = now.saturating_add(1_000_000);
             }
             self.gmac.service(&mut self.ram);
+        } else if let Some(wire) = &mut self.wire {
+            // sent now: the doorbell's write made the machine look at its devices at once
+            wire.extend(std::mem::take(&mut self.gmac.tx_out).into_iter().map(|f| (now, f)));
         } else { self.gmac.tx_out.clear(); }
         self.xhci.tick(now,&mut self.ram,&mut self.usb);
         self.audio.service(now,&mut self.ram);
@@ -372,7 +379,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
@@ -403,6 +410,27 @@ impl Machine {
         let _ = nat;
         self.soc.gmac.phy.set_link(true);
         self.soc.net = Some(net);
+    }
+    /// Wire the Ethernet port to something outside the machine (a lock-step kernel's link): the
+    /// link is up, the frames the guest sends wait in `soc.wire` (`take_wire_sent`), frames come
+    /// in through `wire_receive`. Nothing answers on its own: no DHCP, no gateway.
+    pub fn connect_wire(&mut self) {
+        self.soc.gmac.phy.set_link(true);
+        self.soc.net = None;
+        self.soc.wire = Some(Vec::new());
+    }
+    /// The frames the guest sent on the wired port since the last call, each with its time (ns).
+    pub fn take_wire_sent(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.soc.wire.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+    /// A frame from the wire (whole, without FCS) for the MAC, now. False: the port is not
+    /// wired, the receiver is off, or its queue is full (the frame is lost, as on a real link).
+    pub fn wire_receive(&mut self, frame: &[u8]) -> bool {
+        if self.soc.wire.is_none() || !self.soc.gmac.receiving() { return false; }
+        let n = self.soc.gmac.rx_queue.len();
+        sbc_net::net::enqueue_bounded(&mut self.soc.gmac.rx_queue, [frame.to_vec()]);
+        self.soc.dirty = true;
+        self.soc.gmac.rx_queue.len() > n
     }
     pub fn now(&self)->u64 {self.now.max(self.cpus[self.cur].now_ns())}
     /// Hand the HDMI output over as the firmware's framebuffer at the top of RAM.
@@ -742,6 +770,28 @@ mod tests {
         (c.el, c.pc, c.x[0]) = (1, 0x10000, SLOTS);
         m.cpu_on(0, 1, 0x10000, SLOTS + 8);
         Some(m)
+    }
+
+    /// `--net lockstep`: what the guest sends waits with its time; a frame from the wire goes
+    /// to the MAC only while its receiver is on.
+    #[test]
+    fn a_wired_port_keeps_sent_frames_with_their_time() {
+        let mut m = Machine::with_cpus(128 << 20, 1).unwrap();
+        m.connect_wire();
+        assert!(m.soc.net.is_none());
+        assert!(!m.wire_receive(&[0; 60]), "the receiver is off");
+        m.soc.gmac.tx_out.push(vec![1; 60]);
+        m.soc.service(5_000);
+        assert_eq!(m.take_wire_sent(), vec![(5_000, vec![1; 60])]);
+        assert!(m.take_wire_sent().is_empty());
+        m.soc.gmac.write(0x1108, 1);
+        assert!(m.wire_receive(&[2; 60]));
+        assert_eq!(m.soc.gmac.rx_queue.len(), 1);
+        // not wired: nothing is kept, nothing taken
+        let mut n = Machine::with_cpus(128 << 20, 1).unwrap();
+        n.soc.gmac.tx_out.push(vec![1; 60]);
+        n.soc.service(5_000);
+        assert!(n.take_wire_sent().is_empty() && !n.wire_receive(&[2; 60]));
     }
 
     fn word(m: &Machine, a: u64) -> u64 { u64::from_le_bytes(m.soc.ram[a as usize..a as usize + 8].try_into().unwrap()) }

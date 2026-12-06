@@ -25,9 +25,12 @@ default), `--append` (the kernel command line), `--dump-dtb`, `--restore`/`--sna
 `--script`, `--timeout`, `--no-jit`, and for the Ethernet port `--net nat|local|none` (as on
 the other boards: `nat`, the default, relays the guest's TCP and UDP to the host's network;
 `local` is sbc-net's virtual network alone, its gateway, DHCP and DNS; `none` leaves the cable
-out) and `--hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT`. `SBC_TRACE_NET=1` logs
+out; `lockstep` plugs it into a lock-step kernel's wire as the port `eth0`, with `--lockstep`:
+[lockstep.md](lockstep.md) "Ethernet") and `--hostfwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT`. `SBC_TRACE_NET=1` logs
 frames. In a script, `gpio GPIO17 1|0|float` drives an RP1 GPIO from outside. The cores take turns on one host thread (no
-`--threads multi` yet), so a run is repeatable.
+`--threads multi` yet), so a run is repeatable. The board is a lock-step node like the others
+(`--lockstep`, [lockstep.md](lockstep.md)); it stops at the kernel's horizon and tells it its
+next wake-up, so inputs reach it at their exact time.
 
 ## What is modelled
 

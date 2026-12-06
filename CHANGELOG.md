@@ -12,6 +12,13 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Lock-step Ethernet (`--net lockstep`, docs/lockstep.md): a board's Ethernet port becomes the
+  port `eth0` (kind `eth`) of an Agent Simulation Protocol co-simulation kernel (`--lockstep`):
+  the frames the guest sends go out as `frame` events stamped when the MAC sent them, frames in
+  reach the MAC at their time. The Radxa CM5, the Asimov 1 motion control board and the Orange
+  Pi 5 (RK3588 GMAC), the Raspberry Pi 5 and the Asimov 1 head (RP1 macb). The Raspberry Pi 5
+  now stops at a lock-step kernel's horizon and reports its next wake-up, as the RK3588 boards
+  do, so it is a full lock-step node.
 - Raspberry Pi 5 Model B (`--board pi5`, experimental): the BCM2712 without its RP1, four
   Cortex-A76 cores, the GIC-400, the generic timer, the debug UART (`uart10`, ttyAMA10) and the
   RNG200. Raspberry Pi's own Pi 5 kernel (`kernel_2712.img`) boots to a shell from an initramfs

@@ -210,7 +210,7 @@ fn inputs_parse_and_bad_ones_are_refused() {
     let j = |s: &str| Json::parse(s).unwrap();
     assert_eq!(parse_input(&j(r#"{"type":"signal","t":3,"name":"speed","value":1.5}"#)), Some((3, Input::Signal { name: "speed".into(), value: vec![1.5] })));
     assert_eq!(parse_input(&j(r#"{"type":"serial","t":3,"port":"console","data":"0a"}"#)), Some((3, Input::Serial { port: "console".into(), data: vec![10] })));
-    for bad in [r#"{"type":"frame","t":1,"port":"p","kind":"eth","data":""}"#, r#"{"type":"serial","t":1,"port":"p","data":"0"}"#, r#"{"type":"signal","name":"x","value":1}"#, r#"{"type":"tx","t":1}"#] {
+    for bad in [r#"{"type":"frame","t":1,"port":"p","kind":"eth","data":""}"#, r#"{"type":"frame","t":1,"port":"p","kind":"eth","data":"0102"}"#, r#"{"type":"frame","t":1,"port":"p","kind":"lin","data":"00"}"#, r#"{"type":"serial","t":1,"port":"p","data":"0"}"#, r#"{"type":"signal","name":"x","value":1}"#, r#"{"type":"tx","t":1}"#] {
         assert_eq!(parse_input(&j(bad)), None, "{bad}");
     }
     let f = CanFrame { id: 0x1234_5678, extended: true, rtr: false, fd: true, brs: true, data: vec![1, 2, 0xff] };
@@ -236,4 +236,35 @@ fn session_lines_lose_their_session_fields() {
     assert_eq!(without_session_fields(&j), r#"{"type":"step","t":5,"in":[{"type":"signal","t":5,"name":"imu","value":[0.5,-1]}]}"#);
     assert!(same(&j, &Json::parse(r#"{"type":"step","t":5,"in":[{"type":"signal","t":5,"name":"imu","value":[0.5,-1]}]}"#).unwrap()));
     assert!(!same(&j, &Json::parse(r#"{"type":"step","t":6,"in":[]}"#).unwrap()));
+}
+
+#[test]
+fn ethernet_frames_go_both_ways_whole() {
+    // a broadcast ARP request, 42 bytes: the whole L2 frame, no FCS
+    let arp = "ffffffffffff02000000000108060001080006040001020000000001c0a80001000000000000c0a80002";
+    let (addr, k) = kernel(vec![
+        format!(r#"{{"type":"step","t":1000000,"in":[{{"type":"frame","t":250000,"port":"eth0","kind":"eth","data":"{arp}"}}]}}"#),
+        r#"{"type":"stop","t":1000000,"reason":"x"}"#.into(),
+    ]);
+    let ports = vec![Port::new("eth0", "eth"), Port::new(CONSOLE, "serial")];
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports, &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
+    // the frame stops the guest at its time and is handed over whole
+    assert_eq!(ls.horizon(), 250_000);
+    assert!(ls.due(249_999).is_empty());
+    let frame = unhex(arp).unwrap();
+    assert_eq!(ls.due(250_000), vec![(250_000, Input::Eth { port: "eth0".into(), data: frame.clone() })]);
+    // the answer goes out stamped when the MAC sent it (one past T is clamped to T)
+    ls.eth_frame("eth0", 600_000, &frame);
+    ls.eth_frame("eth0", 1_000_500, &frame[..14]);
+    assert_eq!(ls.exchange(1_000_000, None).unwrap(), Next::Stop("x".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[0].contains(r#""ports":[{"name":"eth0","kind":"eth"},{"name":"console","kind":"serial"}]"#), "{}", seen[0]);
+    assert_eq!(seen[1], format!(concat!(r#"{{"type":"done","t":1000000,"wake":2000000,"out":["#,
+        r#"{{"type":"frame","t":600000,"port":"eth0","kind":"eth","data":"{}"}},"#,
+        r#"{{"type":"frame","t":1000000,"port":"eth0","kind":"eth","data":"{}"}}]}}"#), arp, &arp[..28]));
+    assert_eq!(ls.frames_out, 2);
+    // an event read back is the same frame
+    let j = Json::parse(&eth_event("eth0", 7, &frame)).unwrap();
+    assert_eq!(parse_input(&j), Some((7, Input::Eth { port: "eth0".into(), data: frame })));
 }

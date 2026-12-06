@@ -18,7 +18,7 @@ impl Default for CoreState {
 
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, wire: _, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
         snap::save_ram(w, ram);
         uart.save_state(w);
         gic.save_state(w);
@@ -33,7 +33,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, wire: _, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
         snap::load_ram(r, ram)?;
         uart.load_state(r)?;
         gic.load_state(r)?;
@@ -59,7 +59,7 @@ impl Machine {
 
     /// The state in a snapshot, unpacked.
     pub fn state(&self) -> Vec<u8> {
-        let Self { cpus, state, dtb: _, soc, now, cur, next_check, round_end, irqs, exceptions, breakpoints: _ } = self;
+        let Self { cpus, state, dtb: _, soc, now, cur, next_check, round_end, horizon: _, irqs, exceptions, breakpoints: _ } = self;
         let mut w = W::default();
         w.u32(cpus.len() as u32);
         now.save(&mut w);
