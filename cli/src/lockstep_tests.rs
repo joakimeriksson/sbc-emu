@@ -57,7 +57,7 @@ fn hello_is_answered_with_the_ports_and_signals() {
 #[test]
 fn a_step_delivers_inputs_at_their_time_and_answers_at_its_end() {
     let (addr, k) = kernel(vec![
-        r#"{"type":"step","t":1000000,"in":[{"type":"frame","t":500000,"port":"can_a","kind":"can","id":5,"ext":true,"data":"0102"},{"type":"signal","t":0,"name":"imu","value":[0,0,0,0,0,9.81,25]}]}"#.into(),
+        r#"{"type":"step","t":1000000,"in":[{"type":"frame","t":500000,"port":"can_a","kind":"can","can_id":5,"ext":true,"data":"0102"},{"type":"signal","t":0,"name":"imu","value":[0,0,0,0,0,9.81,25]}]}"#.into(),
         r#"{"type":"step","t":3000000,"in":[{"type":"serial","t":1000000,"port":"console","data":"6c730d"}]}"#.into(),
         r#"{"type":"stop","t":3000000,"reason":"completed"}"#.into(),
     ]);
@@ -87,11 +87,12 @@ fn a_step_delivers_inputs_at_their_time_and_answers_at_its_end() {
     assert_eq!(ls.exchange(3_000_000, Some(3_000_000)).unwrap(), Next::Stop("completed".into()));
     let seen = k.join().unwrap();
     assert_eq!(seen[1], concat!(r#"{"type":"done","t":1000000,"wake":2500000,"out":["#,
-        r#"{"type":"frame","t":700000,"port":"can_a","kind":"can","id":23,"data":"aa"},"#,
-        r#"{"type":"frame","t":1000000,"port":"can_a","kind":"can","id":24,"data":""},"#,
+        r#"{"type":"frame","t":700000,"port":"can_a","kind":"can","can_id":23,"data":"aa"},"#,
         r#"{"type":"serial","t":800000,"port":"console","data":"4c696e75780d0a6c6f67"},"#,
         r#"{"type":"log","t":800000,"line":"Linux"},"#,
-        r#"{"type":"script","t":900000,"step":"wait-serial Linux"}]}"#));
+        r#"{"type":"script","t":900000,"step":"wait-serial Linux"},"#,
+        // in time order: the frame sent past T is clamped to T, so it comes last
+        r#"{"type":"frame","t":1000000,"port":"can_a","kind":"can","can_id":24,"data":""}]}"#));
     assert_eq!(seen[2], r#"{"type":"done","t":3000000,"wake":4000000,"out":[]}"#);
 }
 
@@ -99,7 +100,7 @@ fn a_step_delivers_inputs_at_their_time_and_answers_at_its_end() {
 fn late_inputs_are_delivered_at_once_and_counted() {
     let (addr, k) = kernel(vec![
         r#"{"type":"step","t":1000000,"in":[]}"#.into(),
-        r#"{"type":"step","t":2000000,"in":[{"type":"frame","t":400000,"port":"can_a","id":1,"data":""}]}"#.into(),
+        r#"{"type":"step","t":2000000,"in":[{"type":"frame","t":400000,"port":"can_a","can_id":1,"data":""}]}"#.into(),
         r#"{"type":"stop","t":2000000,"reason":"x"}"#.into(),
     ]);
     let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 0).unwrap();
@@ -144,7 +145,7 @@ fn a_restored_machine_maps_its_clock_to_the_kernels() {
 fn record_and_replay() {
     let rec = temp("rec");
     let script = vec![
-        r#"{"type":"step","t":1000000,"in":[{"type":"frame","t":0,"port":"can_a","id":9,"data":"01"}]}"#.to_owned(),
+        r#"{"type":"step","t":1000000,"in":[{"type":"frame","t":0,"port":"can_a","can_id":9,"data":"01"}]}"#.to_owned(),
         r#"{"type":"step","t":2000000,"in":[]}"#.to_owned(),
         r#"{"type":"stop","t":2000000,"reason":"completed"}"#.to_owned(),
     ];
@@ -191,7 +192,7 @@ fn record_and_replay() {
 fn a_finished_guest_answers_quietly_until_stop() {
     let (addr, k) = kernel(vec![
         r#"{"type":"step","t":1000000,"in":[]}"#.into(),
-        r#"{"type":"step","t":9000000,"in":[{"type":"frame","t":8000000,"port":"can_a","id":1,"data":""}]}"#.into(),
+        r#"{"type":"step","t":9000000,"in":[{"type":"frame","t":8000000,"port":"can_a","can_id":1,"data":""}]}"#.into(),
         r#"{"type":"stop","t":9000000,"reason":"completed"}"#.into(),
     ]);
     let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 0).unwrap();
@@ -214,7 +215,7 @@ fn inputs_parse_and_bad_ones_are_refused() {
     }
     let f = CanFrame { id: 0x1234_5678, extended: true, rtr: false, fd: true, brs: true, data: vec![1, 2, 0xff] };
     let e = frame_event("can_bms", 42, &f);
-    assert_eq!(e, r#"{"type":"frame","t":42,"port":"can_bms","kind":"can","id":305419896,"ext":true,"fd":true,"brs":true,"data":"0102ff"}"#);
+    assert_eq!(e, r#"{"type":"frame","t":42,"port":"can_bms","kind":"can","can_id":305419896,"ext":true,"fd":true,"brs":true,"data":"0102ff"}"#);
     assert_eq!(parse_input(&j(&e)), Some((42, Input::Frame { port: "can_bms".into(), frame: f })));
 }
 

@@ -67,7 +67,9 @@ The node connects (its standard input and output are its console); the kernel sp
    cores take turns on one thread; idle time is skipped to the next deadline or input), delivers
    each input when the guest's clock reaches its `t` (the machine stops there: `set_horizon`),
    and answers `{"type":"done","t":T,"wake":W,"out":[...]}` with everything that happened since
-   the previous step, every stamp inside `[T_prev, T]`. An input stamped before the step started
+   the previous step, every stamp inside `[T_prev, T]` and the list in time order (a node's
+   events never go back in time; a frame is stamped when the controller sent it, console output
+   when the run loop collected it). An input stamped before the step started
    is delivered at once and counted.
    `wake` is the board's next timer or device deadline (`next_wake`) when every core sleeps, else
    `T + slice_ns`; never null while the guest runs. A board that cannot tell (`next_wake` is
@@ -79,7 +81,7 @@ Events, each with `t`:
 
 | `type` | dir | fields |
 |---|---|---|
-| `frame` | in, out | `port, kind:"can", id, ext, rtr, fd, brs, data` (hex; false booleans left out). In: the board's controller takes it (`can_send`) or it is dropped and counted |
+| `frame` | in, out | `port, kind:"can", can_id, ext, rtr, fd, brs, data` (hex; false booleans left out; `can_id` is the arbitration ID, 11-bit or 29-bit with `ext`: on the protocol stream `id` is a request's id and events never carry one). In: the board's controller takes it (`can_send`) or it is dropped and counted |
 | `serial` | in, out | `port, data` (hex). Out: the console's bytes as the guest wrote them. In on `console`: typed into the console as a `--script` `serial` step would |
 | `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`) |
 | `log` | out | `line`: one console line (without the line end), as `--events` has them |
