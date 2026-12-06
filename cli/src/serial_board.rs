@@ -58,6 +58,16 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn set_gpio(&mut self, pin: &str, _level: Option<bool>) -> Result<(), String> {
         Err(format!("this board has no gpio script command (pin {pin})"))
     }
+    /// Press or release the board's button (the `button press|release` script command). Err:
+    /// the board has none.
+    fn press_button(&mut self, _down: bool) -> Result<(), String> {
+        Err("this board has no button".into())
+    }
+    /// What the guest did to the lines the board watches (an LED, a buzzer, a button) since the
+    /// last call.
+    fn take_gpio_events(&mut self) -> Vec<GpioEvent> {
+        Vec::new()
+    }
     /// The board's CAN buses, by name (none: no CAN).
     fn can_buses(&self) -> &'static [&'static str] {
         &[]
@@ -104,6 +114,35 @@ pub(crate) trait SerialBoard: gdb::Target {
     /// lock-step kernel then wakes it every slice).
     fn next_wake(&mut self) -> Option<u64> {
         None
+    }
+}
+
+/// A watched GPIO line changed (`SerialBoard::take_gpio_events`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GpioEvent {
+    /// virtual time (ns)
+    pub t: u64,
+    /// the board's name for the line (GPIO17) and what is on it (led)
+    pub pin: String,
+    pub name: &'static str,
+    pub change: GpioChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpioChange {
+    Level(bool),
+    /// the line toggles at this many Hz (0: it stopped)
+    Tone(u32),
+}
+
+impl std::fmt::Display for GpioEvent {
+    /// `GPIO17 (led) -> 1`, `GPIO27 (buzzer) tone 2800 Hz`, `GPIO27 (buzzer) tone off`
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.change {
+            GpioChange::Level(l) => write!(f, "{} ({}) -> {}", self.pin, self.name, l as u8),
+            GpioChange::Tone(0) => write!(f, "{} ({}) tone off", self.pin, self.name),
+            GpioChange::Tone(hz) => write!(f, "{} ({}) tone {hz} Hz", self.pin, self.name),
+        }
     }
 }
 
@@ -255,7 +294,7 @@ impl RunConfig {
             .map_err(|_| "invalid --timeout")?;
         let script = crate::script::load(arg(args, "--script")).map_err(|e| e.to_string())?;
         for line in &script {
-            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio" | "can" | "wait-can")) {
+            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio" | "can" | "wait-can" | "button" | "wait-gpio")) {
                 return Err(format!("unsupported script command: {line}"));
             }
         }
@@ -364,6 +403,8 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     // the CAN buses' traffic, for wait-can (and --can-log)
     let mut can_log = String::new();
     let print_can = config.can_log;
+    // the watched GPIO lines' changes, for wait-gpio
+    let mut gpio_log = String::new();
     // how much of `serial` the current wait-serial has searched without a match (searching
     // all of it again on every pass made long boots quadratic)
     let mut searched = 0usize;
@@ -581,6 +622,20 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                     m.set_gpio(pin, level).map_err(|e| format!("script: {line}: {e}"))?;
                     true
                 }
+                // button press|release: the board's button (the Asimov 1 head's HAT: GPIO4 low while pressed)
+                "button" => {
+                    let down = match rest.trim() { "press" | "down" => true, "release" | "up" => false, _ => return Err(format!("script: {line} (button press|release)")) };
+                    m.press_button(down).map_err(|e| format!("script: {line}: {e}"))?;
+                    true
+                }
+                // wait-gpio TEXT: until a watched line's change has TEXT ("GPIO17 (led) -> 1")
+                "wait-gpio" => match gpio_log.find(rest) {
+                    Some(position) => {
+                        gpio_log.drain(..position + rest.len());
+                        true
+                    }
+                    None => false,
+                },
                 "sleep" => {
                     let seconds: f64 = rest.trim().parse().map_err(|_| format!("script: {line}"))?;
                     sleep_until = Some(m.now().saturating_add((seconds * 1e9) as u64));
@@ -753,6 +808,16 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             if can_log.len() > 1 << 20 { can_log.drain(..can_log.len() / 2); }
             can_log.push_str(&line);
             can_log.push('\n');
+        }
+        for ev in m.take_gpio_events() {
+            let line = ev.to_string();
+            eprintln!("\r[{tag}] gpio {line} at t={:.6}s\r", ev.t as f64 / 1e9);
+            if gpio_log.len() > 1 << 20 { gpio_log.drain(..gpio_log.len() / 2); }
+            gpio_log.push_str(&line);
+            gpio_log.push('\n');
+            if let Some(e) = events.as_mut() {
+                e.gpio(&ev).map_err(|e| format!("--events: {e}"))?;
+            }
         }
         let bytes = m.host().take_serial_output();
         if !bytes.is_empty() {

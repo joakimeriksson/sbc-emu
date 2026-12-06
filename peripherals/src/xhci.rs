@@ -137,6 +137,12 @@ pub struct Xhci {
     pub trace: bool,
 }
 
+// Snapshots: everything but the port layout (the board's) and the trace switch.
+emu_core::snap_struct!(Ep { state, deq, ccs, isoch, period, next, active });
+emu_core::snap_struct!(Slot { enabled, port, eps });
+emu_core::snap_struct!(Port { sc, pmsc, dev });
+emu_core::snap_struct!(Xhci { usbcmd, usbsts, dnctrl, config, crcr, cmd_deq, cmd_ccs, crr, dcbaap, ready, iman, imod, irq_hold, erstsz, erstba, erdp, stopping, pending, ev_seg, ev_idx, ev_pcs, slots, now, next_poll, transfers } fixed { ports } skip { layout, trace });
+
 fn rd32(ram: &Dma, a: u64) -> u32 { ram.get(a, 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) }
 fn rd64(ram: &Dma, a: u64) -> u64 { rd32(ram, a) as u64 | (rd32(ram, a.wrapping_add(4)) as u64) << 32 }
 fn wr32(ram: &mut Dma, a: u64, v: u32) { if let Some(b) = ram.slice(a, 4) { b.copy_from_slice(&v.to_le_bytes()); } }

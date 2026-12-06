@@ -1,0 +1,42 @@
+# The Raspberry Pi 5's RP1, behind pcie2 (scripts/pi5-fixture.sh):
+#   sbc-emu run --board pi5 --kernel cache/pi5/Image --initrd cache/pi5/initramfs.cpio.gz \
+#     --net local --script scripts/pi5-rp1.txt
+# Proves the PCIe link and the RP1 on it (lspci), its interrupts as MSI-X through MIP0, the
+# Ethernet port (macb) on the virtual network (a DHCP lease, then a TCP exchange with the
+# gateway: with --net local it refuses the connection, which takes a round trip), both USB
+# hosts (dwc3 + xhci: two root hubs each, the emulated keyboard and tablet), and the GPIO
+# controller (54 named lines, an input driven from outside, an edge interrupt).
+wait-serial pi5#
+serial printf 'RP1_%s' $(lspci -n | grep -c '1de4:0001'); echo\r
+wait-serial RP1_1
+serial lspci | grep -i rp1; printf 'BRIDGE_%s' $(lspci -n | grep -c '14e4:2712'); echo\r
+wait-serial BRIDGE_1
+serial ip link show eth0 | grep -q 'link/ether 2c:cf:67:00:00:05' && printf 'ETH0_%s' OK; echo\r
+wait-serial ETH0_OK
+serial ip link set eth0 up; udhcpc -i eth0 -n -q -t 5 2>&1 | tail -1; printf 'LEASE_%s' $(ip -4 addr show eth0 | grep -c 'inet .*/24'); echo\r
+wait-serial LEASE_1
+serial GW=$(ip route | awk '/default/{print $3}'); wget -T 3 -q -O /dev/null http://$GW:81/\r
+wait-serial Connection refused
+serial printf 'ETH_IRQS_%s' $(awk '/eth0/{print ($2+$3+$4+$5 > 0)}' /proc/interrupts); echo\r
+wait-serial ETH_IRQS_1
+serial lsusb; printf 'ROOT_HUBS_%s' $(lsusb | grep -c '1d6b:000[23]'); echo\r
+wait-serial ROOT_HUBS_4
+serial printf 'USB_DEVS_%s' $(lsusb | grep -c '1209:000[12]'); echo\r
+wait-serial USB_DEVS_2
+serial gpioinfo | head -4; printf 'GPIO_LINES_%s' $(gpioinfo -c gpiochip0 | grep -c '^\s*line'); echo\r
+wait-serial GPIO_LINES_54
+serial gpioinfo -c gpiochip0 | grep -q '"GPIO17"' && gpioinfo -c gpiochip0 | grep -q '"ETH_RST_N"' && printf 'GPIO_NAMES_%s' OK; echo\r
+wait-serial GPIO_NAMES_OK
+# GPIO17 (pin 11 of the 40-pin header) driven low from outside, then an edge as it rises
+gpio GPIO17 0
+serial gpioget -c gpiochip0 17\r
+wait-serial "17"=inactive
+serial gpiomon -c gpiochip0 -e rising -n 1 17 & sleep 1; printf 'ARM%s' ED; echo\r
+wait-serial ARMED
+gpio GPIO17 1
+serial wait; printf 'GPIO_EDGE_%s' OK; echo\r
+wait-serial GPIO_EDGE_OK
+serial gpioget -c gpiochip0 17\r
+wait-serial "17"=active
+gpio GPIO17 float
+serial poweroff -f\r

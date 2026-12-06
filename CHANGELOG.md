@@ -12,6 +12,29 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Raspberry Pi 5 Model B (`--board pi5`, experimental): the BCM2712 without its RP1, four
+  Cortex-A76 cores, the GIC-400, the generic timer, the debug UART (`uart10`, ttyAMA10) and the
+  RNG200. Raspberry Pi's own Pi 5 kernel (`kernel_2712.img`) boots to a shell from an initramfs
+  (`scripts/pi5-fixture.sh`, `scripts/quickstart.sh pi5`), with a reduced device tree checked
+  against the stock `bcm2712-rpi-5-b.dtb` (docs/raspberry-pi-5.md).
+- Raspberry Pi 5: the PCIe root complex `pcie2` and the RP1 behind it (`bcm2712/src/pcie.rs`,
+  `bcm2712/src/rp1/`): its Ethernet (Cadence GEM, `macb`) on the virtual network (`--net`,
+  `--hostfwd`), its two USB hosts (DWC3 around the generic xHCI), its 54 GPIO lines, and its
+  interrupts as MSI-X through MIP0. `scripts/pi5-rp1.txt`; the fixture adds pciutils and
+  libgpiod. The GIC-400 model takes a line count (`Gic::with_lines`: 320 on the BCM2712; the
+  Pi 4's 256 keep their snapshot layout); the Pi 5's snapshot format is now version 2.
+- The Asimov 1 humanoid's head computer (`--board asimov-head`, experimental): the Raspberry Pi
+  5 with the robot's HAT (button on GPIO4 with its pull-up, LED on GPIO17, buzzer on GPIO27 with
+  a tone detector; changes logged with virtual time and in `--events` as `gpio` events; the
+  script commands `button press|release` and `wait-gpio`) and the TI PCM2900C USB audio codec
+  on the RP1's second USB host (`--audio-in`, `--audio-out`), optionally a UVC webcam
+  (`--camera`). `emu_core::usb::Audio` takes a chip (`AudioChip`): the dongle as before, or the
+  PCM2900C's descriptors, controls and 22 streaming settings (8- and 16-bit, mono and stereo).
+  The Pi 5 fixture adds alsa-utils and the stock kernel's `snd-usb-audio` and `uvcvideo`
+  modules. `scripts/pi5-head.sh` (docs/asimov-head.md).
+- `peripherals::xhci`: snapshots.
+- `arm-a64`: the 16 KiB translation granule (TGran16 in ID_AA64MMFR0_EL1), which the Pi 5's
+  kernel is built with.
 - StarFive VisionFive 2 v1.3B (`--board visionfive2`): the JH7110 machine of the Orange Pi RV,
   wired as this board. The board EEPROM's product ID (`VF7110B1-…`) makes U-Boot SPL pick the
   v1.3B device tree; a PHY on each of the two GMACs (the second with no cable); the eMMC socket

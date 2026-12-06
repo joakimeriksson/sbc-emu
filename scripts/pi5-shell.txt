@@ -1,0 +1,35 @@
+# The Raspberry Pi 5 boots to a shell (scripts/pi5-fixture.sh):
+#   sbc-emu run --board pi5 --kernel cache/pi5/Image --initrd cache/pi5/initramfs.cpio.gz \
+#     --script scripts/pi5-shell.txt
+# Proves Raspberry Pi's own Pi 5 kernel (kernel_2712.img, 16 KiB pages) on the debug UART
+# (ttyAMA10), the generated DT (the board's compatible and model), four Cortex-A76 cores, the
+# timer, a filesystem, the hardware RNG and a reboot.
+wait-serial pi5#
+serial uname -a; cat /proc/device-tree/model; echo; tr '\0' ' ' < /proc/device-tree/compatible; echo\r
+wait-serial raspberrypi,5-model-b brcm,bcm2712
+serial printf 'ARCH_%s' $(uname -m); echo\r
+wait-serial ARCH_aarch64
+serial printf 'MODEL_%s' "$(tr -d '\0' < /proc/device-tree/model | cut -c1-22 | tr ' ' _)"; echo\r
+wait-serial MODEL_Raspberry_Pi_5_Model_B
+serial printf 'CPUS_%s' $(nproc); echo\r
+wait-serial CPUS_4
+# Cortex-A76 (part 0xd0b), revision 1 (r4p1)
+serial printf 'PART_%s_%s' $(grep -m1 'CPU part' /proc/cpuinfo | cut -d: -f2) $(grep -m1 'CPU revision' /proc/cpuinfo | cut -d: -f2); echo\r
+wait-serial PART_0xd0b_1
+# the 16 KiB page kernel
+serial printf 'PAGE_%s' $(getconf PAGESIZE); echo\r
+wait-serial PAGE_16384
+serial printf 'CONSOLE_%s' $(cat /sys/class/tty/console/active); echo\r
+wait-serial CONSOLE_ttyAMA10
+serial sleep 1; printf 'TIMER_%s' OK; echo\r
+wait-serial TIMER_OK
+serial echo pi5-test > /tmp/probe; test "$(cat /tmp/probe)" = pi5-test && printf 'FS_%s' OK; echo\r
+wait-serial FS_OK
+serial printf 'RNG_%s' $(head -c 16 /dev/hwrng | wc -c); echo\r
+wait-serial RNG_16
+serial reboot -f\r
+wait-serial Booting Linux on physical CPU
+wait-serial pi5#
+serial printf 'REBOOT_%s' OK; echo\r
+wait-serial REBOOT_OK
+serial poweroff -f\r

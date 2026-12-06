@@ -1,0 +1,50 @@
+# The Asimov 1 head computer (--board asimov-head): a Raspberry Pi 5 with its HAT (button on
+# GPIO4, LED on GPIO17, buzzer on GPIO27) and the PCM2900C USB audio codec. Run it with
+# scripts/pi5-head.sh, which makes the known WAV and checks what comes out; by hand:
+#   python3 tools/pi5-head-audio.py make IN.wav
+#   sbc-emu run --board asimov-head --kernel cache/pi5/Image --initrd cache/pi5/initramfs.cpio.gz \
+#     --net none --audio-in IN.wav --audio-out OUT.wav --script scripts/pi5-head.txt
+#   python3 tools/pi5-head-audio.py compare IN.wav OUT.wav
+# Proves: the PCM2900C enumerates (08bb:29c0) and snd-usb-audio makes it a card for playback and
+# capture (aplay -l, arecord -l), with the codec's mixer (feature unit 3); the guest records the
+# line input (IN.wav) and plays the recording back, and the compare step finds IN.wav in what it
+# played, sample for sample (snd-usb-audio may drop the stream's first packets before its
+# trigger, so the recording can start a few milliseconds into IN.wav: it records 1.1 s); the
+# LED and the buzzer driven by the guest show on the host (wait-gpio), the buzzer toggled at
+# about 2.8 kHz as a tone; the button read and its press seen by gpiomon.
+wait-serial pi5#
+serial until arecord -l 2>/dev/null | grep -q CODEC; do sleep 0.2; done; lsusb | grep 08bb:29c0\r
+wait-serial BurrBrown from Texas Instruments USB AUDIO CODEC
+serial aplay -l | grep -q '^card 0: CODEC \[USB AUDIO CODEC\], device 0: USB Audio' && printf 'PLAYBACK_%s' OK; echo\r
+wait-serial PLAYBACK_OK
+serial arecord -l | grep -q '^card 0: CODEC \[USB AUDIO CODEC\], device 0: USB Audio' && printf 'CAPTURE_%s' OK; echo\r
+wait-serial CAPTURE_OK
+serial amixer -c CODEC sget PCM | grep -q 'Limits: Playback 0 - 64' && printf 'MIXER_%s' OK; echo\r
+wait-serial MIXER_OK
+# 1.1 s from the line input at 48 kHz stereo: IN.wav (1 s), then silence
+serial arecord -q -D hw:CODEC -f S16_LE -c 2 -r 48000 -s 52800 /tmp/r.wav; printf 'RECORDED_%s' $(wc -c </tmp/r.wav); echo\r
+wait-serial RECORDED_211244
+serial aplay -q -D hw:CODEC /tmp/r.wav; printf 'PLAYED_%s' OK; echo\r
+wait-serial PLAYED_OK
+# the HAT's LED (GPIO17): on, then off
+serial gpioset -c gpiochip0 17=1 & sleep 0.2; kill $!; wait\r
+wait-gpio GPIO17 (led) -> 1
+serial gpioset -c gpiochip0 17=0 & sleep 0.2; kill $!; wait\r
+wait-gpio GPIO17 (led) -> 0
+# the buzzer (GPIO27): toggled every 179 us, about 2.8 kHz, for 0.3 s: a tone, then silence
+serial gpioset -c gpiochip0 -t 179us 27=1 & sleep 0.3; kill $!; wait\r
+wait-gpio GPIO27 (buzzer) tone
+wait-gpio GPIO27 (buzzer) tone off
+# the button (GPIO4, active low, the HAT's pull-up): released reads high, a press is a falling edge
+serial gpioget -c gpiochip0 4\r
+wait-serial "4"=active
+serial gpiomon -c gpiochip0 -e falling -n 1 4 & sleep 1; printf 'ARM%s' ED; echo\r
+wait-serial ARMED
+button press
+wait-gpio GPIO4 (button) -> 0
+serial wait; gpioget -c gpiochip0 4\r
+wait-serial "4"=inactive
+button release
+serial gpioget -c gpiochip0 4\r
+wait-serial "4"=active
+serial poweroff -f\r

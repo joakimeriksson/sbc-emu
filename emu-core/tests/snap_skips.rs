@@ -8,11 +8,14 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("allwinner-h3", "Machine", "breakpoints debug_jit jit trace_exceptions trace_from"), // the debugger's; the JIT; debugging output
     ("allwinner-h3", "Soc", "code_watch log_stub_pages"),   // of compiled code; debugging output
     ("arm-a32", "Cpu", "model tlb ram ram_base ram_len ram_phys utlb io jit jit_bus jit_trap chain_until jit_off interp_run jit_disp jit_front el1 el0_exit mt watch"), // the machine's set-up, caches (dropped), what lives during a step, the debugger's
+    ("bcm2712", "Machine", "breakpoints dtb"),              // the debugger's; the boot's
+    ("bcm2712", "Soc", "hat"),                              // the Asimov 1 head: its machines refuse snapshots (the USB sound card)
     ("emu-core", "SdCard", "trace"),                        // debugging output
     ("mali400", "Mali400", "logged trace"),                 // debugging output
     ("peripherals", "Gic", "affinities ready"),             // fixed board topology; cache dropped by `after`
     ("peripherals", "Pe", "cached"),                        // cache dropped by the Gic's `after`
     ("peripherals", "Pl330", "log"),                        // debugging output
+    ("peripherals", "Xhci", "layout trace"),                // the board's port layout (fixed at construction); debugging output
     ("midgard", "MaliT760", "trace"),                       // debugging output
     ("rockchip-rk3288", "Dsi", "log"),                      // debugging output
     ("rockchip-rk3288", "DwMmc", "base irq"),               // constants of the board
