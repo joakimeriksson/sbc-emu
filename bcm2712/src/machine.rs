@@ -1080,4 +1080,64 @@ mod tests {
         big.revision = crate::revision(4 << 30);
         assert!(big.restore(&snap).unwrap_err().contains("revision"));
     }
+
+    /// The RP1 through this machine's buses, as Linux sets it up: pcie2's link, the RP1's
+    /// configuration space through EXT_CFG, BAR1 at PCI 0 behind the outbound window at
+    /// 0x1f_0000_0000, an MSI-X vector aimed at MIP0; the Ethernet MAC's interrupt arrives as
+    /// GIC SPI 160 + vector. A GPIO line driven from outside reads back through the window. A
+    /// snapshot keeps all of it and the network; a machine without a network refuses it.
+    #[test]
+    fn the_rp1_through_pcie2_and_its_msi_through_mip0() {
+        let mut m = Machine::new(64 << 20, 1);
+        m.connect_network(false, false);
+        let s = &mut m.soc;
+        s.write32(PCIE2 + 0x9210, 0).unwrap(); // RGR1_SW_INIT_1: bridge out of reset
+        s.write32(PCIE2 + 0x4064, 4).unwrap(); // PERST# released
+        assert_eq!(s.read32(PCIE2 + 0x4068).unwrap() & 0x30, 0x30, "link up");
+        s.write32(PCIE2 + 0x18, 0x0001_0100).unwrap(); // secondary bus 1
+        s.write32(PCIE2 + 0x9000, 1 << 20).unwrap(); // EXT_CFG_INDEX: bus 1, device 0
+        assert_eq!(s.read32(PCIE2 + 0x8000).unwrap(), 0x0001_1de4);
+        s.write32(PCIE2 + 0x8014, 0).unwrap(); // BAR1 at PCI 0
+        s.write32(PCIE2 + 0x8010, 0x41_0000).unwrap(); // BAR0 (the MSI-X table)
+        s.write16(PCIE2 + 0x8004, 6).unwrap(); // memory, bus master
+        s.write16(PCIE2 + 0x80b2, 0x8000).unwrap(); // MSI-X on
+        let win = pcie::MEM_CPU;
+        assert_eq!(s.read32(win).unwrap(), crate::rp1::CHIP_ID);
+        // vector 6 (the MAC's) to MIP0's message address, data 6; unmasked
+        let e = win + 0x41_0000 + 16 * 6;
+        s.write64(e, pcie::MSI_PCI).unwrap();
+        s.write32(e + 8, 6).unwrap();
+        s.write32(e + 12, 0).unwrap();
+        s.write32(win + 0x10_8000 + 0x800 + 8 + 4 * 6, 1 | 8).unwrap(); // MSIX_CFG: enable, level (IACK_EN)
+        // the GIC: SPI 160 + 6 enabled, to core 0
+        let irq = 32 + pcie::mip::SPI_BASE + 6;
+        s.write32(GICD, 1).unwrap();
+        s.write32(GICC, 1).unwrap();
+        s.write32(GICC + 4, 0xff).unwrap();
+        s.write32(GICD + 0x100 + (irq as u64 / 32) * 4, 1 << (irq % 32)).unwrap();
+        s.write8(GICD + 0x800 + irq as u64, 1).unwrap();
+        // MDIO done, enabled: the MAC's line rises
+        s.write32(win + 0x10_0028, 1).unwrap();
+        s.write32(win + 0x10_0034, 1 << 30 | 2 << 28 | 1 << 23 | 2 << 18).unwrap();
+        s.device_lines(0);
+        assert_eq!(s.read32(MIP0 + 0x80).unwrap(), 1 << 6, "MIP0's status");
+        assert!(s.gic.irq_out(0));
+        assert_eq!(s.read32(GICC + 0xc).unwrap(), irq as u32);
+        // a GPIO line through BAR1: RIO IN of bank 0
+        m.set_gpio(17, Some(true)).unwrap();
+        assert!(m.set_gpio(54, None).is_err());
+        assert_eq!(m.soc.read32(win + 0xe_0008).unwrap() >> 17 & 1, 1);
+        // a snapshot round trip
+        m.load(0x8_0000, &SELF_LOOP.to_le_bytes());
+        m.boot_linux(0x8_0000, 0);
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(64 << 20, 1);
+        n.connect_network(false, false);
+        n.restore(&snap).unwrap();
+        assert_eq!(n.soc.read32(win).unwrap(), crate::rp1::CHIP_ID);
+        assert_eq!(n.soc.read32(win + 0xe_0008).unwrap() >> 17 & 1, 1);
+        assert_eq!(n.soc.read32(MIP0 + 0x80).unwrap(), 1 << 6);
+        assert_eq!(n.save().unwrap(), snap, "the restored machine saves the same snapshot");
+        assert!(Machine::new(64 << 20, 1).restore(&snap).unwrap_err().contains("network"));
+    }
 }
