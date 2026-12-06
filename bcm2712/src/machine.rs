@@ -431,12 +431,12 @@ impl Machine {
         self.soc.pcie.rp1.gem.trace = log;
     }
 
-    /// Relay host TCP address `host` to the guest's TCP `guest_port` over Ethernet (QEMU's
-    /// hostfwd); needs `connect_network` with NAT first.
+    /// Relay connections to a bound host TCP `listener` to the guest's TCP `guest_port` over
+    /// Ethernet (QEMU's hostfwd); needs `connect_network` with NAT first.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+    pub fn forward_tcp(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
         let nat = self.soc.net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs --net nat")?;
-        nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+        nat.add_forward_listener(listener, guest_port).map_err(|e| format!("--hostfwd: {e}"))
     }
 
     /// Drive RP1 GPIO `n` (0..53, the 40-pin header's GPIO0..27 among them) from outside;
