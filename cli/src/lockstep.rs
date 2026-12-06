@@ -1,0 +1,608 @@
+//! `--lockstep tcp:HOST:PORT|unix:PATH`, `--lockstep-record FILE`, `--lockstep-replay FILE`: a
+//! serial board as a node of a lock-step kernel, which owns the clock. The protocol is csim's
+//! external-node protocol v1 with the co-simulation extensions (ports, `frame`, `signal`; see
+//! docs/lockstep.md and agent-sim-protocol's COSIM_PLAN.md § "A2 contract").
+//!
+//! The node connects; the kernel speaks first. `hello` is answered with a `done` that declares
+//! the board's ports and signals; then every `step {t: T, in}` runs the machine to exactly `T`
+//! (idle time skipped, one thread), delivers each input when the guest's clock reaches its `t`,
+//! and is answered with `done {t: T, wake, out}`; `stop` ends the run. Nothing here knows a
+//! board: the run loop (`serial_board::run_with_io`) asks the board for its ports, signals and
+//! next deadline, and hands this module what the guest did.
+//!
+//! Times on the wire are the kernel's: integer ns from the kernel's `t` in `hello`. The machine's
+//! own clock is offset from that (`off`): a `--restore`d machine starts at the snapshot's time,
+//! and a guest reset makes a new machine whose clock starts at 0 again; the kernel's time goes on.
+use crate::json::{quote, Json};
+use peripherals::mcp2518fd::CanFrame;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+
+/// A port a board offers the kernel (`ports` in the hello's `done`): `kind` is `can`, `serial`
+/// or `eth`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Port {
+    pub name: String,
+    pub kind: &'static str,
+}
+
+impl Port {
+    pub(crate) fn new(name: &str, kind: &'static str) -> Self {
+        Self { name: name.to_owned(), kind }
+    }
+}
+
+/// The board's console as a serial port: guest output out, scheduled input in.
+pub(crate) const CONSOLE: &str = "console";
+
+/// A signal a board takes in (or gives out): its name and the layout and units of its value.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Signal {
+    pub name: &'static str,
+    pub layout: &'static [&'static str],
+    pub units: &'static [&'static str],
+}
+
+/// An inertial measurement unit's sample: angular rate (rad/s), specific force (m/s², +9.81 on
+/// the up axis at rest), both in the chip's axes, and its die temperature.
+pub(crate) const IMU: Signal = Signal {
+    name: "imu",
+    layout: &["gx", "gy", "gz", "ax", "ay", "az", "temp"],
+    units: &["rad/s", "rad/s", "rad/s", "m/s2", "m/s2", "m/s2", "degC"],
+};
+
+/// Something another node sent, for the board when its clock reaches the input's time.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Input {
+    Frame { port: String, frame: CanFrame },
+    Serial { port: String, data: Vec<u8> },
+    Signal { name: String, value: Vec<f64> },
+}
+
+/// What the run loop gives `start`: where the kernel is, or the recording to replay.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Options {
+    pub connect: Option<String>,
+    pub record: Option<String>,
+    pub replay: Option<String>,
+}
+
+impl Options {
+    pub(crate) fn active(&self) -> bool {
+        self.connect.is_some() || self.replay.is_some()
+    }
+}
+
+enum Peer {
+    Stream { reader: Box<dyn BufRead>, writer: Box<dyn Write> },
+    /// the kernel's messages from a recording, and the `done`s the node answered then
+    Replay { kernel: VecDeque<String>, dones: VecDeque<Json>, answered: u64 },
+}
+
+/// What came after a `done`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Next {
+    /// a `step`: run on
+    Run,
+    /// `stop` (or the end of a recording): the run is over
+    Stop(String),
+}
+
+pub(crate) struct Lockstep {
+    peer: Peer,
+    record: Option<BufWriter<File>>,
+    /// the kernel's slice: how far ahead a busy guest asks to be woken
+    slice: u64,
+    /// kernel time = machine time + off
+    off: i128,
+    /// the step running now: from `t_prev` to `boundary` (kernel ns)
+    t_prev: u64,
+    boundary: u64,
+    /// the `done` for `boundary` has been sent (the hello's, at first)
+    answered: bool,
+    /// this step's outputs, as JSON
+    out: Vec<String>,
+    /// inputs not yet delivered, in time order: (kernel ns, input)
+    inbox: VecDeque<(u64, Input)>,
+    /// the console line being written
+    line: Vec<u8>,
+    pub(crate) steps: u64,
+    pub(crate) delivered: u64,
+    /// inputs the board did not take (a CAN controller not up or full, a port it cannot feed)
+    pub(crate) dropped: u64,
+    /// inputs stamped before the step they came in (delivered at once)
+    pub(crate) late: u64,
+    pub(crate) frames_out: u64,
+    /// replay: the first `done` that differs from the recording
+    pub(crate) diverged: Option<String>,
+    pub(crate) stopped: Option<String>,
+}
+
+impl Lockstep {
+    /// Connect to the kernel (or open the recording), take its hello and answer it with the
+    /// board's ports and signals. `now`: the machine's clock.
+    pub(crate) fn start(opts: &Options, ports: &[Port], signals_in: &[Signal], now: u64) -> Result<Self, String> {
+        let mut record = opts.record.as_deref().map(|p| File::create(p).map(BufWriter::new).map_err(|e| format!("--lockstep-record {p}: {e}"))).transpose()?;
+        let mut peer = match (opts.connect.as_deref(), opts.replay.as_deref()) {
+            (Some(_), Some(_)) => return Err("--lockstep and --lockstep-replay: give one".into()),
+            (Some(addr), None) => connect(addr)?,
+            (None, Some(path)) => load_replay(path)?,
+            (None, None) => return Err("lock-step needs --lockstep ADDR or --lockstep-replay FILE".into()),
+        };
+        let (hello, text) = receive(&mut peer)?;
+        if hello.get("type").and_then(Json::str) != Some("hello") {
+            return Err(format!("lockstep: expected hello from the kernel, got {}", short(&text)));
+        }
+        if let Some(p) = hello.get("proto").and_then(Json::u64).filter(|&p| p != 1) {
+            return Err(format!("lockstep: the kernel speaks protocol {p}; this node speaks 1"));
+        }
+        let t = hello.get("t").and_then(Json::u64).unwrap_or(0);
+        let slice = hello.get("slice_ns").and_then(Json::u64).filter(|&s| s > 0).unwrap_or(1_000_000);
+        if let Some(r) = record.as_mut() {
+            writeln!(r, "{text}").map_err(|e| format!("--lockstep-record: {e}"))?;
+        }
+        let mut ls = Self {
+            peer, record, slice, off: t as i128 - now as i128, t_prev: t, boundary: t, answered: false,
+            out: Vec::new(), inbox: VecDeque::new(), line: Vec::new(),
+            steps: 0, delivered: 0, dropped: 0, late: 0, frames_out: 0, diverged: None, stopped: None,
+        };
+        // the guest has only just started: it is busy
+        let done = hello_done(t, t + slice, ports, signals_in);
+        ls.send_done(&done)?;
+        ls.answered = true;
+        Ok(ls)
+    }
+
+    fn kernel(&self, machine: u64) -> u64 {
+        (machine as i128 + self.off).clamp(0, u64::MAX as i128) as u64
+    }
+
+    fn machine(&self, kernel: u64) -> u64 {
+        (kernel as i128 - self.off).clamp(0, u64::MAX as i128) as u64
+    }
+
+    /// Machine time the guest must not run past: the step's end, or the next input's time.
+    pub(crate) fn horizon(&self) -> u64 {
+        let k = self.inbox.front().map_or(self.boundary, |i| i.0.min(self.boundary));
+        self.machine(k)
+    }
+
+    /// A stamp for an output at machine time `t`: inside the step running now.
+    fn stamp(&self, t: u64) -> u64 {
+        self.kernel(t).clamp(self.t_prev, self.boundary)
+    }
+
+    /// A frame the board sent at machine time `t`.
+    pub(crate) fn frame(&mut self, port: &str, t: u64, f: &CanFrame) {
+        let t = self.stamp(t);
+        self.frames_out += 1;
+        self.out.push(frame_event(port, t, f));
+    }
+
+    /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
+    /// console port and a `log` event per completed line.
+    pub(crate) fn console(&mut self, now: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let t = self.stamp(now);
+        self.out.push(format!(r#"{{"type":"serial","t":{t},"port":"{CONSOLE}","data":"{}"}}"#, hex(bytes)));
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                self.log(t, &line);
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn log(&mut self, t: u64, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        self.out.push(format!(r#"{{"type":"log","t":{t},"line":{}}}"#, quote(&String::from_utf8_lossy(line))));
+    }
+
+    /// A `--script` step completed at machine time `now`.
+    pub(crate) fn script(&mut self, now: u64, step: &str) {
+        let t = self.stamp(now);
+        self.out.push(format!(r#"{{"type":"script","t":{t},"step":{}}}"#, quote(step)));
+    }
+
+    /// The machine is made afresh (a guest reset, the script's `reset`); `now` is the old
+    /// machine's clock at the end. The kernel's time goes on: the new machine's 0 is here.
+    pub(crate) fn reset(&mut self, now: u64, cause: &str) {
+        let t = self.stamp(now);
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.log(t, &line);
+        }
+        self.out.push(format!(r#"{{"type":"reset","t":{t},"cause":{}}}"#, quote(cause)));
+        self.off = t as i128;
+    }
+
+    /// The inputs whose time has come by machine time `now`, each with its machine time.
+    pub(crate) fn due(&mut self, now: u64) -> Vec<(u64, Input)> {
+        let now = self.kernel(now);
+        let mut v = Vec::new();
+        while self.inbox.front().is_some_and(|i| i.0 <= now) {
+            let (t, input) = self.inbox.pop_front().unwrap();
+            v.push((self.machine(t), input));
+        }
+        v
+    }
+
+    /// At (or past) the step's end, machine time `now`: answer the step with what the guest did
+    /// and take the next. `wake`: machine time the guest next needs to run (its next timer
+    /// deadline), `None` if the board cannot tell; a guest that needs to run before the end of
+    /// the step just run asks for the next slice. Returns `Next::Run` while there is a step to
+    /// run (also when `now` is still short of it).
+    pub(crate) fn exchange(&mut self, now: u64, wake: Option<u64>) -> Result<Next, String> {
+        let now = self.kernel(now);
+        while now >= self.boundary {
+            if !self.answered {
+                let t = self.boundary;
+                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t + self.slice);
+                let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, std::mem::take(&mut self.out).join(","));
+                self.send_done(&done)?;
+                self.answered = true;
+            }
+            match self.next_message()? {
+                Next::Run => {}
+                stop => return Ok(stop),
+            }
+        }
+        Ok(Next::Run)
+    }
+
+    /// Read the kernel's next message: a step (its inputs into the inbox) or a stop.
+    fn next_message(&mut self) -> Result<Next, String> {
+        let (msg, text) = match receive(&mut self.peer) {
+            Ok(m) => m,
+            // a recording that ends without a stop (the kernel was killed): the run ends there
+            Err(e) if e == END_OF_RECORDING => return Ok(self.stop_with("end of the recording".into())),
+            Err(e) => return Err(e),
+        };
+        if let Some(r) = self.record.as_mut() {
+            writeln!(r, "{text}").map_err(|e| format!("--lockstep-record: {e}"))?;
+        }
+        match msg.get("type").and_then(Json::str) {
+            Some("step") => {
+                let t = msg.get("t").and_then(Json::u64).ok_or_else(|| format!("lockstep: a step without t: {}", short(&text)))?;
+                if t < self.boundary {
+                    return Err(format!("lockstep: a step to t={t} ns, before where the node stands ({} ns)", self.boundary));
+                }
+                let mut inputs = Vec::new();
+                for (k, j) in msg.get("in").and_then(Json::array).unwrap_or(&[]).iter().enumerate() {
+                    let (at, input) = parse_input(j).ok_or_else(|| format!("lockstep: cannot read input {}", short(&j.text())))?;
+                    // an input stamped before this step (v1: at T_prev at the latest) is delivered at once
+                    if at < self.boundary {
+                        self.late += 1;
+                    }
+                    inputs.push((at.clamp(self.boundary, t), k, input));
+                }
+                inputs.sort_by_key(|i| (i.0, i.1));
+                let mut all: Vec<(u64, Input)> = std::mem::take(&mut self.inbox).into();
+                all.extend(inputs.into_iter().map(|(t, _, i)| (t, i)));
+                all.sort_by_key(|i| i.0);
+                self.inbox = all.into();
+                self.t_prev = self.boundary;
+                self.boundary = t;
+                self.answered = false;
+                self.steps += 1;
+                Ok(Next::Run)
+            }
+            Some("stop") => Ok(self.stop_with(msg.get("reason").and_then(Json::str).unwrap_or("").to_owned())),
+            _ => Err(format!("lockstep: expected step or stop from the kernel, got {}", short(&text))),
+        }
+    }
+
+    fn stop_with(&mut self, reason: String) -> Next {
+        self.stopped = Some(reason.clone());
+        Next::Stop(reason)
+    }
+
+    fn send_done(&mut self, done: &str) -> Result<(), String> {
+        if let Some(r) = self.record.as_mut() {
+            writeln!(r, "{done}").map_err(|e| format!("--lockstep-record: {e}"))?;
+        }
+        match &mut self.peer {
+            Peer::Stream { writer, .. } => writer
+                .write_all(done.as_bytes())
+                .and_then(|_| writer.write_all(b"\n"))
+                .and_then(|_| writer.flush())
+                .map_err(|e| format!("lockstep: the kernel went away ({e})")),
+            Peer::Replay { dones, answered, .. } => {
+                *answered += 1;
+                let n = *answered;
+                let ours = Json::parse(done).map_err(|e| format!("lockstep: {e}"))?;
+                let theirs = dones.pop_front();
+                if self.diverged.is_none() && !theirs.as_ref().is_some_and(|r| same(r, &ours)) {
+                    let what = format!("done #{n} (t={} ns): recorded {}, now {}", ours.get("t").and_then(Json::u64).unwrap_or(0),
+                        theirs.map_or("nothing".into(), |r| short(&r.text())), short(done));
+                    eprintln!("\r[lockstep] replay diverges at {what}\r");
+                    self.diverged = Some(what);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The guest is gone (the script quit, it powered off, a limit was reached) but the kernel
+    /// still runs: answer the step running now with what was left, then every later step with
+    /// nothing and `wake: null` until the kernel's stop. Inputs that arrive are dropped.
+    pub(crate) fn finish_quiet(&mut self) -> Result<(), String> {
+        if self.stopped.is_some() {
+            return Ok(());
+        }
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.log(self.boundary, &line);
+        }
+        loop {
+            if !self.answered {
+                let t = self.boundary;
+                self.dropped += self.inbox.len() as u64;
+                self.inbox.clear();
+                let done = format!(r#"{{"type":"done","t":{t},"wake":null,"out":[{}]}}"#, std::mem::take(&mut self.out).join(","));
+                self.send_done(&done)?;
+                self.answered = true;
+            }
+            if let Next::Stop(_) = self.next_message()? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The end of the run: a summary line, and the recording to disk.
+    pub(crate) fn report(&mut self, tag: &str) {
+        if let Some(r) = self.record.as_mut() {
+            let _ = r.flush();
+        }
+        let replay = match (&self.peer, &self.diverged) {
+            (Peer::Replay { .. }, None) => ", replay identical",
+            (Peer::Replay { .. }, Some(_)) => ", replay DIVERGED",
+            _ => "",
+        };
+        eprintln!(
+            "\r[{tag} lockstep] {} steps to t={} ns ({}), {} frames out, {} inputs delivered, {} not taken, {} stamped before their step{replay}\r",
+            self.steps, self.boundary, self.stopped.as_deref().map_or("no stop from the kernel".to_owned(), |r| format!("stop: {r}")),
+            self.frames_out, self.delivered, self.dropped, self.late
+        );
+    }
+}
+
+/// The answer to the kernel's hello: what the board has.
+fn hello_done(t: u64, wake: u64, ports: &[Port], signals_in: &[Signal]) -> String {
+    let ports: Vec<String> = ports.iter().map(|p| format!(r#"{{"name":{},"kind":{}}}"#, quote(&p.name), quote(p.kind))).collect();
+    let list = |v: &[&str]| v.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+    let signals: Vec<String> = signals_in.iter().map(|s| format!(r#"{{"name":{},"layout":[{}],"units":[{}]}}"#, quote(s.name), list(s.layout), list(s.units))).collect();
+    format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[],"ports":[{}],"signals":{{"in":[{}],"out":[]}},"deterministic":true}}"#, ports.join(","), signals.join(","))
+}
+
+const END_OF_RECORDING: &str = "lockstep: end of the recording";
+
+fn receive(peer: &mut Peer) -> Result<(Json, String), String> {
+    let text = match peer {
+        Peer::Stream { reader, .. } => {
+            let mut line = String::new();
+            if reader.read_line(&mut line).map_err(|e| format!("lockstep: {e}"))? == 0 {
+                return Err("lockstep: the kernel closed the connection".into());
+            }
+            line.trim_end().to_owned()
+        }
+        Peer::Replay { kernel, .. } => kernel.pop_front().ok_or(END_OF_RECORDING)?,
+    };
+    let j = Json::parse(&text).map_err(|e| format!("lockstep: {e}: {}", short(&text)))?;
+    Ok((j, text))
+}
+
+fn connect(addr: &str) -> Result<Peer, String> {
+    let bad = || format!("--lockstep {addr}: expected tcp:HOST:PORT or unix:PATH");
+    if let Some(path) = addr.strip_prefix("unix:") {
+        #[cfg(unix)]
+        {
+            let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| format!("--lockstep {addr}: {e}"))?;
+            let w = s.try_clone().map_err(|e| e.to_string())?;
+            return Ok(Peer::Stream { reader: Box::new(BufReader::new(s)), writer: Box::new(BufWriter::new(w)) });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err(format!("--lockstep {addr}: no Unix sockets on this host"));
+        }
+    }
+    let hostport = addr.strip_prefix("tcp:").unwrap_or(addr);
+    if !hostport.contains(':') {
+        return Err(bad());
+    }
+    let s = std::net::TcpStream::connect(hostport).map_err(|e| format!("--lockstep {addr}: {e}"))?;
+    s.set_nodelay(true).ok();
+    let w = s.try_clone().map_err(|e| e.to_string())?;
+    Ok(Peer::Stream { reader: Box::new(BufReader::new(s)), writer: Box::new(BufWriter::new(w)) })
+}
+
+/// A recording to replay: this node's own (`--lockstep-record`: the kernel's lines and the
+/// node's `done`s as they went), or a kernel's `session.ndjson` (lines with `dir` and `node`),
+/// as `FILE#NODE` when it has more than one node.
+fn load_replay(spec: &str) -> Result<Peer, String> {
+    let (path, node) = match spec.rsplit_once('#') {
+        Some((p, n)) if !std::path::Path::new(spec).exists() => (p, Some(n)),
+        _ => (spec, None),
+    };
+    let file = File::open(path).map_err(|e| format!("--lockstep-replay {path}: {e}"))?;
+    let mut lines = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| format!("--lockstep-replay {path}: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let j = Json::parse(&line).map_err(|e| format!("--lockstep-replay {path}: {e}: {}", short(&line)))?;
+        lines.push((j, line));
+    }
+    let session = lines.first().is_some_and(|(j, _)| j.get("dir").is_some());
+    let node = if session {
+        let mut names: Vec<&str> = lines.iter().filter_map(|(j, _)| j.get("node").and_then(Json::str)).collect();
+        names.dedup();
+        names.sort_unstable();
+        names.dedup();
+        match node {
+            Some(n) if names.contains(&n) => Some(n.to_owned()),
+            Some(n) => return Err(format!("--lockstep-replay {spec}: no node {n} in the session (it has {})", names.join(", "))),
+            None if names.len() == 1 => Some(names[0].to_owned()),
+            None => return Err(format!("--lockstep-replay {path}: a kernel session with several nodes: give FILE#NODE, NODE one of {}", names.join(", "))),
+        }
+    } else {
+        None
+    };
+    let (mut kernel, mut dones) = (VecDeque::new(), VecDeque::new());
+    for (j, line) in lines {
+        let from_kernel = match &node {
+            Some(n) => {
+                if j.get("node").and_then(Json::str) != Some(n) {
+                    continue;
+                }
+                j.get("dir").and_then(Json::str) == Some("out")
+            }
+            None => j.get("type").and_then(Json::str) != Some("done"),
+        };
+        if from_kernel {
+            // the kernel's line without the session's own fields
+            kernel.push_back(if node.is_some() { without_session_fields(&j) } else { line });
+        } else {
+            dones.push_back(j);
+        }
+    }
+    if kernel.is_empty() {
+        return Err(format!("--lockstep-replay {spec}: not a lock-step recording (no message from a kernel)"));
+    }
+    Ok(Peer::Replay { kernel, dones, answered: 0 })
+}
+
+/// A kernel session line's message, without `dir` and `node`, as JSON text.
+fn without_session_fields(j: &Json) -> String {
+    match j {
+        Json::Object(fields, _) => {
+            let kept: Vec<String> = fields.iter().filter(|(k, _)| k != "dir" && k != "node").map(|(k, v)| format!("{}:{}", quote(k), to_text(v))).collect();
+            format!("{{{}}}", kept.join(","))
+        }
+        other => to_text(other),
+    }
+}
+
+/// JSON text for a value (integers exact; floats as Rust prints them, which round-trip).
+fn to_text(v: &Json) -> String {
+    match v {
+        Json::Null => "null".into(),
+        Json::Bool(b) => b.to_string(),
+        Json::Int(n) => n.to_string(),
+        Json::Float(f) => format!("{f:?}"),
+        Json::Str(s) => quote(s),
+        Json::Array(a) => format!("[{}]", a.iter().map(to_text).collect::<Vec<_>>().join(",")),
+        Json::Object(fields, _) => format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{}", quote(k), to_text(v))).collect::<Vec<_>>().join(",")),
+    }
+}
+
+/// Whether two `done`s say the same (a kernel session's `dir` and `node` aside).
+fn same(a: &Json, b: &Json) -> bool {
+    fn fields(j: &Json) -> Option<Vec<&(String, Json)>> {
+        match j {
+            Json::Object(f, _) => Some(f.iter().filter(|(k, _)| k != "dir" && k != "node").collect()),
+            _ => None,
+        }
+    }
+    match (fields(a), fields(b)) {
+        (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.0 == q.0 && strip(&p.1) == strip(&q.1)),
+        _ => false,
+    }
+}
+
+/// A value without the text objects keep of themselves.
+fn strip(j: &Json) -> Json {
+    match j {
+        Json::Object(f, _) => Json::Object(f.iter().map(|(k, v)| (k.clone(), strip(v))).collect(), String::new()),
+        Json::Array(a) => Json::Array(a.iter().map(strip).collect()),
+        other => other.clone(),
+    }
+}
+
+fn short(text: &str) -> String {
+    match text.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &text[..i]),
+        None => text.to_owned(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// A CAN frame as a `frame` event (false booleans left out).
+pub(crate) fn frame_event(port: &str, t: u64, f: &CanFrame) -> String {
+    let mut s = format!(r#"{{"type":"frame","t":{t},"port":{},"kind":"can","id":{}"#, quote(port), f.id);
+    for (name, on) in [("ext", f.extended), ("rtr", f.rtr), ("fd", f.fd), ("brs", f.brs)] {
+        if on {
+            s += &format!(r#","{name}":true"#);
+        }
+    }
+    s + &format!(r#","data":"{}"}}"#, hex(&f.data))
+}
+
+/// One of a step's inputs: its time and what it is.
+fn parse_input(j: &Json) -> Option<(u64, Input)> {
+    let t = j.get("t")?.u64()?;
+    let input = match j.get("type")?.str()? {
+        "frame" => {
+            if j.get("kind").and_then(Json::str).is_some_and(|k| k != "can") {
+                return None;
+            }
+            let flag = |k| j.get(k).and_then(Json::bool).unwrap_or(false);
+            let frame = CanFrame { id: j.get("id")?.u64()? as u32, extended: flag("ext"), rtr: flag("rtr"), fd: flag("fd"), brs: flag("brs"), data: unhex(j.get("data").and_then(Json::str).unwrap_or(""))? };
+            Input::Frame { port: j.get("port")?.str()?.to_owned(), frame }
+        }
+        "serial" => Input::Serial { port: j.get("port")?.str()?.to_owned(), data: unhex(j.get("data")?.str()?)? },
+        "signal" => {
+            let value = match j.get("value")? {
+                Json::Array(a) => a.iter().map(Json::f64).collect::<Option<Vec<f64>>>()?,
+                v => vec![v.f64()?],
+            };
+            Input::Signal { name: j.get("name")?.str()?.to_owned(), value }
+        }
+        _ => return None,
+    };
+    Some((t, input))
+}
+
+/// Options that need the host clock (or a person) to drive the guest, refused with lock-step.
+pub(crate) fn refused(args: &[String]) -> Result<(), String> {
+    let has = |o: &str| args.iter().any(|a| a == o);
+    for o in ["--gdb", "--gdb-wait", "--vnc", "--timeout", "--fast-time", "--cosim", "--can-replay", "--can-record"] {
+        if has(o) {
+            return Err(format!("{o} cannot be used with lock-step (--lockstep, --lockstep-replay): {}", match o {
+                "--gdb" | "--gdb-wait" => "a debugger halts the guest at wall-clock moments",
+                "--vnc" => "a viewer's input reaches the guest at wall-clock moments",
+                "--timeout" => "it ends the run on wall time; the kernel ends a lock-step run",
+                "--fast-time" => "it paces idle time by the wall clock; the kernel's steps do",
+                _ => "--cosim is the older lock-step protocol; use one",
+            }));
+        }
+    }
+    if crate::arg(args, "--threads") == Some("multi") {
+        return Err("--threads multi cannot be used with lock-step: the cores take turns on one thread, or runs would not repeat".into());
+    }
+    if crate::arg(args, "--lockstep-record").is_some() && crate::arg(args, "--lockstep").is_none() {
+        return Err("--lockstep-record records a session with a kernel: give --lockstep ADDR too".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "lockstep_tests.rs"]
+mod tests;

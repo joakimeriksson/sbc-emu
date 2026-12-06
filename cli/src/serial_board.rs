@@ -2,7 +2,7 @@
 //! Orange Pi One): option validation, `--script` automation, host stdin with the
 //! Ctrl-A x escape, wall-clock pacing of idle time and guest reset/power-off, and for
 //! boards with a display `--screenshot`, `--vnc` and the `screenshot FILE` script command.
-use crate::{arg, events::Events, gdb::{self, Gdb}, vnc::{Screen, Vnc}};
+use crate::{arg, events::Events, gdb::{self, Gdb}, lockstep::{self, Lockstep}, vnc::{Screen, Vnc}};
 use peripherals::mcp2518fd::CanFrame;
 use sbc_machine::{Machine as HostMachine, Stop};
 use std::{
@@ -79,6 +79,32 @@ pub(crate) trait SerialBoard: gdb::Target {
     }
     /// A sample for the IMU at `t` (ns): angular rate (rad/s), specific force (m/s²), °C.
     fn imu_sample(&mut self, _t: u64, _gyro: [f64; 3], _accel: [f64; 3], _temp: f64) {}
+    /// The ports the board offers a lock-step kernel (`--lockstep`, lockstep.rs): its CAN buses
+    /// and its console.
+    fn lockstep_ports(&self) -> Vec<lockstep::Port> {
+        self.can_buses().iter().map(|b| lockstep::Port::new(b, "can")).chain([lockstep::Port::new(lockstep::CONSOLE, "serial")]).collect()
+    }
+    /// The signals it takes in: its IMU's samples as `imu`, if it has one.
+    fn lockstep_signals_in(&self) -> Vec<lockstep::Signal> {
+        if self.imu_bus().is_some() { vec![lockstep::IMU] } else { Vec::new() }
+    }
+    /// A signal's value from a lock-step kernel at `t` (machine ns), in its declared layout.
+    fn signal_in(&mut self, t: u64, name: &str, value: &[f64]) -> Result<(), String> {
+        match (name, value) {
+            ("imu", [gx, gy, gz, ax, ay, az, rest @ ..]) if self.imu_bus().is_some() && rest.len() <= 1 => {
+                self.imu_sample(t, [*gx, *gy, *gz], [*ax, *ay, *az], rest.first().copied().unwrap_or(25.0));
+                Ok(())
+            }
+            ("imu", _) if self.imu_bus().is_some() => Err(format!("signal imu: expected [gx, gy, gz, ax, ay, az, temp], got {} values", value.len())),
+            _ => Err(format!("this board takes no signal {name}")),
+        }
+    }
+    /// The earliest virtual time (ns) the guest needs to run again: now or earlier while a core
+    /// is runnable, else its next timer or device deadline. None: the board cannot tell (a
+    /// lock-step kernel then wakes it every slice).
+    fn next_wake(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
@@ -151,9 +177,9 @@ fn anchored(now: u64) -> Instant {
 /// Options every serial board accepts; `extra` lists board-specific valued options. A board
 /// that lists `--smp` there checks its core count itself; the others run one core.
 pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), String> {
-    const COMMON: [&str; 11] = [
+    const COMMON: [&str; 14] = [
         "--board", "--kernel", "--initrd", "--append", "--script", "--timeout", "--max-insns",
-        "--ram-mb", "--smp", "--gdb", "--events",
+        "--ram-mb", "--smp", "--gdb", "--events", "--lockstep", "--lockstep-record", "--lockstep-replay",
     ];
     let mut index = 1;
     while index < args.len() {
@@ -210,6 +236,9 @@ pub(crate) struct RunConfig {
     pub can_replay: Option<String>,
     /// The console and script as NDJSON on the guest's clock (`--events`, see events.rs).
     pub events: Option<String>,
+    /// `--lockstep ADDR`, `--lockstep-record FILE`, `--lockstep-replay FILE`: a node of a
+    /// lock-step kernel (`crate::lockstep`)
+    pub lockstep: lockstep::Options,
 }
 
 impl RunConfig {
@@ -243,7 +272,14 @@ impl RunConfig {
         let fast_time = crate::pacing::fast_time(args);
         let can_log = args.iter().any(|a| a == "--can-log");
         let events = arg(args, "--events").map(str::to_owned);
-        Ok(Self { tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log, events, cosim: arg(args, "--cosim").map(str::to_owned), can_record: arg(args, "--can-record").map(str::to_owned), can_replay: arg(args, "--can-replay").map(str::to_owned) })
+        let lockstep = lockstep::Options { connect: arg(args, "--lockstep").map(str::to_owned), record: arg(args, "--lockstep-record").map(str::to_owned), replay: arg(args, "--lockstep-replay").map(str::to_owned) };
+        if lockstep.active() || lockstep.record.is_some() {
+            lockstep::refused(args)?;
+            if script.iter().any(|l| l.starts_with("wait-idle")) {
+                return Err("wait-idle cannot be used with lock-step: it waits on wall time".into());
+            }
+        }
+        Ok(Self { lockstep, tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log, events, cosim: arg(args, "--cosim").map(str::to_owned), can_record: arg(args, "--can-record").map(str::to_owned), can_replay: arg(args, "--can-replay").map(str::to_owned) })
     }
 }
 
@@ -294,9 +330,18 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         Some(port) => Some(Gdb::listen(port).map_err(|e| format!("--gdb {port}: {e}"))?),
         None => None,
     };
-    let _terminal = (!vnc_stdio).then(crate::terminal::RawTty::enable);
+    // lock-step: the console takes no keyboard (a keystroke lands at a wall-clock moment and the
+    // run would not repeat); scripted input and the kernel's `serial` on `console` stay
+    let lockstep_mode = config.lockstep.active();
+    if lockstep_mode {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return Err("lock-step: standard input is a terminal; typed input would make the run unrepeatable: run with < /dev/null (console input comes from --script or the kernel's serial events on port console)".into());
+        }
+    }
+    let _terminal = (!vnc_stdio && !lockstep_mode).then(crate::terminal::RawTty::enable);
     let (tx, rx) = mpsc::channel();
-    if !vnc_stdio {
+    if !vnc_stdio && !lockstep_mode {
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
             let mut b = [0];
@@ -360,6 +405,12 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         Some(crate::cosim::Cosim::start(config.cosim.as_deref(), config.can_record.as_deref(), config.can_replay.as_deref(), tag, m.can_buses(), m.imu_bus(), m.now())?)
     } else if config.can_record.is_some() {
         return Err("--can-record records a lock-step session: give --cosim HOST:PORT too".into());
+    } else {
+        None
+    };
+    // a node of a lock-step kernel (or a recording of one): the kernel owns the clock
+    let mut lockstep = if lockstep_mode || config.lockstep.record.is_some() {
+        Some(Lockstep::start(&config.lockstep, &m.lockstep_ports(), &m.lockstep_signals_in(), m.now())?)
     } else {
         None
     };
@@ -441,6 +492,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 "reset" => {
                     if let Some(e) = events.as_mut() {
                         e.reset(m.now()).map_err(|e| format!("--events: {e}"))?;
+                    }
+                    if let Some(ls) = lockstep.as_mut() {
+                        ls.reset(m.now(), "script");
                     }
                     m = make_machine()?;
                     owed = None; // it was the old machine's
@@ -568,6 +622,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 if let Some(e) = events.as_mut() {
                     e.script(m.now(), &line).map_err(|e| format!("--events: {e}"))?;
                 }
+                if let Some(ls) = lockstep.as_mut() {
+                    ls.script(m.now(), &line);
+                }
                 script.pop_front();
                 searched = 0;
                 if cmd == "wait-serial" {
@@ -632,6 +689,49 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 anchor += halted.elapsed();
             }
         }
+        if let Some(ls) = lockstep.as_mut() {
+            // at the step's end: answer it and take the next. The guest needs to run at once if
+            // typed input waits or the script has a step to take; else at its next deadline
+            // (or the script's sleep's end)
+            let busy = !pending.is_empty() || script.front().is_some_and(|l| !l.starts_with("wait-") && sleep_until.is_none());
+            let wake = if busy { Some(m.now()) } else { [m.next_wake(), sleep_until].into_iter().flatten().min() };
+            match ls.exchange(m.now(), wake) {
+                Ok(lockstep::Next::Run) => {}
+                Ok(lockstep::Next::Stop(reason)) => {
+                    if let Some(step) = script.front() {
+                        eprintln!("\r[{tag}] the lock-step kernel stopped the run ({reason}) before the script completed (at: {step})\r");
+                    }
+                    break Ok(());
+                }
+                Err(e) => break Err(e),
+            }
+            for (t, input) in ls.due(m.now()) {
+                match input {
+                    lockstep::Input::Frame { port, frame } => match m.can_send(&port, &frame) {
+                        Ok(true) => ls.delivered += 1,
+                        Ok(false) => ls.dropped += 1,
+                        Err(e) => break 'run Err(format!("lockstep: {e}")),
+                    },
+                    lockstep::Input::Serial { port, data } if port == lockstep::CONSOLE => {
+                        pending.extend(data);
+                        ls.delivered += 1;
+                    }
+                    lockstep::Input::Serial { port, .. } => break 'run Err(format!("lockstep: serial input on {port}: this board feeds only its console from a kernel")),
+                    lockstep::Input::Signal { name, value } => match m.signal_in(t, &name, &value) {
+                        Ok(()) => ls.delivered += 1,
+                        Err(e) => break 'run Err(format!("lockstep: {e}")),
+                    },
+                }
+            }
+            // console input from the kernel goes in now, as typed input would
+            while let Some(&b) = pending.front() {
+                if !m.host().serial_input(b) {
+                    break;
+                }
+                pending.pop_front();
+            }
+            m.set_horizon(ls.horizon());
+        }
         let budget = (config.max_insns.saturating_sub(m.instret())).min(1_000_000);
         let mut stop = match owed.take() {
             Some(stop) => stop,
@@ -647,6 +747,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         }
         for (bus, t, f) in m.take_can_frames() {
             if let Some(c) = cosim.as_mut() { c.sent(bus, t, &f); }
+            if let Some(ls) = lockstep.as_mut() { ls.frame(bus, t, &f); }
             let line = format!("{bus}  {f}");
             if print_can { eprintln!("\r[{tag} can] {line}\r"); }
             if can_log.len() > 1 << 20 { can_log.drain(..can_log.len() / 2); }
@@ -660,6 +761,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             crate::script::append_serial(&mut serial, &bytes);
             if let Some(e) = events.as_mut() {
                 e.serial(m.now(), &bytes).map_err(|e| format!("--events: {e}"))?;
+            }
+            if let Some(ls) = lockstep.as_mut() {
+                ls.console(m.now(), &bytes);
             }
         }
         // a debugger looks at its own stops and at those that would end the run
@@ -683,11 +787,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         match stop {
             Stop::Budget => last_busy = Instant::now(),
             // lock-step: no wall clock; idle time runs to the next exchange or frame at once
-            Stop::Idle(deadline) if cosim.is_some() => {
+            Stop::Idle(deadline) if cosim.is_some() || lockstep.is_some() => {
                 while let Ok(b) = rx.try_recv() {
                     idle_input.push(b);
                 }
-                let h = cosim.as_ref().map_or(deadline, |c| c.horizon());
+                let h = cosim.as_ref().map_or(deadline, |c| c.horizon()).min(lockstep.as_ref().map_or(deadline, |l| l.horizon()));
                 let now = m.now();
                 m.host().idle_until(deadline.min(h).max(now));
             }
@@ -722,6 +826,10 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             }
             Stop::Reset if cosim.is_some() => break Err("the guest reset: a lock-step co-simulation cannot follow a new machine's clock".into()),
             Stop::Reset => {
+                // lock-step: the kernel's clock goes on; the new machine's 0 is here
+                if let Some(ls) = lockstep.as_mut() {
+                    ls.reset(m.now(), "guest");
+                }
                 if std::mem::take(&mut save_asked) {
                     eprintln!("\r[{tag}] no snapshot: the guest has reset\r");
                 }
@@ -760,6 +868,17 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     };
     if let Some(c) = cosim.as_mut() {
         c.stop(m.now());
+    }
+    // the guest is done (or failed) but the kernel runs on: answer its steps until it stops
+    let mut result = result;
+    if let Some(ls) = lockstep.as_mut() {
+        if result.is_ok() {
+            if ls.stopped.is_none() {
+                eprintln!("\r[{tag}] the guest is done; answering the lock-step kernel until it stops\r");
+            }
+            result = ls.finish_quiet();
+        }
+        ls.report(tag);
     }
     // asked for just before the end (Ctrl-A s, Ctrl-A x)
     if save_asked {
