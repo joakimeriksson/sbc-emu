@@ -467,6 +467,15 @@ impl Machine {
             // an expired timer whose interrupt is off wakes nobody: it must not stop time
             .filter(|&t|t>self.now).min()
     }
+    /// The earliest virtual time (ns) the machine needs to run again: now while a core is
+    /// runnable, else the next timer or device deadline (and network poll); None: nothing is
+    /// scheduled. What a lock-step kernel is told as the node's `wake`.
+    pub fn next_wake(&self) -> Option<u64> {
+        if self.state.contains(&CoreState::Run) {return Some(self.now());}
+        let poll=self.soc.net.as_ref().is_some_and(|n|n.nat.is_some()) || !self.soc.gmac.rx_queue.is_empty();
+        let d=self.next_deadline();
+        if poll {Some(d.map_or(self.soc.next_net_poll,|d|d.min(self.soc.next_net_poll)))} else {d}
+    }
     fn devices(&mut self) { self.soc.service(self.now); self.soc.device_lines(); }
     fn update(&mut self) {
         let c=self.cur;

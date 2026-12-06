@@ -33,6 +33,7 @@ impl SerialBoard for rk3588::Machine {
         self.soc.take_can_sent().into_iter().map(|(bus, t, f)| (rk3588::asimov_mcb::BUS_NAMES[bus], t, f)).collect()
     }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
+    fn next_wake(&mut self) -> Option<u64> { rk3588::Machine::next_wake(self) }
     fn imu_bus(&self) -> Option<&'static str> {
         (self.board == rk3588::BoardModel::AsimovMcb).then_some("i2c7")
     }
@@ -179,9 +180,9 @@ fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     serial_board::validate_options(args, options)?;
     let (mut multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
     // lock-step runs repeat: the cores take turns on one thread
-    let lockstep=arg(args,"--cosim").is_some()||arg(args,"--can-replay").is_some();
+    let lockstep=arg(args,"--cosim").is_some()||arg(args,"--can-replay").is_some()||arg(args,"--lockstep").is_some()||arg(args,"--lockstep-replay").is_some();
     if lockstep {
-        if multi && arg(args,"--threads").is_some() { return Err("--cosim/--can-replay run the cores on one thread: leave out --threads multi".into()); }
+        if multi && arg(args,"--threads").is_some() { return Err("lock-step (--lockstep, --cosim) runs the cores on one thread: leave out --threads multi".into()); }
         multi=false;
     }
     let loopbacks=spi_loopbacks(arg(args,"--spi-loopback"))?;
