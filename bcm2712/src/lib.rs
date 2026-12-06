@@ -9,6 +9,7 @@
 //! MIP0. Not modelled yet (their device-tree nodes are disabled): the RP1's I2C, SPI, UARTs,
 //! PWM, DMA and the rest, the other two PCIe root complexes, Wi-Fi and Bluetooth, display,
 //! video, GPU.
+pub mod asimov_head;
 pub mod boot;
 pub mod fdt;
 pub mod machine;

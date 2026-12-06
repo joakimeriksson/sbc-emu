@@ -18,7 +18,7 @@ fn lists_support_honestly_and_rejects_before_opening_images() {
     assert!(listing
         .lines()
         .any(|l| l.starts_with("orangepi-one") && l.contains("experimental")));
-    for board in ["pi4b", "pi3b", "orangepi5", "radxa-cm5", "asimov-mcb", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
+    for board in ["pi4b", "pi3b", "pi5", "asimov-head", "orangepi5", "radxa-cm5", "asimov-mcb", "orangepi-one", "tinkerboard", "orangepi-rv", "visionfive2", "esp32s31", "jetson-nano"] {
         assert!(listing.lines().any(|l| l.split_whitespace().next() == Some(board)), "{board} missing: {listing}");
     }
     for (board, error) in [
@@ -98,6 +98,32 @@ fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains("unsupported option") && stderr.contains("No such file"), "{stderr}");
+}
+
+#[test]
+fn asimov_head_has_the_codec_options_and_the_pi5_does_not() {
+    let k = "/nonexistent/sbc-board-test-kernel";
+    // --camera is a flag: the next argument is not its value
+    let output = run(&["run", "--board", "asimov-head", "--camera"]);
+    assert!(String::from_utf8(output.stderr).unwrap().contains("or --sd IMAGE, is required"));
+    let output = run(&["run", "--board", "asimov-head", "--kernel", k, "--audio-in", "/nonexistent/sbc-board-test.wav"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("[asimov-head] /nonexistent/sbc-board-test.wav"), "{stderr}");
+    // its sound card is not in the snapshot format: refused before anything is opened
+    for opt in ["--restore", "--snapshot"] {
+        let stderr = String::from_utf8(run(&["run", "--board", "asimov-head", "--kernel", k, opt, "x.snap"]).stderr).unwrap();
+        assert!(stderr.contains("snapshots of this board are not implemented") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    }
+    // the pi5's own options pass (both thread modes, a card) and the kernel is opened
+    let stderr = String::from_utf8(run(&["run", "--board", "asimov-head", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--threads", "multi", "--net", "none"]).stderr).unwrap();
+    assert!(stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    for extra in [["--audio-in", "x.wav"], ["--camera-source", "v4l2:/dev/video0"]] {
+        let mut args = vec!["run", "--board", "pi5", "--kernel", k];
+        args.extend(extra);
+        let stderr = String::from_utf8(run(&args).stderr).unwrap();
+        assert!(stderr.contains("[pi5] unsupported option"), "{stderr}");
+    }
 }
 
 #[test]
