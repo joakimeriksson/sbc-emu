@@ -570,6 +570,8 @@ impl Mcp2518fd {
         let (depth, size, base) = (self.fifo_depth(n), self.fifo_obj_size(n), self.base(Some(n)));
         while self.fifos[n].count > 0 {
             let at = base + (self.fifos[n].tail % depth) as usize * size;
+            // FIFOs configured past the 2 KiB of RAM (Linux's driver never does): nothing to send
+            if at + size > RAM_SIZE { break }
             let word = |k: usize| u32::from_le_bytes(self.ram[at + 4 * k..at + 4 * k + 4].try_into().unwrap());
             let (id, flags) = (word(0), word(1));
             let frame = Self::frame_from(id, flags, &self.ram[at + 8..at + size]);
@@ -595,6 +597,7 @@ impl Mcp2518fd {
         let depth = self.tef_depth();
         if self.tef.count == depth { return } // TEFOVIF: not modelled, the driver keeps up
         let at = (self.tef.head % depth) as usize * self.tef_obj_size();
+        if at + self.tef_obj_size() > RAM_SIZE { return }
         let ts = self.time_base();
         self.ram[at..at + 4].copy_from_slice(&id.to_le_bytes());
         self.ram[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
@@ -644,6 +647,8 @@ impl Mcp2518fd {
         if frame.fd { flags |= FLAG_FDF }
         if frame.brs { flags |= FLAG_BRS }
         let at = base + (self.fifos[n].head % depth) as usize * size;
+        // a FIFO configured past the 2 KiB of RAM takes nothing
+        if at + size > RAM_SIZE { return false }
         self.ram[at..at + size].iter_mut().for_each(|b| *b = 0);
         self.ram[at..at + 4].copy_from_slice(&id.to_le_bytes());
         self.ram[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
@@ -975,6 +980,24 @@ mod tests {
         write(&mut c, CON, (MODE_CONFIG as u32) << 24 | CON_STEF);
         assert_eq!(read(&mut c, FIFO_BASE + 0xc + 4) & 0xf, 0);
         assert!(!c.receive(&CanFrame::new(1, false, &[])), "not on the bus in Configuration mode");
+    }
+
+    /// FIFOs configured past the chip's 2 KiB of RAM (32 objects of 64 bytes) neither receive
+    /// nor send past it, and the emulator does not fall over.
+    #[test]
+    fn fifos_past_the_ram_are_harmless() {
+        let mut c = Mcp2518fd::default();
+        write(&mut c, CON, (MODE_CONFIG as u32) << 24 | CON_STEF | 0x760);
+        write(&mut c, TEFCON, 31 << 24 | TEF_TSEN);
+        write(&mut c, FIFO_BASE + 0xc, 31 << 24 | 7 << PLSIZE_SHIFT | FIFO_RXTSEN);
+        write(&mut c, FIFO_BASE + 0xc * 2, 31 << 24 | 7 << PLSIZE_SHIFT | FIFO_TXEN);
+        write(&mut c, FLTCON, 0x81);
+        write(&mut c, CON, (MODE_MIXED as u32) << 24 | CON_STEF | 0x760);
+        let taken = (0..32).filter(|&k| c.receive(&CanFrame::new(k, false, &[k as u8; 8]))).count();
+        assert!(taken > 0 && taken < 32, "{taken} of 32 fit");
+        c.fifos[2].count = 32;
+        c.transmit(2);
+        assert!(c.sent.is_empty(), "the TX FIFO starts past the RAM");
     }
 
     #[test]

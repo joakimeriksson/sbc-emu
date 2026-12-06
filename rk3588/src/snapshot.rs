@@ -8,8 +8,8 @@ use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
 /// Of the layout: raise it when what is saved changes (4: the I/O controller, GPIO banks and
-/// SPI controllers).
-const VERSION: u32 = 4;
+/// SPI controllers; 5: when each CAN frame was sent).
+const VERSION: u32 = 5;
 
 emu_core::snap_enum!(CoreState { Off, Run, Wfi, Wfe });
 
