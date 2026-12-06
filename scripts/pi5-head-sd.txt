@@ -1,0 +1,40 @@
+# The Asimov 1 head computer (--board asimov-head) on Raspberry Pi OS Lite from the SD card
+# (scripts/pi5-fixture.sh's card): the image's own udev loads snd-usb-audio for the PCM2900C,
+# its alsa-utils list the card, its gpiod drives the HAT's LED and buzzer and sees the button.
+# (scripts/pi5-head.txt is the quicker direct-boot test, with the audio round trip.)
+#   scripts/pi5-fixture.sh
+#   sbc-emu run --board asimov-head --sd cache/os/pi5-lite-work.img --net none --threads multi \
+#     --script scripts/pi5-head-sd.txt --timeout 1200
+# Each value is waited for (the quotes and $((...)) keep the echoed command line from matching).
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial sudo -i\r
+wait-serial password for pi:
+serial raspberry\r
+wait-serial root@raspberrypi
+# (the image's lsusb names it from usb.ids: "Texas Instruments PCM2900C Audio CODEC"; the
+# device's own strings are in sysfs)
+serial lsusb -d 08bb:29c0; printf 'CODEC_%s' "$(cat /sys/bus/usb/devices/3-1/manufacturer /sys/bus/usb/devices/3-1/product | tr ' ' _ | paste -sd_)"; echo\r
+wait-serial CODEC_BurrBrown_from_Texas_Instruments_USB_AUDIO_CODEC
+serial for i in $(seq 50); do grep -q CODEC /proc/asound/cards && break; sleep 0.2; done; aplay -l | grep -q 'card [0-9]: CODEC \[USB AUDIO CODEC\], device 0: USB Audio' && printf 'PLAYBACK_%s' OK; echo\r
+wait-serial PLAYBACK_OK
+serial arecord -l | grep -q 'card [0-9]: CODEC \[USB AUDIO CODEC\], device 0: USB Audio' && printf 'CAPTURE_%s' OK; echo\r
+wait-serial CAPTURE_OK
+# a second of the line input (silence without --audio-in), played back
+serial arecord -q -D hw:CODEC -f S16_LE -c 2 -r 48000 -s 48000 /tmp/r.wav && aplay -q -D hw:CODEC /tmp/r.wav && printf 'ROUNDTRIP_%s' $(wc -c </tmp/r.wav); echo\r
+wait-serial ROUNDTRIP_192044
+serial gpioset -c gpiochip0 17=1 & sleep 0.2; kill $!; wait\r
+wait-gpio GPIO17 (led) -> 1
+serial gpioset -c gpiochip0 -t 179us 27=1 & sleep 0.3; kill $!; wait\r
+wait-gpio GPIO27 (buzzer) tone
+wait-gpio GPIO27 (buzzer) tone off
+serial gpioget -c gpiochip0 4\r
+wait-serial 4"=active
+button press
+serial gpioget -c gpiochip0 4\r
+wait-serial 4"=inactive
+button release
+serial poweroff\r
