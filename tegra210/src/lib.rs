@@ -78,7 +78,7 @@ const DEVICE_WINDOW: (u64, u64) = (0x0100_0000, RAM_BASE);
 const HIDREV: u32 = 2 << 16 | 0x21 << 8 | 1 << 4;
 
 /// The Cortex-A57 r1p1 (MIDR 0x411fd071); its GIC is memory-mapped (GICv2).
-pub const CORTEX_A57: CpuProfile = CpuProfile { midr: 0x411f_d071, gic_sysregs: false, csv3: false };
+pub const CORTEX_A57: CpuProfile = CpuProfile { midr: 0x411f_d071, gic_sysregs: false, csv3: false, granule16: false };
 pub const NCPU: usize = 4;
 
 /// Fuse values the kernel reads at boot (offset in the fuse block: 0x100 + the fuse's).
