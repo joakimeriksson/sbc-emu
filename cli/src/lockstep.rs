@@ -101,8 +101,8 @@ pub(crate) struct Lockstep {
     boundary: u64,
     /// the `done` for `boundary` has been sent (the hello's, at first)
     answered: bool,
-    /// this step's outputs, as JSON
-    out: Vec<String>,
+    /// this step's outputs: (stamp, JSON)
+    out: Vec<(u64, String)>,
     /// inputs not yet delivered, in time order: (kernel ns, input)
     inbox: VecDeque<(u64, Input)>,
     /// the console line being written
@@ -177,7 +177,7 @@ impl Lockstep {
     pub(crate) fn frame(&mut self, port: &str, t: u64, f: &CanFrame) {
         let t = self.stamp(t);
         self.frames_out += 1;
-        self.out.push(frame_event(port, t, f));
+        self.out.push((t, frame_event(port, t, f)));
     }
 
     /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
@@ -187,7 +187,7 @@ impl Lockstep {
             return;
         }
         let t = self.stamp(now);
-        self.out.push(format!(r#"{{"type":"serial","t":{t},"port":"{CONSOLE}","data":"{}"}}"#, hex(bytes)));
+        self.out.push((t, format!(r#"{{"type":"serial","t":{t},"port":"{CONSOLE}","data":"{}"}}"#, hex(bytes))));
         for &b in bytes {
             if b == b'\n' {
                 let line = std::mem::take(&mut self.line);
@@ -200,13 +200,13 @@ impl Lockstep {
 
     fn log(&mut self, t: u64, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        self.out.push(format!(r#"{{"type":"log","t":{t},"line":{}}}"#, quote(&String::from_utf8_lossy(line))));
+        self.out.push((t, format!(r#"{{"type":"log","t":{t},"line":{}}}"#, quote(&String::from_utf8_lossy(line)))));
     }
 
     /// A `--script` step completed at machine time `now`.
     pub(crate) fn script(&mut self, now: u64, step: &str) {
         let t = self.stamp(now);
-        self.out.push(format!(r#"{{"type":"script","t":{t},"step":{}}}"#, quote(step)));
+        self.out.push((t, format!(r#"{{"type":"script","t":{t},"step":{}}}"#, quote(step))));
     }
 
     /// The machine is made afresh (a guest reset, the script's `reset`); `now` is the old
@@ -217,7 +217,7 @@ impl Lockstep {
         if !line.is_empty() {
             self.log(t, &line);
         }
-        self.out.push(format!(r#"{{"type":"reset","t":{t},"cause":{}}}"#, quote(cause)));
+        self.out.push((t, format!(r#"{{"type":"reset","t":{t},"cause":{}}}"#, quote(cause))));
         self.off = t as i128;
     }
 
@@ -243,7 +243,7 @@ impl Lockstep {
             if !self.answered {
                 let t = self.boundary;
                 let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t + self.slice);
-                let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, std::mem::take(&mut self.out).join(","));
+                let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, self.take_out());
                 self.send_done(&done)?;
                 self.answered = true;
             }
@@ -253,6 +253,16 @@ impl Lockstep {
             }
         }
         Ok(Next::Run)
+    }
+
+    /// This step's outputs in time order (stable: what was collected together stays in order),
+    /// as a `done`'s `out`: a node's events never go back in time. A frame is stamped when the
+    /// controller sent it, console bytes when the run loop collected them, so the two
+    /// interleave out of order as collected.
+    fn take_out(&mut self) -> String {
+        let mut out = std::mem::take(&mut self.out);
+        out.sort_by_key(|o| o.0);
+        out.into_iter().map(|o| o.1).collect::<Vec<_>>().join(",")
     }
 
     /// Read the kernel's next message: a step (its inputs into the inbox) or a stop.
@@ -344,7 +354,7 @@ impl Lockstep {
                 let t = self.boundary;
                 self.dropped += self.inbox.len() as u64;
                 self.inbox.clear();
-                let done = format!(r#"{{"type":"done","t":{t},"wake":null,"out":[{}]}}"#, std::mem::take(&mut self.out).join(","));
+                let done = format!(r#"{{"type":"done","t":{t},"wake":null,"out":[{}]}}"#, self.take_out());
                 self.send_done(&done)?;
                 self.answered = true;
             }
@@ -546,7 +556,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// A CAN frame as a `frame` event (false booleans left out).
 pub(crate) fn frame_event(port: &str, t: u64, f: &CanFrame) -> String {
-    let mut s = format!(r#"{{"type":"frame","t":{t},"port":{},"kind":"can","id":{}"#, quote(port), f.id);
+    let mut s = format!(r#"{{"type":"frame","t":{t},"port":{},"kind":"can","can_id":{}"#, quote(port), f.id);
     for (name, on) in [("ext", f.extended), ("rtr", f.rtr), ("fd", f.fd), ("brs", f.brs)] {
         if on {
             s += &format!(r#","{name}":true"#);
@@ -564,7 +574,7 @@ fn parse_input(j: &Json) -> Option<(u64, Input)> {
                 return None;
             }
             let flag = |k| j.get(k).and_then(Json::bool).unwrap_or(false);
-            let frame = CanFrame { id: j.get("id")?.u64()? as u32, extended: flag("ext"), rtr: flag("rtr"), fd: flag("fd"), brs: flag("brs"), data: unhex(j.get("data").and_then(Json::str).unwrap_or(""))? };
+            let frame = CanFrame { id: j.get("can_id")?.u64()? as u32, extended: flag("ext"), rtr: flag("rtr"), fd: flag("fd"), brs: flag("brs"), data: unhex(j.get("data").and_then(Json::str).unwrap_or(""))? };
             Input::Frame { port: j.get("port")?.str()?.to_owned(), frame }
         }
         "serial" => Input::Serial { port: j.get("port")?.str()?.to_owned(), data: unhex(j.get("data")?.str()?)? },

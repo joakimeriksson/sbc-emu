@@ -34,7 +34,7 @@ def main():
             for ev in m["in"]:
                 if ev["type"] == "frame":
                     e = {k: v for k, v in ev.items() if k != "t"}
-                    e["id"] = ev["id"] ^ ((1 << 28) if ev.get("ext") else 0x400)
+                    e["can_id"] = ev["can_id"] ^ ((1 << 28) if ev.get("ext") else 0x400)
                     queue.append((ev["t"] + a.latency_ns, e))
             out = [dict(e, t=max(et, t_prev)) for et, e in queue if et <= t]
             queue = [(et, e) for et, e in queue if et > t]
