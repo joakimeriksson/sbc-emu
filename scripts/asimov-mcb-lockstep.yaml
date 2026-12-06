@@ -1,0 +1,19 @@
+# The Asimov 1 motion control board under a lock-step kernel (docs/lockstep.md), with a test node
+# that echoes every CAN frame 0.5 ms later with the ID's top bit flipped. Run from the checkout:
+#   uv run --project ../agent-sim-protocol python ../agent-sim-protocol/tools/cosim/kernel.py \
+#     scripts/asimov-mcb-lockstep.yaml --run-dir out/lockstep --overwrite
+# Proves the guest boots in lock-step, a frame goes out and its echo comes back through the
+# driver, and a burst round-trips in order (the script's checks, as scripts/asimov-mcb-cosim.txt).
+name: asimov-mcb-echo
+slice_us: 1000
+seed: 0
+until_ms: 8000
+nodes:
+  mcb:
+    cmd: [target/release/sbc-emu, run, --board, asimov-mcb, --kernel, cache/radxa-cm5/Image, --initrd, cache/radxa-cm5/initramfs.cpio.gz,
+          --net, none, --script, scripts/asimov-mcb-cosim.txt, --lockstep, $LOCKSTEP]
+  echo:
+    cmd: [python3, scripts/lockstep-can-echo.py, can_left_leg, can_left_arm]
+wires:
+  - [mcb.can_left_leg, echo.can_left_leg]
+  - [mcb.can_left_arm, echo.can_left_arm]
