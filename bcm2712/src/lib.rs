@@ -7,6 +7,7 @@
 //!
 //! The cores take turns on one host thread in rounds of virtual time, as on the Orange Pi 5
 //! (`rk3588`): runs are repeatable.
+pub mod asimov_head;
 pub mod boot;
 pub mod pcie;
 pub mod rp1;
@@ -69,12 +70,14 @@ pub struct Soc {
     pub dirty: bool,
     /// pages of the peripheral window accessed that nothing models (read as zero, writes ignored)
     pub unknown: Vec<u64>,
+    /// the Asimov 1 head's HAT on the GPIO header (`--board asimov-head`)
+    pub hat: Option<asimov_head::Hat>,
 }
 
 impl Soc {
     fn new(ram: usize, ncpu: usize) -> Self {
         Soc { ram: vec![0; ram], uart: Pl011::new(), gic: Gic::with_lines(ncpu, GIC_LINES), rng: Default::default(), pcie: Default::default(), mip: Default::default(),
-              net: None, next_net_poll: 0, now: 0, cur: 0, dirty: true, unknown: Vec::new() }
+              net: None, next_net_poll: 0, now: 0, cur: 0, dirty: true, unknown: Vec::new(), hat: None }
     }
 
     fn note(&mut self, a: u64) {
@@ -166,12 +169,14 @@ impl Soc {
             None => rp1.gem.tx_out.clear(),
         }
         for u in rp1.usb.iter_mut() { u.tick(now, &mut self.ram); }
+        if let Some(h) = self.hat.as_mut() { h.observe(now, &rp1.gpio); }
     }
 
     /// The next time a device has work (ns): the network poll, USB.
     pub fn next_event(&self) -> Option<u64> {
         let net = self.net.as_ref().filter(|n| n.nat.is_some() || !self.pcie.rp1.gem.rx_queue.is_empty()).map(|_| self.next_net_poll);
-        [net, self.pcie.rp1.usb[0].next_event(), self.pcie.rp1.usb[1].next_event()].into_iter().flatten().min()
+        let tone = self.hat.as_ref().and_then(|h| h.buzzer.deadline());
+        [net, self.pcie.rp1.usb[0].next_event(), self.pcie.rp1.usb[1].next_event(), tone].into_iter().flatten().min()
     }
 
     #[inline]
@@ -326,6 +331,43 @@ impl Machine {
         Ok(())
     }
     pub fn take_serial_output(&mut self) -> Vec<u8> { std::mem::take(&mut self.soc.uart.out) }
+
+    /// Make this the Asimov 1's head computer (`asimov_head`): the HAT on the GPIO header (its
+    /// button's pull-up, its lines watched), the PCM2900C codec on the second USB host's USB 2.0
+    /// port in place of the tablet. Before the guest starts.
+    pub fn wire_asimov_head(&mut self) {
+        let rp1 = &mut self.soc.pcie.rp1;
+        asimov_head::Hat::wire(&mut rp1.gpio);
+        self.soc.hat = Some(asimov_head::Hat::new());
+        rp1.usb[1].devs.audio = Some(emu_core::usb::Audio::pcm2900c());
+        rp1.usb[1].attach(emu_core::usb::DevId::Audio);
+        self.soc.dirty = true;
+    }
+
+    /// Plug a USB webcam (UVC) into the first USB host's USB 2.0 port, in place of the keyboard.
+    pub fn attach_camera(&mut self, camera: emu_core::usb::Camera) {
+        let u = &mut self.soc.pcie.rp1.usb[0];
+        u.devs.camera = Some(camera);
+        u.attach(emu_core::usb::DevId::Camera);
+    }
+
+    /// The HAT's button pressed or released (false: no HAT).
+    pub fn press_button(&mut self, down: bool) -> bool {
+        if self.soc.hat.is_none() { return false; }
+        asimov_head::Hat::press(&mut self.soc.pcie.rp1.gpio, down);
+        self.soc.dirty = true;
+        true
+    }
+
+    /// What happened on the HAT's lines since the last call.
+    pub fn take_hat_events(&mut self) -> Vec<asimov_head::HatEvent> {
+        self.soc.hat.as_mut().map(|h| h.take_events()).unwrap_or_default()
+    }
+
+    /// The USB sound card (the PCM2900C), if one is plugged in.
+    pub fn usb_audio(&mut self) -> Option<&mut emu_core::usb::Audio> {
+        self.soc.pcie.rp1.usb.iter_mut().find_map(|u| u.devs.audio.as_mut())
+    }
 
     /// 54 MHz counter ticks to ns, rounded up (27 ticks are 500 ns).
     fn ns_of_count(c: u64) -> u64 { (c / 27 * 500).saturating_add((c % 27 * 500).div_ceil(27)) }

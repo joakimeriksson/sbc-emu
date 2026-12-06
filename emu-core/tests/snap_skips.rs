@@ -9,6 +9,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("allwinner-h3", "Soc", "code_watch log_stub_pages"),   // of compiled code; debugging output
     ("arm-a32", "Cpu", "model tlb ram ram_base ram_len ram_phys utlb io jit jit_bus jit_trap chain_until jit_off interp_run jit_disp jit_front el1 el0_exit mt watch"), // the machine's set-up, caches (dropped), what lives during a step, the debugger's
     ("bcm2712", "Machine", "breakpoints dtb"),              // the debugger's; the boot's
+    ("bcm2712", "Soc", "hat"),                              // the Asimov 1 head: its machines refuse snapshots (the USB sound card)
     ("emu-core", "SdCard", "trace"),                        // debugging output
     ("mali400", "Mali400", "logged trace"),                 // debugging output
     ("peripherals", "Gic", "affinities ready"),             // fixed board topology; cache dropped by `after`

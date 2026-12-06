@@ -18,7 +18,7 @@ impl Default for CoreState {
 
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
         snap::save_ram(w, ram);
         uart.save_state(w);
         gic.save_state(w);
@@ -33,7 +33,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown, hat: _ } = self;
         snap::load_ram(r, ram)?;
         uart.load_state(r)?;
         gic.load_state(r)?;
@@ -51,7 +51,11 @@ impl Snap for Soc {
 
 impl Machine {
     /// The machine as a snapshot file.
-    pub fn save(&self) -> Result<Vec<u8>, String> { Ok(snap::pack(BOARD, VERSION, &self.state())) }
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        // the PCM2900C (a USB sound card) and the HAT's watch are not in the snapshot format
+        if self.soc.hat.is_some() { return Err("snapshots of the Asimov 1 head (asimov-head) are not implemented: its USB sound card is not in the snapshot format".into()); }
+        Ok(snap::pack(BOARD, VERSION, &self.state()))
+    }
 
     /// The state in a snapshot, unpacked.
     pub fn state(&self) -> Vec<u8> {

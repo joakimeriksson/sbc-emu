@@ -6,7 +6,9 @@ controller (the 40-pin header). It boots Raspberry Pi's own Pi 5 kernel (`kernel
 the one Raspberry Pi OS boots on a Pi 5, with 16 KiB pages) to a shell on the debug UART, on
 four Cortex-A76 cores. It is the first step towards the
 Asimov 1 humanoid's head computer (a Pi 5; plan in
-[asimov-twin](https://github.com/joakimeriksson/asimov-twin), phase 8).
+[asimov-twin](https://github.com/joakimeriksson/asimov-twin), phase 8), which is
+`--board asimov-head`: this machine with the robot's HAT (button, LED, buzzer) and its PCM2900C
+USB audio codec ([asimov-head.md](asimov-head.md)).
 
 ## Run it
 
@@ -119,7 +121,11 @@ Alpine 3.24's minirootfs with a shell `/init` on the console, plus four Alpine p
 by SHA-256 for the RP1 tests: `pciutils` and `pciutils-libs` (`lspci`), `hwdata-pci` (the PCI ID
 names) and `libgpiod` (`gpioinfo`, `gpioget`, `gpiomon`); `lsusb` is BusyBox's. The kernel has
 every driver the RP1 needs built in (`MFD_RP1`, `MACB`, `PINCTRL_RP1`, `USB_DWC3`,
-`USB_XHCI_HCD`, `COMMON_CLK_RP1` are `=y` in `bcm2712_defconfig`), so no modules are needed.
+`USB_XHCI_HCD`, `COMMON_CLK_RP1` are `=y` in `bcm2712_defconfig`), so no modules are needed for
+it. For the Asimov 1 head (`asimov-head`) the fixture adds `alsa-lib` and `alsa-utils` (`aplay`,
+`arecord`, `amixer`) and the kernel's own modules for USB audio (`snd-usb-audio` and what it
+needs) and USB cameras (`uvcvideo`), from the same firmware release's `modules/6.18.50-v8-16k+`,
+pinned by SHA-256, uncompressed, with their `modules.dep`; `/init` loads them, as udev would.
 `scripts/quickstart.sh pi5` runs it.
 
 ## Tested
@@ -212,7 +218,6 @@ Unit tests:
   USB 3.0 root ports; the Ethernet's PTP timestamps; the PHY reset line (`phy-reset-gpios`,
   GPIO32) is driven but resets nothing.
 - **8c**: Wi-Fi (the CYW43455 on `sdio2`, as on the Pi 4).
-- **8d**: the head's peripherals (the HAT's button, LED and buzzer, the PCM2900C USB codec).
 - The SD card (`sdio1`, sdhci-brcmstb), so Raspberry Pi OS boots from its image.
 - `--threads multi`, the browser build, the system timer, the watchdog, the mailbox and the
   firmware's services (clocks, `vcgencmd`), the PMIC and the fan, the AON GPIOs.

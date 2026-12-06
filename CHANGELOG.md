@@ -23,6 +23,15 @@ in an earlier repository whose history was rewritten; it is summarised here with
   interrupts as MSI-X through MIP0. `scripts/pi5-rp1.txt`; the fixture adds pciutils and
   libgpiod. The GIC-400 model takes a line count (`Gic::with_lines`: 320 on the BCM2712; the
   Pi 4's 256 keep their snapshot layout); the Pi 5's snapshot format is now version 2.
+- The Asimov 1 humanoid's head computer (`--board asimov-head`, experimental): the Raspberry Pi
+  5 with the robot's HAT (button on GPIO4 with its pull-up, LED on GPIO17, buzzer on GPIO27 with
+  a tone detector; changes logged with virtual time and in `--events` as `gpio` events; the
+  script commands `button press|release` and `wait-gpio`) and the TI PCM2900C USB audio codec
+  on the RP1's second USB host (`--audio-in`, `--audio-out`), optionally a UVC webcam
+  (`--camera`). `emu_core::usb::Audio` takes a chip (`AudioChip`): the dongle as before, or the
+  PCM2900C's descriptors, controls and 22 streaming settings (8- and 16-bit, mono and stereo).
+  The Pi 5 fixture adds alsa-utils and the stock kernel's `snd-usb-audio` and `uvcvideo`
+  modules. `scripts/pi5-head.sh` (docs/asimov-head.md).
 - `peripherals::xhci`: snapshots.
 - `arm-a64`: the 16 KiB translation granule (TGran16 in ID_AA64MMFR0_EL1), which the Pi 5's
   kernel is built with.
