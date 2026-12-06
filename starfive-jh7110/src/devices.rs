@@ -136,6 +136,11 @@ impl Plic {
         }
     }
 
+    /// The sources whose line is high now (for reports).
+    pub fn raised(&self) -> Vec<usize> {
+        (1..PLIC_SOURCES).filter(|&s| self.level[s / 32] & 1 << (s % 32) != 0).collect()
+    }
+
     /// Whether context `ctx` has an interrupt above its threshold.
     pub fn asserted(&self, ctx: usize) -> bool {
         let (src, p) = self.best(ctx);
@@ -366,6 +371,9 @@ pub struct Pmu {
     pub regs: Regs,
     pub on: u32,
 }
+
+/// The VOUT power domain (the DC8200 and the HDMI transmitter).
+pub const PMU_VOUT: u32 = 1 << 4;
 
 impl Default for Pmu {
     fn default() -> Self {

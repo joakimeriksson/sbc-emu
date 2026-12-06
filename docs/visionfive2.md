@@ -39,6 +39,36 @@ For the boot chain, `scripts/orangepi-rv-uboot.sh` builds U-Boot (its
 a VisionFive 2 card from the Orange Pi RV's: the same SPL and U-Boot, with `extlinux.conf`
 pointing at the v1.3B device tree.
 
+## StarFive's Debian, from a real board's card
+
+A copy of a real VisionFive 2's microSD card boots unchanged: StarFive's Debian (trixie/sid,
+image 202409) with its own U-Boot SPL and U-Boot 2021.10 from the card's `spl` and `uboot`
+partitions, OpenSBI 1.2 inside it, and StarFive's 6.6.20 kernel from `/boot`. It reaches
+`starfive login:` in about 30 s of emulated time; logged in, `systemctl is-system-running`
+says `running` with no failed units, `free -m` shows the same 7908 MiB as the real 8 GB
+board, and eth0 gets its address by DHCP.
+
+```sh
+# on a Mac or Linux host, the board's card in a reader (diskN / sdX: check the size first)
+sudo dd if=/dev/rdiskN of=vf2-card.img bs=4m       # Linux: if=/dev/sdX bs=4M
+sbc-emu run --board visionfive2 --sd vf2-card.img
+```
+
+What that took, found on the way (each has a test):
+- U-Boot loads the 18.7 MB initrd with one read of 36536 blocks through 4567 DMA
+  descriptors; the SD controller now takes U-Boot's largest read (65535 blocks).
+- U-Boot's boot logo leaves the display controller's interrupts on with a vblank latched.
+  The VOUT power domain switching off now resets the controller, as on the chip; before, the
+  6.6 driver's handler, which ignores interrupts until its first modeset, looped forever.
+- The L2 cache controller reports its geometry (8 banks, 16 ways, 256 sets, 64-byte blocks);
+  StarFive's display driver flushes the cache by way through the L2 zero device, sized from it.
+
+Not tried with this image: the desktop on HDMI (the emulated monitor is connected, the
+driver sets 1280x720), the GPU (StarFive's PowerVR driver), audio. Booting from that board's
+SPI flash fails, as it would on the board: the SPL copy in its flash fails the boot ROM's CRC
+check (its header says 153136 bytes, the code runs to 160000), so that board boots from its
+card.
+
 ## How it differs from the Orange Pi RV
 
 - **Board EEPROM** (24C04 on I2C5): vendor `StarFive Technology Co., Ltd.`, product ID
@@ -61,7 +91,7 @@ pointing at the v1.3B device tree.
 ## Known not to work, not tried
 
 - Canonical's Ubuntu 24.04.5 image, whose own `loader1`/`loader2` know the VisionFive 2: not
-  tried yet. Nor StarFive's Debian images or their 6.6 BSP kernel.
+  tried yet. StarFive's Debian boots (above).
 - eMMC: the socket is always empty.
 - USB device mode on the USB-C port: no device controller model (the registers read back).
 - The PowerVR GPU, audio and the SPI flash boot (`--spi-flash`): the same code as on the
