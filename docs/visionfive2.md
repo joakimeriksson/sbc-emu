@@ -64,8 +64,10 @@ What that took, found on the way (each has a test):
   StarFive's display driver flushes the cache by way through the L2 zero device, sized from it.
 
 Not tried with this image: the desktop on HDMI (the emulated monitor is connected, the
-driver sets 1280x720), the GPU (StarFive's PowerVR driver), audio, booting from the board's
-SPI flash.
+driver sets 1280x720), the GPU (StarFive's PowerVR driver), audio. Booting from that board's
+SPI flash fails, as it would on the board: the SPL copy in its flash fails the boot ROM's CRC
+check (its header says 153136 bytes, the code runs to 160000), so that board boots from its
+card.
 
 ## How it differs from the Orange Pi RV
 

@@ -148,6 +148,8 @@ pub fn boot_linux(m: &mut Machine, opensbi: &[u8], kernel: &[u8], stock_dtb: &[u
     let framebuffer = (!has_display_node(stock_dtb)).then(|| {
         let addr = framebuffer_addr(ram_bytes);
         m.soc.display.firmware_scanout(addr as u32);
+        // the firmware leaves the display's power domain on while it scans out
+        m.soc.pmu.on |= crate::devices::PMU_VOUT;
         (addr, m.soc.display.mode.width, m.soc.display.mode.height)
     });
     let dtb = prepare_device_tree(stock_dtb, ram_bytes, cmdline, initrd_range, framebuffer)?;

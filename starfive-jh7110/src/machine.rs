@@ -634,7 +634,11 @@ impl Soc {
             }
             // AON syscon: the boot-mode straps (bits 1:0): the SPI NOR flash or the microSD card
             _ if a == BOOT_MODE_REG => r32((*self.stub(a) & !3) | self.boot_mode),
-            _ if a == CCACHE => r32(CCACHE_CONFIG),
+            // (Config is the low word of the controller's first doubleword)
+            _ if a & !7 == CCACHE && a + size as u64 <= CCACHE + 4 => {
+                Ok((CCACHE_CONFIG >> (8 * (a - CCACHE))) as u64 & (u64::MAX >> (64 - 8 * size as u32)))
+            }
+            _ if a == CCACHE && size == 8 => Ok(CCACHE_CONFIG as u64 | (self.stub_value(CCACHE + 4) as u64) << 32),
             _ if (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&a) => Ok(0),
             _ if (crate::qspi::QSPI_BASE..crate::qspi::QSPI_BASE + crate::qspi::QSPI_SIZE).contains(&a) => {
                 r32(self.qspi.read(a - crate::qspi::QSPI_BASE))
@@ -775,7 +779,7 @@ impl Soc {
             }
         }
         match a {
-            _ if a == CCACHE || (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&a) => {}
+            _ if a & !3 == CCACHE || (CCACHE_ZERO..CCACHE_ZERO + CCACHE_ZERO_SIZE).contains(&a) => {}
             _ if a == DMC_CTRL + 0x514 => {
                 self.dmc_status_reads = 0;
                 *self.stub(a) = v32;
@@ -928,7 +932,10 @@ impl Soc {
                 let was = self.pmu.on;
                 self.pmu.write(a - PMU, v32);
                 if was & crate::devices::PMU_VOUT != 0 && self.pmu.on & crate::devices::PMU_VOUT == 0 {
+                    // the domain's devices lose their state: the DC8200, the HDMI transmitter
+                    // and the VOUT clock and reset generator
                     self.display.power_off();
+                    self.voutcrg = Crg::new(0x10000, 0x48, 0x4c, 1);
                     self.update_devices();
                     self.irq_dirty = true;
                 }
@@ -1408,12 +1415,15 @@ mod tests {
         m.soc.display.update(0);
         m.soc.update_devices();
         assert!(m.soc.display.irq() && m.soc.plic.raised().contains(&IRQ_DC));
-        // switching another domain off leaves it
+        // switching another domain (ISP) on and off leaves it
+        m.soc.dev_write(PMU + 0x0c, 4, 0x20).unwrap();
         m.soc.dev_write(PMU + 0x10, 4, 0x20).unwrap();
         assert!(m.soc.display.irq());
+        m.soc.dev_write(VOUTCRG + 0x10, 4, 0).unwrap(); // a clock gated
         m.soc.dev_write(PMU + 0x10, 4, 0x10).unwrap();
         assert!(!m.soc.display.irq() && !m.soc.plic.raised().contains(&IRQ_DC));
         assert_eq!((m.soc.display.dc_read(0x14), m.soc.display.dc_read(0x1418)), (0, 0));
+        assert_eq!(m.soc.dev_read(VOUTCRG + 0x10, 4).unwrap(), 0x8000_0001, "VOUTCRG back at its reset values");
     }
 
     /// The L2 cache controller's Config (8 banks, 16 ways, 256 sets per bank, 64-byte
@@ -1425,6 +1435,10 @@ mod tests {
         assert_eq!(m.soc.dev_read(CCACHE, 4).unwrap(), 0x0608_1008);
         m.soc.dev_write(CCACHE, 4, 0).unwrap();
         assert_eq!(m.soc.dev_read(CCACHE, 4).unwrap(), 0x0608_1008, "read-only");
+        // the ways field as a byte, the low half, and the doubleword
+        assert_eq!(m.soc.dev_read(CCACHE + 1, 1).unwrap(), 16);
+        assert_eq!(m.soc.dev_read(CCACHE + 2, 2).unwrap(), 0x0608);
+        assert_eq!(m.soc.dev_read(CCACHE, 8).unwrap() & 0xffff_ffff, 0x0608_1008);
         m.soc.firmware_l2_ways();
         assert_eq!(m.soc.dev_read(CCACHE + 8, 4).unwrap(), 15, "SPL's WayEnable: all 16 ways");
         for a in (CCACHE_ZERO..CCACHE_ZERO + 0x20_0000).step_by(64) {

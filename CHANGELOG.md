@@ -72,7 +72,6 @@ in an earlier repository whose history was rewritten; it is summarised here with
   domain switching off resets the display controller (U-Boot's logo left a vblank latched
   that the 6.6 driver never acknowledged), and the L2 cache controller reports its geometry
   (StarFive's display driver sizes a cache flush from it).
-
 - Maxwell GPU: in the browser, kernels whose threads talk through shared memory (warp-synchronous
   reductions) run in 32-lane warps instead of the shader JIT's 16 lanes.
 - Jetson Nano GPU: a closed process's graphics context is no longer inherited by a new one.
