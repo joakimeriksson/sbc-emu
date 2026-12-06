@@ -72,7 +72,9 @@ With this image:
   the firmware is in `/lib/firmware`, but not in the initrd, and the driver asks for it before
   the root filesystem is mounted. The real board prints the same. With the firmware added to
   the initrd (`update-initramfs` with a hook that copies `rgx.fw.*` and `rgx.sh.*`), the
-  driver loads the real firmware image and boots the firmware, which the emulator plays at
+  driver loads the real firmware image and boots the firmware. By default the emulator does
+  not answer it: the driver gives up, and GNOME Shell draws in software, so GDM's login
+  screen shows on HDMI. With `SBC_GPU_DDK=1` in the environment, the emulator plays the firmware at
   DDK 1.19's interface (`powervr/src/fw.rs`, `Iface`/`ddk`): it answers the compatibility
   checks (DDK 1.19@6345021, BVNC, MIPS, build options) and the alignment checks, and serves
   the kernel command ring (power, MMU cache, cleanup, health checks). `[drm] Initialized pvr
@@ -80,7 +82,8 @@ With this image:
   `/sys/kernel/debug/pvr/status` reports the driver and the firmware `OK`, with active power
   management cycling the GPU. GPU jobs are not run under this driver yet: their fences and
   updates are served, the geometry, fragment, transfer and compute commands are skipped, so
-  what GDM's GNOME Shell (which now takes the GPU) draws through it is not rendered.
+  what GDM's GNOME Shell (which then takes the GPU) draws through it is not rendered: HDMI
+  stays black.
 - **Audio:** both sound cards. `speaker-test` plays a 440 Hz sine through the PWM DAC
   (`plughw:0,0`) and through HDMI (`plughw:1,0`, I2STX_4CH0 into the Inno HDMI); `--audio-out`
   captures either.

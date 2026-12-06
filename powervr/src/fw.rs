@@ -18,13 +18,16 @@
 //! control, the OS init and the system init structures. The heap is 16 MiB under mainline
 //! and 32 MiB under StarFive's DDK build (`RGX_FW_HEAP_SHIFT 25`); its size follows from the
 //! page table's size in the boot data. Which driver is talking is told by where its system
-//! init structure has the trace partition marker (`ui32MarkerVal`, 1), which both set.
+//! init structure has the trace partition marker (`ui32MarkerVal`, 1), which both set; the
+//! other driver's marker offset is ordinary data, so when both read 1 the heap's size decides.
 use emu_core::FlatRam;
 
 const FW_BASE: u32 = 0xc000_0000;
 /// The config subheap: three 64 KiB granules at the top of the firmware heap.
 const CONFIG_GRANULE: u32 = 0x1_0000;
 const CONFIG_HEAP_SIZE: u32 = 3 * CONFIG_GRANULE;
+/// The firmware heap of StarFive's DDK build (`RGX_FW_HEAP_SHIFT 25`); mainline's is 16 MiB.
+const DDK_HEAP_SIZE: u64 = 32 << 20;
 /// `RGXMIPSFW_BOOT_DATA` (`rgx_mips.h`): page table pages, their log2 size and number.
 const BOOT_DATA_PT_ADDR: u64 = 16;
 const BOOT_DATA_PT_LOG2_PAGE_SIZE: u64 = 48;
@@ -43,8 +46,11 @@ const OSDATA_INTERRUPT_COUNT: u32 = 560;
 const SYSDATA_POW_STATE: u32 = 8;
 // struct rogue_fwif_ccb_ctl, RGXFWIF_CCB_CTL
 const CCB_WRITE_OFFSET: u32 = 0;
-/// sizeof(struct rogue_fwif_kccb_cmd), sizeof(RGXFWIF_KCCB_CMD)
+/// sizeof(struct rogue_fwif_kccb_cmd), sizeof(RGXFWIF_KCCB_CMD): mainline's slot size; DDK
+/// 1.19 names its own in RGXFWIF_CCB_CTL.ui32CmdSize (88 in StarFive's build too)
 const KCCB_CMD_SIZE: u32 = 88;
+/// RGXFWIF_CCB_CTL.ui32CmdSize (DDK 1.19)
+const DDK_CCB_CMD_SIZE: u32 = 12;
 /// At most this many commands are taken from a ring at a time (guest-controlled offsets
 /// must not hang the emulator).
 const MAX_RING_STEPS: u32 = 4096;
@@ -86,6 +92,10 @@ pub const CCB_CMD_CDM: u32 = 0x2abc_80cd;
 pub const CCB_CMD_FENCE: u32 = 0x2abc_00d4;
 pub const CCB_CMD_UPDATE: u32 = 0x2abc_00d5;
 pub const CCB_CMD_FENCE_PR: u32 = 0x2abc_00d7;
+/// DDK 1.19's read-modify-write updates (RGXFWIF_CCB_CMD_TYPE_RMW_UPDATE, 214, and
+/// UNFENCED_RMW_UPDATE, 219), which its TDM transfers queue: not modelled
+const DDK_CCB_CMD_RMW_UPDATE: u32 = 0x2abc_00d6;
+const DDK_CCB_CMD_UNFENCED_RMW_UPDATE: u32 = 0x2abc_00db;
 pub const CCB_CMD_UNFENCED_UPDATE: u32 = 0x2abc_00dc;
 
 /// Where the two drivers' structures differ: offsets the firmware uses and command numbers.
@@ -183,8 +193,10 @@ pub mod ddk {
     /// adds the client's part after it (a count, then RGXFW_ALIGN_CHECKS_INIT), which the
     /// driver compares with the user-mode driver's when a process connects.
     pub const SYSINIT_ALIGN_CHECKS: u32 = 900;
-    /// RGXFW_ALIGN_CHECKS_UM_MAX: the room the driver leaves for each part
-    pub const ALIGN_CHECKS_MAX: u32 = 128;
+    /// The length of the driver's part (RGXFW_ALIGN_CHECKS_INIT_KM: 25 entries). The driver
+    /// allocates room for its part and RGXFW_ALIGN_CHECKS_UM_MAX (128) client entries; a
+    /// driver part of another length is not this driver's, and the client part is not written.
+    pub const ALIGN_CHECKS_KM: u32 = 25;
     /// RGXFW_ALIGN_CHECKS_INIT as DDK 1.19's firmware for 36.50.54.182 has it (no TLA, no
     /// FASTRENDER_DM): sizes and member offsets of the structures the firmware shares with
     /// the user-mode driver. Read from `rgx.fw.36.50.54.182`; all but the four client
@@ -205,7 +217,8 @@ pub mod ddk {
         64, 16, // RGXFWIF_HWPERF_CTL_BLK: size, aui64CounterCfg
         4096, 8, // RGXFWIF_HWPERF_CTL: size, SelCntr
     ];
-    /// RGXFWIF_POWER_TYPE and RGXFWIF_POWER_FORCE_IDLE_TYPE (RGXFWIF_POWER_REQUEST)
+    /// RGXFWIF_POWER_TYPE and RGXFWIF_POWER_FORCE_IDLE_TYPE (RGXFWIF_POWER_REQUEST); mainline's
+    /// `rogue_fwif_power_type` and `rogue_fwif_power_force_idle_type` are the same
     pub const POW_OFF_REQ: u32 = 1;
     pub const POW_FORCED_IDLE_REQ: u32 = 2;
     pub const POWER_FORCE_IDLE: u32 = 1;
@@ -217,6 +230,10 @@ pub struct Firmware {
     pub running: bool,
     /// the driver talking is Imagination's DDK 1.19 (`pvrsrvkm`), not mainline's `powervr`
     pub ddk: bool,
+    /// serve DDK 1.19's driver (SBC_GPU_DDK=1). Off by default: its jobs are not run yet, so a
+    /// desktop that takes the GPU through it would draw nothing; unserved, the driver gives up
+    /// at boot and the desktop draws in software, as without this support.
+    pub serve_ddk: bool,
     /// physical address of the boot data (`struct rogue_mipsfw_boot_data`, RGXMIPSFW_BOOT_DATA)
     boot_data: u64,
     /// the MIPS page table's geometry, from the boot data: log2 of its page size, its pages
@@ -238,7 +255,7 @@ pub struct Firmware {
     /// compute invocations run, and GPU programs abandoned on an unimplemented instruction
     pub invocations: u64,
     pub gpu_faults: u64,
-    /// DDK 1.19 job commands skipped (not modelled)
+    /// DDK 1.19 job commands and read-modify-write updates skipped (not modelled)
     pub unrun_jobs: u64,
     /// the 3D pipeline: scenes between their geometry and fragment jobs
     pub gfx: crate::gfx::Gfx,
@@ -317,7 +334,14 @@ impl Firmware {
             }
             return;
         }
-        self.ddk = ddk && !mainline;
+        self.ddk = ddk && (!mainline || heap == DDK_HEAP_SIZE);
+        if self.ddk && !self.serve_ddk {
+            if self.boots == 0 {
+                eprintln!("[gpu fw] Imagination's DDK 1.19 driver: not served (its GPU jobs are not run yet; SBC_GPU_DDK=1 serves it)");
+            }
+            self.ddk = false;
+            return;
+        }
         let osinit = self.config + CONFIG_GRANULE;
         let iface = self.iface();
         self.kccb_ctl = self.rd(ram, osinit + OSINIT_KCCB_CTL);
@@ -353,7 +377,7 @@ impl Firmware {
         // driver wrote; a larger one than the driver can have is not followed)
         let align = self.rd(ram, sysinit + SYSINIT_ALIGN_CHECKS);
         let km = self.rd(ram, align);
-        if align != 0 && km <= ALIGN_CHECKS_MAX {
+        if align != 0 && km == ALIGN_CHECKS_KM {
             let um = align.wrapping_add(4 * (1 + km));
             self.wr(ram, um, ALIGN_CHECKS_UM.len() as u32);
             for (i, &v) in ALIGN_CHECKS_UM.iter().enumerate() {
@@ -401,7 +425,7 @@ impl Firmware {
             let wrap = self.rd(ram, self.kccb_ctl.wrapping_add(iface.ccb_wrap_mask));
             let rd = rd & wrap;
             let next = rd.wrapping_add(1) & wrap;
-            let cmd = self.kccb.wrapping_add(rd.wrapping_mul(KCCB_CMD_SIZE));
+            let cmd = self.kccb.wrapping_add(rd.wrapping_mul(self.kccb_cmd_size(ram)));
             let rtn = self.command(ram, cmd);
             self.wr(ram, self.kccb_rtn.wrapping_add(rd.wrapping_mul(4)), rtn);
             self.wr(ram, self.kccb_ctl.wrapping_add(iface.ccb_read_offset), next);
@@ -418,6 +442,18 @@ impl Firmware {
             let n = self.rd(ram, self.osdata.wrapping_add(OSDATA_INTERRUPT_COUNT));
             self.wr(ram, self.osdata.wrapping_add(OSDATA_INTERRUPT_COUNT), n.wrapping_add(1));
             self.irq = true;
+        }
+    }
+
+    /// The kernel ring's slot size: DDK 1.19 names it in the ring's control block (a size
+    /// that is not a whole number of words, or beyond 1 KiB, is not followed).
+    fn kccb_cmd_size(&self, ram: &FlatRam) -> u32 {
+        if !self.ddk {
+            return KCCB_CMD_SIZE;
+        }
+        match self.rd(ram, self.kccb_ctl.wrapping_add(DDK_CCB_CMD_SIZE)) {
+            n if n >= 8 && n <= 1024 && n % 4 == 0 => n,
+            _ => KCCB_CMD_SIZE,
         }
     }
 
@@ -471,18 +507,11 @@ impl Firmware {
     }
 
     /// The power state a power request leaves the firmware in, or None for one that keeps
-    /// it. Mainline: 1 is power off, 2 forced idle. DDK 1.19 (RGXFWIF_POWER_REQUEST): power
+    /// it. Both drivers (RGXFWIF_POWER_REQUEST, `struct rogue_fwif_power_request`): power
     /// off, a forced-idle request (forcing idle, or cancelling it), and changes of the powered
     /// units or the APM latency, which keep the state.
     fn power_request(&self, ram: &FlatRam, cmd: u32) -> Option<u32> {
         let kind = self.rd(ram, cmd.wrapping_add(8));
-        if !self.ddk {
-            return Some(match kind {
-                1 => POW_OFF,
-                2 => POW_FORCED_IDLE,
-                _ => POW_IDLE,
-            });
-        }
         match kind {
             ddk::POW_OFF_REQ => Some(POW_OFF),
             ddk::POW_FORCED_IDLE_REQ => Some(if self.rd(ram, cmd.wrapping_add(12)) == ddk::POWER_FORCE_IDLE { POW_FORCED_IDLE } else { POW_IDLE }),
@@ -540,7 +569,7 @@ impl Firmware {
             }
             match ty {
                 // all earlier work is complete when a command is reached: fences are met
-                CCB_CMD_FENCE if self.ddk => self.ddk_ufos(ram, body, size, false),
+                CCB_CMD_FENCE | CCB_CMD_FENCE_PR if self.ddk => self.ddk_ufos(ram, body, size, false),
                 CCB_CMD_FENCE | CCB_CMD_FENCE_PR => {}
                 _ if self.ddk && (ty == CCB_CMD_UPDATE || ty == unfenced_update) => self.ddk_ufos(ram, body, size, true),
                 _ if ty == CCB_CMD_UPDATE || ty == unfenced_update => {
@@ -549,10 +578,10 @@ impl Firmware {
                         self.wr(ram, addr, value);
                     }
                 }
-                // a job (RGX_CCB_TYPE_TASK) for DDK 1.19
-                _ if self.ddk && ty & CCB_TYPE_TASK != 0 => {
+                // a job (RGX_CCB_TYPE_TASK) or a read-modify-write update for DDK 1.19
+                _ if self.ddk && (ty & CCB_TYPE_TASK != 0 || ty == DDK_CCB_CMD_RMW_UPDATE || ty == DDK_CCB_CMD_UNFENCED_RMW_UPDATE) => {
                     if self.unrun_jobs == 0 {
-                        eprintln!("[gpu fw] DDK 1.19 job command {ty:#x}: not run (DDK jobs are not modelled)");
+                        eprintln!("[gpu fw] DDK 1.19 command {ty:#x}: not run (DDK jobs and RMW updates are not modelled)");
                     }
                     self.unrun_jobs = self.unrun_jobs.wrapping_add(1);
                 }
@@ -746,15 +775,24 @@ mod tests {
         put_pa(&mut ram, sysinit + DDK119.sysinit_marker as u64, 1);
         put_pa(&mut ram, sysinit + DDK119.sysinit_fw_sys_data as u64, FW_BASE + 0x800);
         put_pa(&mut ram, sysinit + ddk::SYSINIT_ALIGN_CHECKS as u64, FW_BASE + 0x1000);
-        // the driver's part of the alignment checks: 26 entries
-        put_pa(&mut ram, 0x24000, 26);
+        // the driver's part of the alignment checks: 25 entries
+        put_pa(&mut ram, 0x24000, 25);
         put_pa(&mut ram, osinit + OSINIT_KCCB_CTL as u64, FW_BASE);
         put_pa(&mut ram, osinit + OSINIT_KCCB as u64, FW_BASE + 0x100);
         put_pa(&mut ram, osinit + OSINIT_KCCB_RTN as u64, FW_BASE + 0x700);
         put_pa(&mut ram, osinit + OSINIT_FW_OS_DATA as u64, FW_BASE + 0x400);
         // the kernel ring: 128 commands
         put_pa(&mut ram, 0x23000 + DDK119.ccb_wrap_mask as u64, 127);
-        (Firmware::default(), ram)
+        (Firmware { serve_ddk: true, ..Default::default() }, ram)
+    }
+
+    #[test]
+    fn ddk_is_not_served_unless_asked() {
+        let (_, mut ram) = ddk_setup();
+        let mut fw = Firmware::default();
+        fw.boot(&mut ram, 0x1000);
+        assert!(!fw.running && !fw.ddk);
+        assert_eq!(fw.rd(&ram, 0xc1ff_0000 + DDK119.sysinit_firmware_started), 0);
     }
 
     #[test]
@@ -777,8 +815,8 @@ mod tests {
             let packed = fw.rd(&ram, bvnc + 8) as u64 | (fw.rd(&ram, bvnc + 12) as u64) << 32;
             assert_eq!(packed, crate::firmware::PACKED_BVNC);
         }
-        // the client's alignment checks follow the driver's 26 entries
-        let um = FW_BASE + 0x1000 + 4 * 27;
+        // the client's alignment checks follow the driver's 25 entries
+        let um = FW_BASE + 0x1000 + 4 * 26;
         assert_eq!(fw.rd(&ram, um), 43);
         assert_eq!(fw.rd(&ram, um + 4), 448);
         assert_eq!(fw.rd(&ram, um + 4 * 43), 8);
@@ -843,11 +881,89 @@ mod tests {
 
     #[test]
     fn ddk_alignment_checks_with_a_bad_length_are_not_followed() {
+        // within the 128 client entries' room, and far beyond it: neither is the driver's 25
+        for km in [120, 0xffff_fff0] {
+            let (mut fw, mut ram) = ddk_setup();
+            put_pa(&mut ram, 0x24000, km);
+            fw.boot(&mut ram, 0x1000);
+            assert!(fw.running);
+            assert_eq!(fw.rd(&ram, FW_BASE + 0x1000 + 4 * 26), 0);
+            assert_eq!(fw.rd(&ram, FW_BASE + 0x1000 + 4 * 122), 0);
+        }
+    }
+
+    #[test]
+    fn ddk_is_told_by_its_heap_when_both_markers_read_one() {
+        // DDK 1.19's system init has ordinary data at mainline's marker offset
         let (mut fw, mut ram) = ddk_setup();
-        put_pa(&mut ram, 0x24000, 0xffff_fff0);
+        put_pa(&mut ram, 0x22000 + MAINLINE.sysinit_marker as u64, 1);
         fw.boot(&mut ram, 0x1000);
-        assert!(fw.running);
-        assert_eq!(fw.rd(&ram, FW_BASE + 0x1000 + 4), 0);
+        assert!(fw.ddk && fw.running);
+        assert_eq!(fw.rd(&ram, 0xc1ff_0000 + DDK119.sysinit_firmware_started), 1);
+    }
+
+    #[test]
+    fn ddk_kernel_ring_slots_are_the_size_its_control_block_names() {
+        let (mut fw, mut ram) = ddk_setup();
+        fw.boot(&mut ram, 0x1000);
+        fw.wr(&mut ram, FW_BASE + 0x400 + DDK119.osdata_power_sync, FW_BASE + 0x600);
+        // 96-byte slots: a power-off request in slot 1
+        fw.wr(&mut ram, FW_BASE + DDK_CCB_CMD_SIZE, 96);
+        fw.wr(&mut ram, FW_BASE + DDK119.ccb_read_offset, 1);
+        fw.wr(&mut ram, FW_BASE + 0x100 + 96, ddk::KCCB_CMD_POW);
+        fw.wr(&mut ram, FW_BASE + 0x108 + 96, ddk::POW_OFF_REQ);
+        fw.wr(&mut ram, FW_BASE + CCB_WRITE_OFFSET, 2);
+        fw.doorbell(&mut ram);
+        assert_eq!(fw.rd(&ram, FW_BASE + 0x800 + SYSDATA_POW_STATE), POW_OFF);
+        assert!(!fw.running);
+    }
+
+    #[test]
+    fn power_requests_that_keep_the_state_and_a_cancelled_forced_idle() {
+        for ddk in [false, true] {
+            let (mut fw, mut ram) = setup();
+            fw.ddk = ddk;
+            fw.sysdata = FW_BASE + 0xe00;
+            let cmd = FW_BASE + 0x200;
+            let req = |fw: &Firmware, ram: &mut FlatRam, kind: u32, arg: u32| {
+                fw.wr(ram, cmd + 8, kind);
+                fw.wr(ram, cmd + 12, arg);
+                fw.power_request(ram, cmd)
+            };
+            assert_eq!(req(&fw, &mut ram, ddk::POW_FORCED_IDLE_REQ, ddk::POWER_FORCE_IDLE), Some(POW_FORCED_IDLE));
+            // cancelling forced idle (RGXFWIF_POWER_CANCEL_FORCED_IDLE, 2)
+            assert_eq!(req(&fw, &mut ram, ddk::POW_FORCED_IDLE_REQ, 2), Some(POW_IDLE));
+            // a change of the powered units or of the APM latency
+            assert_eq!(req(&fw, &mut ram, 3, 1), None);
+            assert_eq!(req(&fw, &mut ram, 4, 1), None);
+            assert_eq!(req(&fw, &mut ram, ddk::POW_OFF_REQ, 0), Some(POW_OFF));
+        }
+    }
+
+    #[test]
+    fn ddk_rmw_updates_and_jobs_are_counted_as_not_run() {
+        let (mut fw, mut ram) = ddk_setup();
+        fw.boot(&mut ram, 0x1000);
+        let (ctx, ctl, ccb) = (FW_BASE + 0x200, FW_BASE + 0x300, FW_BASE + 0x1100);
+        fw.wr(&mut ram, ctx + CTX_CCBCTL, ctl);
+        fw.wr(&mut ram, ctx + CTX_CCB, ccb);
+        let mut off = 0;
+        for ty in [DDK_CCB_CMD_RMW_UPDATE, CCB_CMD_GEOM, DDK_CCB_CMD_UNFENCED_RMW_UPDATE] {
+            fw.wr(&mut ram, ccb + off, ty);
+            fw.wr(&mut ram, ccb + off + 4, 8);
+            fw.wr(&mut ram, ccb + off + 16, FW_BASE + 0xb00);
+            fw.wr(&mut ram, ccb + off + 20, 5);
+            off += 24;
+        }
+        fw.wr(&mut ram, FW_BASE + 0x100, KCCB_CMD_KICK);
+        fw.wr(&mut ram, FW_BASE + 0x108, ctx);
+        fw.wr(&mut ram, FW_BASE + 0x10c, off);
+        fw.wr(&mut ram, FW_BASE + 0x110, 0x3ff);
+        fw.wr(&mut ram, FW_BASE + CCB_WRITE_OFFSET, 1);
+        fw.doorbell(&mut ram);
+        assert_eq!(fw.rd(&ram, ctl + CCCB_READ_OFFSET), off);
+        assert_eq!(fw.unrun_jobs, 3);
+        assert_eq!(fw.rd(&ram, FW_BASE + 0xb00), 0);
     }
 
     #[test]
@@ -881,4 +997,4 @@ mod tests {
 emu_core::snap_struct!(Firmware {
     running, ddk, boot_data, pt_log2_page_size, pt_pages, config, kccb_ctl, kccb, kccb_rtn, osdata, sysdata, irq, boots, commands, jobs,
     invocations, gpu_faults, unrun_jobs, gfx,
-} skip { trace, trace_jobs });
+} skip { trace, trace_jobs, serve_ddk });
