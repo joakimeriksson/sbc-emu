@@ -4,7 +4,11 @@
 //! each CPU interface acknowledges its highest-priority pending interrupt above its priority mask.
 use std::cell::Cell;
 
+/// The BCM2711's interrupt IDs (ITLinesNumber 7: 256 IDs); `Gic::with_lines` makes a larger
+/// distributor (the BCM2712's device tree uses SPIs up to 0x114).
 pub const NIRQ: usize = 256;
+/// The most interrupt IDs the model holds (16 SGIs, 16 PPIs, 480 SPIs: the GIC-400's maximum).
+pub const MAX_IRQ: usize = 512;
 pub const SPURIOUS: u32 = 1023;
 
 /// The banked (per-CPU) part: SGIs, PPIs and the CPU interface.
@@ -39,15 +43,17 @@ pub struct Gic {
     ncpu: usize,
     banks: Vec<Bank>,
     // shared state; entries below 32 are unused (banked)
-    enabled: [bool; NIRQ],
-    pending: [bool; NIRQ],
-    active: [bool; NIRQ],
-    level: [bool; NIRQ],
-    edge: [bool; NIRQ],
-    prio: [u8; NIRQ],
-    target: [u8; NIRQ],
+    enabled: [bool; MAX_IRQ],
+    pending: [bool; MAX_IRQ],
+    active: [bool; MAX_IRQ],
+    level: [bool; MAX_IRQ],
+    edge: [bool; MAX_IRQ],
+    prio: [u8; MAX_IRQ],
+    target: [u8; MAX_IRQ],
     /// SPI lines that may be pending (a superset): the priority scan only looks at these
-    hot: [Cell<u64>; NIRQ / 64],
+    hot: [Cell<u64>; MAX_IRQ / 64],
+    /// interrupt IDs this distributor has (a multiple of 32, at most `MAX_IRQ`)
+    nirq: usize,
 }
 
 impl Default for Gic {
@@ -57,20 +63,28 @@ impl Default for Gic {
 impl Gic {
     pub fn new() -> Self { Self::with_cpus(1) }
 
-    pub fn with_cpus(ncpu: usize) -> Self {
+    pub fn with_cpus(ncpu: usize) -> Self { Self::with_lines(ncpu, NIRQ) }
+
+    /// A distributor with `nirq` interrupt IDs (rounded up to a multiple of 32, at most
+    /// `MAX_IRQ`): GICD_TYPER's ITLinesNumber says so, and IDs past it read as zero.
+    pub fn with_lines(ncpu: usize, nirq: usize) -> Self {
         assert!((1..=8).contains(&ncpu));
-        let mut edge = [false; NIRQ];
+        let nirq = nirq.next_multiple_of(32).clamp(64, MAX_IRQ);
+        let mut edge = [false; MAX_IRQ];
         edge[..16].iter_mut().for_each(|e| *e = true);
-        Gic { dctlr: 0, ncpu, banks: vec![Bank::new(); ncpu], enabled: [false; NIRQ], pending: [false; NIRQ], active: [false; NIRQ],
-              level: [false; NIRQ], edge, prio: [0; NIRQ], target: [1; NIRQ], hot: Default::default() }
+        Gic { dctlr: 0, ncpu, banks: vec![Bank::new(); ncpu], enabled: [false; MAX_IRQ], pending: [false; MAX_IRQ], active: [false; MAX_IRQ],
+              level: [false; MAX_IRQ], edge, prio: [0; MAX_IRQ], target: [1; MAX_IRQ], hot: Default::default(), nirq }
     }
+
+    /// The interrupt IDs this distributor has.
+    pub fn lines(&self) -> usize { self.nirq }
 
     #[inline]
     fn mark(&self, i: usize) { let w = &self.hot[i / 64]; w.set(w.get() | (1 << (i % 64))); }
 
     /// A shared peripheral interrupt line (ID >= 32).
     pub fn set_level(&mut self, irq: usize, high: bool) {
-        debug_assert!(irq >= 32);
+        debug_assert!(irq >= 32 && irq < self.nirq);
         if self.edge[irq] && high && !self.level[irq] { self.pending[irq] = true; }
         self.level[irq] = high;
         if high { self.mark(irq); }
@@ -162,7 +176,7 @@ impl Gic {
 
     fn eoi(&mut self, c: usize, v: u32) {
         let id = (v & 0x3ff) as usize;
-        if id >= NIRQ { return; }
+        if id >= self.nirq { return; }
         let b = &mut self.banks[c];
         if let Some(pos) = b.running.iter().rposition(|&(i, _)| i as usize == id) { b.running.remove(pos); }
         // EOImode 0: priority drop and deactivation together
@@ -172,14 +186,14 @@ impl Gic {
     /// 32 one-bit flags of interrupts `base..base+32` as CPU `c` sees them.
     fn bits(&self, c: usize, base: usize, f: impl Fn(&Self, &Bank, usize) -> bool) -> u32 {
         let b = &self.banks[c];
-        (0..32).fold(0, |acc, k| acc | ((base + k < NIRQ && f(self, b, base + k)) as u32) << k)
+        (0..32).fold(0, |acc, k| acc | ((base + k < self.nirq && f(self, b, base + k)) as u32) << k)
     }
 
     pub fn dist_read(&self, c: usize, off: u64) -> u32 {
         let o = off as usize;
         match o {
             0x000 => self.dctlr,
-            0x004 => ((NIRQ as u32 / 32) - 1) | ((self.ncpu as u32 - 1) << 5), // ITLinesNumber, CPUNumber
+            0x004 => ((self.nirq as u32 / 32) - 1) | ((self.ncpu as u32 - 1) << 5), // ITLinesNumber, CPUNumber
             0x008 => 0x0200_143b,                                              // IIDR: GIC-400
             0x100..=0x17c | 0x180..=0x1fc => self.bits(c, (o & 0x7f) * 8, |g, b, i| if i < 32 { b.enabled[i] } else { g.enabled[i] }),
             0x200..=0x27c | 0x280..=0x2fc => self.bits(c, (o & 0x7f) * 8, |g, b, i| if i < 32 { g.private_pending(b, i) } else { g.is_pending(i) }),
@@ -188,7 +202,7 @@ impl Gic {
                 let base = o - 0x400;
                 (0..4).fold(0, |acc, k| {
                     let i = base + k;
-                    let p = if i < 32 { self.banks[c].prio[i] } else { self.prio.get(i).copied().unwrap_or(0) };
+                    let p = if i < 32 { self.banks[c].prio[i] } else if i < self.nirq { self.prio[i] } else { 0 };
                     acc | ((p as u32) << (8 * k))
                 })
             }
@@ -197,13 +211,13 @@ impl Gic {
                 (0..4).fold(0, |acc, k| {
                     let i = base + k;
                     // banked IDs read as the reading CPU's own bit
-                    let t = if i < 32 { 1u8 << c } else { self.target.get(i).copied().unwrap_or(0) };
+                    let t = if i < 32 { 1u8 << c } else if i < self.nirq { self.target[i] } else { 0 };
                     acc | ((t as u32) << (8 * k))
                 })
             }
             0xc00..=0xcfc => {
                 let base = (o - 0xc00) * 4;
-                (0..16).fold(0, |acc, k| acc | (if base + k < NIRQ && self.edge[base + k] { 2 } else { 0 }) << (2 * k))
+                (0..16).fold(0, |acc, k| acc | (if base + k < self.nirq && self.edge[base + k] { 2 } else { 0 }) << (2 * k))
             }
             0xf10..=0xf1f | 0xf20..=0xf2f => {
                 // SPENDSGIR/CPENDSGIR: one byte of sender bits per SGI
@@ -218,7 +232,7 @@ impl Gic {
     pub fn dist_write(&mut self, c: usize, off: u64, v: u32) {
         let o = off as usize;
         let set = |g: &mut Self, base: usize, f: &dyn Fn(&mut Self, usize)| {
-            for k in 0..32 { if v & (1 << k) != 0 && base + k < NIRQ { f(g, base + k); } }
+            for k in 0..32 { if v & (1 << k) != 0 && base + k < g.nirq { f(g, base + k); } }
         };
         match o {
             0x000 => self.dctlr = v & 1,
@@ -234,15 +248,15 @@ impl Gic {
             0x400..=0x7fc => for k in 0..4 {
                 let i = o - 0x400 + k;
                 let p = (v >> (8 * k)) as u8;
-                if i < 32 { self.banks[c].prio[i] = p } else if let Some(x) = self.prio.get_mut(i) { *x = p }
+                if i < 32 { self.banks[c].prio[i] = p } else if i < self.nirq { self.prio[i] = p }
             },
             0x800..=0xbfc => for k in 0..4 {
                 let i = o - 0x800 + k;
-                if i >= 32 { if let Some(t) = self.target.get_mut(i) { *t = (v >> (8 * k)) as u8; } }
+                if i >= 32 && i < self.nirq { self.target[i] = (v >> (8 * k)) as u8; }
             },
             0xc00..=0xcfc => {
                 let base = (o - 0xc00) * 4;
-                for k in 0..16 { let i = base + k; if (16..NIRQ).contains(&i) { self.edge[i] = (v >> (2 * k + 1)) & 1 != 0; } }
+                for k in 0..16 { let i = base + k; if (16..self.nirq).contains(&i) { self.edge[i] = (v >> (2 * k + 1)) & 1 != 0; } }
             }
             0xf00 => {
                 // SGIR: 0 = the CPUs in the target list, 1 = all but the sender, 2 = the sender
@@ -277,7 +291,7 @@ impl Gic {
             0x04 => self.banks[c].pmr = v & 0xff,
             0x08 => self.banks[c].bpr = v & 7,
             0x10 => self.eoi(c, v),
-            0x1000 => { let id = (v & 0x3ff) as usize; if id < NIRQ { self.deactivate(c, id); } }
+            0x1000 => { let id = (v & 0x3ff) as usize; if id < self.nirq { self.deactivate(c, id); } }
             _ => {}
         }
     }
@@ -295,7 +309,8 @@ impl Gic {
             w.u64(b.running.len() as u64);
             for &(i, p) in &b.running { w.u32(i); w.u8(p); }
         }
-        for i in 0..NIRQ {
+        // as many IDs as the distributor has (256 on the Pi 4: its snapshot layout is unchanged)
+        for i in 0..self.nirq {
             w.bool(self.enabled[i]); w.bool(self.pending[i]); w.bool(self.active[i]); w.bool(self.level[i]); w.bool(self.edge[i]);
             w.u8(self.prio[i]); w.u8(self.target[i]);
         }
@@ -315,7 +330,7 @@ impl Gic {
             for _ in 0..r.u64()? { let i = r.u32()?; let p = r.u8()?; b.running.push((i, p)); }
             b.hot.set(u32::MAX);
         }
-        for i in 0..NIRQ {
+        for i in 0..self.nirq {
             self.enabled[i] = r.bool()?; self.pending[i] = r.bool()?; self.active[i] = r.bool()?; self.level[i] = r.bool()?; self.edge[i] = r.bool()?;
             self.prio[i] = r.u8()?; self.target[i] = r.u8()?;
         }

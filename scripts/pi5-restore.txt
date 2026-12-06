@@ -1,0 +1,15 @@
+# Raspberry Pi 5: resume the snapshot scripts/pi5-shell.txt saves at its root shell, on the same
+# card (copy-on-write again: the snapshot carries what the first boot wrote), and use it: the
+# shell answers, the card reads and writes, the cores and the timer run on.
+#   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --restore out/pi5-shell.snap \
+#     --script scripts/pi5-restore.txt --timeout 120
+serial \r
+wait-serial root@raspberrypi
+serial echo BACK_$((6 * 7)) $(id -un) $(nproc)\r
+wait-serial BACK_42 root 4
+serial grep -c '^pi:' /etc/passwd | sed 's/^/USER_/'; echo again > /root/again && sync && cat /root/again | sed 's/^/DISK_/'\r
+wait-serial USER_1
+wait-serial DISK_again
+serial sleep 2; echo SLEPT_$((1 + 1))\r
+wait-serial SLEPT_2
+serial poweroff\r
