@@ -36,6 +36,7 @@ emulated Jetson Nano's GPU, and the music was played by MilkyTracker on the emul
 |---|---|---|---|
 | Raspberry Pi 4 Model B | Broadcom BCM2711, 4× Cortex-A72 | Raspberry Pi OS and Ubuntu 26.04 Desktop; the V3D GPU with OpenGL ES 3.1 and Vulkan 1.3; HDMI, USB, network, audio. Also in the browser. | [raspberry-pi-4.md](docs/raspberry-pi-4.md) |
 | Raspberry Pi 3 Model B+, 3B, 3A+, Zero 2 W | Broadcom BCM2837, 4× Cortex-A53 | Raspberry Pi OS Lite from the SD card (on `sdhost`) on four cores: its first boot on HDMI through the stock vc4 KMS driver (page flips, YUV planes, HDMI audio, CEC) with the USB keyboard, composite video (PAL, NTSC), Ethernet over the LAN7800, Wi-Fi (`nmcli`, DHCP) and Bluetooth LE scans with the image's own drivers and firmware files; the VideoCore IV 3D GPU with Mesa's vc4 (kmscube, glmark2); the 3B's LAN9514 Ethernet. Experimental. Also in the browser. | [raspberry-pi-3.md](docs/raspberry-pi-3.md) |
+| Raspberry Pi 5 Model B | Broadcom BCM2712, 4× Cortex-A76 | Raspberry Pi OS Lite from the SD card (a cloud-init user added, as Raspberry Pi Imager does) with its own Pi 5 kernel (16 KiB pages) and device tree: a login and root shell on the debug UART on four cores. No PCIe/RP1 (Ethernet, USB, GPIO header), Wi-Fi or display yet. Experimental. | [raspberry-pi-5.md](docs/raspberry-pi-5.md) |
 | Orange Pi 5 | Rockchip RK3588S, 4× Cortex-A76 + 4× A55 | Armbian to its login prompt on eight cores; HDMI, USB 3.0, NVMe, Ethernet, audio; the Mali-G610 GPU (`--gpu probe`) with Mesa's Panfrost: kmscube and glmark2 on HDMI. Also in the browser. | [orangepi5.md](docs/orangepi5.md) |
 | Radxa CM5 | Rockchip RK3588S2, 4× Cortex-A76 + 4× A55 | The compute module alone, the base for carriers (first: the Asimov 1 robot's motion control board): Debian's kernel to a shell on eight cores, Ethernet, GPIO banks with interrupts, SPI0/1/4 (spidev loopbacks), the I²C/CAN modules loaded. | [radxa-cm5.md](docs/radxa-cm5.md) |
 | Asimov 1 motion control board | Radxa CM5 + 6× MCP2518FD + LSM6DSV | The humanoid's motor board: the CM5 with six CAN FD controllers on SPI (GPIO selects and interrupts) and an IMU on I2C7. Linux's `mcp251xfd` brings up all six buses; frames in from the script, out to `--can-log`, or lock-step with a physics co-simulator (`--cosim`) that also feeds the IMU. | [asimov-mcb.md](docs/asimov-mcb.md) |
@@ -115,7 +116,7 @@ More in [how the boards share code](docs/architecture.md).
 
 - [Getting started](docs/getting-started.md): every board in one command, then the full operating systems
 - The boards: [Raspberry Pi 4](docs/raspberry-pi-4.md) (with a comparison with QEMU's `raspi4b`),
-  [Raspberry Pi 3](docs/raspberry-pi-3.md),
+  [Raspberry Pi 3](docs/raspberry-pi-3.md), [Raspberry Pi 5](docs/raspberry-pi-5.md),
   [Orange Pi 5](docs/orangepi5.md), [Radxa CM5](docs/radxa-cm5.md), [Asimov 1 MCB](docs/asimov-mcb.md), [Orange Pi One](docs/orangepi-one.md),
   [Orange Pi RV](docs/orangepi-rv.md), [VisionFive 2](docs/visionfive2.md), [Tinker Board S](docs/tinkerboard.md),
   [Jetson Nano](docs/jetson-nano.md), [ESP32-S31](docs/esp32s31.md)

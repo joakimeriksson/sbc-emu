@@ -1,0 +1,49 @@
+# Raspberry Pi 5 (step a of the Pi 5 plan): Raspberry Pi OS Lite (2026-10-06, trixie) from the SD
+# card, booted like the Pi 5's firmware boots it: config.txt's [pi5] sections, cmdline.txt
+# (console=serial0 is the debug UART, ttyAMA10), kernel_2712.img (16 KiB pages) and
+# initramfs_2712, the board's own bcm2712-rpi-5-b.dtb; then the ext4 root on the card, systemd,
+# cloud-init's first boot (the pi user from scripts/pi5-fixture.sh), a login on the debug UART,
+# a root shell, the board's identity, then a reboot back to the login prompt.
+#   scripts/pi5-fixture.sh
+#   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --script scripts/pi5-shell.txt --timeout 1200
+# Each value is waited for: a prompt alone is not enough (the quotes and $((...)) keep the echoed
+# command line from matching).
+wait-serial Machine model: Raspberry Pi 5 Model B Rev 1.0
+wait-serial smp: Brought up 1 node, 4 CPUs
+wait-serial mmcblk0: p1 p2
+wait-serial EXT4-fs (mmcblk0p2): mounted filesystem
+wait-serial Debian GNU/Linux 13 raspberrypi ttyAMA10
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial sudo -i\r
+wait-serial password for pi:
+serial raspberry\r
+wait-serial root@raspberrypi
+# the root shell's state, for scripts/pi5-restore.txt
+save out/pi5-shell.snap
+serial echo MODEL_$(tr -d '\0' < /proc/device-tree/model | tr ' ' _)\r
+wait-serial MODEL_Raspberry_Pi_5_Model_B_Rev_1.0
+serial echo CPUS_$(nproc) $(grep -c 'CPU part.*: 0xd0b' /proc/cpuinfo | sed 's/^/A76_/')\r
+wait-serial CPUS_4 A76_4
+serial awk '/Revision/ { printf "REV_%s", $3 }' /proc/cpuinfo; echo\r
+wait-serial REV_b04170
+serial echo PAGE_$(getconf PAGESIZE) KERNEL_$(uname -r)\r
+wait-serial PAGE_16384 KERNEL_
+wait-serial -rpi-2712
+serial findmnt -no SOURCE,OPTIONS / | awk '{ split($2, o, ","); print "ROOT_" $1 "_" o[1] }'\r
+wait-serial ROOT_/dev/mmcblk0p2_rw
+serial echo pi5-test > /root/probe && sync && cat /root/probe | sed 's/^/WROTE_/'\r
+wait-serial WROTE_pi5-test
+serial reboot\r
+wait-serial Booting Linux on physical CPU
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+serial echo raspberry | sudo -S cat /root/probe | sed 's/^/AGAIN_/'\r
+wait-serial AGAIN_pi5-test
+quit

@@ -78,6 +78,16 @@ Open a VNC viewer on `127.0.0.1:5901` (macOS: `open vnc://127.0.0.1:5901` needs 
 `--input usb` sends what you type in the terminal to the board's USB keyboard. Ubuntu 26.04
 Desktop and the GPU demos: [raspberry-pi-4.md](raspberry-pi-4.md), [gpu.md](gpu.md).
 
+### Raspberry Pi 5: Raspberry Pi OS Lite on the debug UART
+
+```sh
+scripts/pi5-fixture.sh                          # the Lite image above, cloned with a pi user (macOS)
+sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img
+```
+
+The console is the Pi 5's debug UART in the terminal; log in as `pi` / `raspberry`. No network,
+USB or display yet: [raspberry-pi-5.md](raspberry-pi-5.md).
+
 ### Orange Pi 5, Orange Pi One, Tinker Board S: Armbian
 
 ```sh

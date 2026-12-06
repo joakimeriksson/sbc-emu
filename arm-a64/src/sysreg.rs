@@ -212,8 +212,10 @@ impl Cpu {
             // no AES/SHA/CRC32/atomics
             // CRC32 (as the Pi 4's Cortex-A72; no crypto extension on the BCM2711)
             ID_AA64ISAR0_EL1 => (1 << 16) | if self.crypto { (1 << 12) | (1 << 8) | (2 << 4) } else { 0 },
-            // 40-bit PA, 16-bit ASID, 4 KiB granule only (16K and 64K not supported)
-            ID_AA64MMFR0_EL1 => 0x0f00_0022 | (0xf << 24),
+            // 40-bit PA, 16-bit ASID; the 4 KiB granule, and the 16 KiB one where the profile has
+            // it (TGran16 = 1: the Raspberry Pi 5's kernel_2712.img uses 16 KiB pages); no 64 KiB
+            // granule (TGran64 = 0xf)
+            ID_AA64MMFR0_EL1 => 0x0f00_0022 | if self.profile.granule16 { 1 << 20 } else { 0 },
             CTR_EL0 => 0x8444_c004,
             // block size 64 bytes; DZP = 1 where DC ZVA traps (SCTLR_EL1.DZE = 0 at EL0)
             DCZID_EL0 => 4 | (self.el0_zva_prohibited() as u64) << 4,
