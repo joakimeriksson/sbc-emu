@@ -2,9 +2,10 @@
 //! one `--dtb` names), adjusted as the Pi 5's firmware adjusts it before Linux starts: the
 //! board's model string, `/memory` (the emulated RAM), `/chosen` (the firmware's base boot
 //! arguments followed by `cmdline.txt`, the initramfs), `/system` (revision code and serial
-//! number). Every device this machine does not model is marked `status = "disabled"`
-//! (`UNMODELLED`), so Linux does not probe hardware that is not there; each entry says which
-//! step of the board's plan brings it back.
+//! number), the Ethernet port's MAC address. Every device this machine does not model is marked
+//! `status = "disabled"` (`UNMODELLED`, and in the RP1 every block but `RP1_MODELLED`), so
+//! Linux does not probe hardware that is not there; each entry says which step of the board's
+//! plan brings it back. `pcie2` loses its reset controllers (`PCIE2`).
 use emu_core::fdt::Node;
 
 /// What the firmware puts into the tree.
@@ -23,26 +24,23 @@ pub struct BootInfo<'a> {
 
 /// The stock tree's nodes this machine does not model (path, why it is off). They are disabled
 /// as nodes, not deleted: phandles to them stay valid. Children of a disabled node are not
-/// probed either (the `/axi/pcie@1000120000` node carries RP1 and everything on it).
+/// probed either.
 pub const UNMODELLED: &[(&str, &str)] = &[
-    // the PCIe root complexes, their MSI controllers and resets: step b (PCIe and RP1: Ethernet,
-    // USB, the 40-pin GPIO, I2C, SPI, the other UARTs)
-    ("/axi/pcie@1000100000", "PCIe 1 (the external connector): step b"),
-    ("/axi/pcie@1000110000", "PCIe 2: step b"),
-    ("/axi/pcie@1000120000", "PCIe to RP1 (Ethernet, USB, GPIO, I2C, SPI, UARTs): step b"),
-    ("/axi/msi-controller@1000130000", "PCIe MSI: step b"),
-    ("/axi/msi-controller@1000131000", "PCIe MSI: step b"),
-    ("/soc@107c000000/reset-controller@119500", "PCIe rescal reset: step b"),
-    ("/soc@107c000000/reset-controller@1504318", "brcmstb reset controller (PCIe, USB): step b"),
-    ("/rp1_firmware", "RP1's firmware mailbox: step b"),
-    ("/leds/led-pwr", "the power LED is on RP1's GPIO: step b"),
+    // the other two PCIe root complexes (`pcie2`, with the RP1, is modelled) and their MSI
+    // controller; the reset controllers `pcie2` names are taken out of its node (`PCIE2`)
+    ("/axi/pcie@1000100000", "PCIe 0 (nothing on it on the Pi 5): not planned"),
+    ("/axi/pcie@1000110000", "PCIe 1 (the external FPC connector, an M.2 HAT): later"),
+    ("/axi/msi-controller@1000131000", "MIP1, the MSI controller of PCIe 1: later"),
+    ("/soc@107c000000/reset-controller@119500", "PCIe rescal reset: pcie2's bridge resets through its own register"),
+    ("/soc@107c000000/reset-controller@1504318", "brcmstb reset controller: pcie2's bridge resets through its own register"),
+    ("/rp1_firmware", "the RP1's firmware mailbox (its PIO's driver uses it): later"),
     ("/cam0_reg", "camera regulators on RP1's GPIO: not planned"),
     ("/cam1_reg", "camera regulators on RP1's GPIO: not planned"),
-    ("/soc@107c000000/nvmem", "OTP through the firmware (the Ethernet MAC address): step b"),
+    ("/soc@107c000000/nvmem", "OTP through the firmware (the MAC address is written into the tree instead): later"),
     // the SoC's GPIO bank (power button, Wi-Fi and Bluetooth enables) and its interrupt parent
-    ("/soc@107c000000/gpio@7d508500", "the SoC's GPIO bank (WL_ON, BT_ON, the power button): step b"),
-    ("/soc@107c000000/interrupt-controller@7d508400", "the GPIO bank's interrupt controller: step b"),
-    ("/pwr_button", "power button on the SoC's GPIO: step b"),
+    ("/soc@107c000000/gpio@7d508500", "the SoC's GPIO bank (WL_ON, BT_ON, the power button): step c"),
+    ("/soc@107c000000/interrupt-controller@7d508400", "the GPIO bank's interrupt controller: step c"),
+    ("/pwr_button", "power button on the SoC's GPIO: step c"),
     // Wi-Fi and Bluetooth
     ("/axi/mmc@1100000", "SDIO to the CYW43455 Wi-Fi: step c"),
     ("/wl-on-reg", "Wi-Fi power: step c"),
@@ -79,6 +77,23 @@ pub const UNMODELLED: &[(&str, &str)] = &[
     // the cores' performance monitors: the CPU model has none
     ("/arm-pmu", "the CPU model has no PMU"),
 ];
+
+/// `pcie2`, the root complex the RP1 is on, and the RP1's subtree.
+pub const PCIE2: &str = "/axi/pcie@1000120000";
+pub const RP1: &str = "/axi/pcie@1000120000/rp1";
+pub const RP1_ETH: &str = "/axi/pcie@1000120000/rp1/ethernet@100000";
+
+/// The RP1's blocks this machine models (`crate::rp1`); every other child of the `rp1` node is
+/// disabled: its UARTs, SPI and I2C controllers, PWM, I2S and audio, the ADC, PIO, its DMA
+/// controller (`dw-axi-dmac`, only the disabled blocks use it), the firmware mailbox, SDIO,
+/// camera and display blocks. `sram@400000` is BAR2's SRAM, `gpiomem@d0000` maps the GPIO's
+/// registers for user space (`/dev/gpiomem0`).
+pub const RP1_MODELLED: &[&str] = &["clocks@18000", "gpio@d0000", "gpiomem@d0000", "ethernet@100000", "usb@200000", "usb@300000", "sram@400000"];
+
+/// The Ethernet port's MAC address. On the board the firmware writes the one in the OTP into
+/// `local-mac-address` (the stock tree has zeros); this one has Raspberry Pi Ltd's OUI,
+/// 2c:cf:67.
+pub const MAC: [u8; 6] = [0x2c, 0xcf, 0x67, 0x00, 0x00, 0x05];
 
 /// The node at `path` (`/a@1/b`: exact node names from the root).
 pub fn find_mut<'a>(root: &'a mut Node, path: &str) -> Option<&'a mut Node> {
@@ -139,6 +154,23 @@ pub fn prepare(stock: &[u8], b: &BootInfo) -> Result<(Vec<u8>, Vec<&'static str>
             None => missing.push(path),
         }
     }
+    // pcie2: its resets (`rescal`, `bridge`) are the two reset controllers that are off, which
+    // the driver would wait for for ever; without the property it takes the bridge out of reset
+    // through RGR1_SW_INIT_1 (`pcie-brcmstb`: the reset controls are optional)
+    match find_mut(&mut root, PCIE2) {
+        Some(n) => n.props.retain(|(k, _)| k != "resets" && k != "reset-names"),
+        None => missing.push(PCIE2),
+    }
+    match find_mut(&mut root, RP1) {
+        Some(rp1) => {
+            for c in rp1.children.iter_mut().filter(|c| !RP1_MODELLED.contains(&c.name.as_str())) { c.set_str("status", "disabled"); }
+        }
+        None => missing.push(RP1),
+    }
+    match find_mut(&mut root, RP1_ETH) {
+        Some(eth) => eth.set("local-mac-address", MAC.to_vec()),
+        None => missing.push(RP1_ETH),
+    }
     // --smp: the cores past the count are not there
     if let Some(cpus) = find_mut(&mut root, "/cpus") {
         cpus.children.retain(|c| {
@@ -173,7 +205,18 @@ pub(crate) mod tests {
         f.begin("gpio@7d508500"); f.end();
         f.end();
         f.begin("axi");
-        f.begin("pcie@1000120000"); f.begin("rp1"); f.begin("serial@30000"); f.end(); f.end(); f.end();
+        f.begin("pcie@1000120000");
+        f.cells("resets", &[0x23, 0x24, 0x2c]);
+        f.strs("reset-names", &["rescal", "bridge"]);
+        f.str("status", "okay");
+        f.begin("rp1");
+        f.begin("serial@30000"); f.str("status", "disabled"); f.end();
+        f.begin("dma@188000"); f.str("status", "okay"); f.end();
+        f.begin("ethernet@100000"); f.prop("local-mac-address", &[0; 6]); f.str("status", "okay"); f.begin("ethernet-phy@1"); f.end(); f.end();
+        f.begin("usb@200000"); f.str("status", "okay"); f.end();
+        f.end();
+        f.end();
+        f.begin("pcie@1000110000"); f.end();
         f.end();
         f.begin("memory@0"); f.str("device_type", "memory"); f.cells("reg", &[0, 0, 0, 0x2800_0000]); f.end();
         f.begin("chosen"); f.str("bootargs", "reboot=w coherent_pool=1M 8250.nr_uarts=1"); f.str("stdout-path", "serial10:115200n8"); f.end();
@@ -196,10 +239,17 @@ pub(crate) mod tests {
         assert_eq!(find(&t, "/system").unwrap().prop("linux,revision").unwrap(), &[0, 0xc0, 0x41, 0x70][..]);
         // the console stays, what is not modelled goes off (with what hangs below it)
         assert!(enabled(find(&t, "/soc@107c000000/serial@7d001000").unwrap()));
-        for p in ["/soc@107c000000/serial@7d50c000", "/soc@107c000000/gpio@7d508500", "/axi/pcie@1000120000"] {
+        for p in ["/soc@107c000000/serial@7d50c000", "/soc@107c000000/gpio@7d508500", "/axi/pcie@1000110000"] {
             assert!(!enabled(find(&t, p).unwrap()), "{p}");
         }
-        assert!(missing.contains(&"/axi/v3d@2000000") && !missing.contains(&"/axi/pcie@1000120000"));
+        assert!(missing.contains(&"/axi/v3d@2000000") && !missing.contains(&PCIE2) && !missing.contains(&RP1_ETH));
+        // pcie2 and the RP1's modelled blocks stay on; pcie2 without its resets; the RP1's other
+        // blocks go off; the MAC address is the board's
+        let pcie2 = find(&t, PCIE2).unwrap();
+        assert!(enabled(pcie2) && pcie2.prop("resets").is_none() && pcie2.prop("reset-names").is_none());
+        for p in ["ethernet@100000", "usb@200000"] { assert!(enabled(find(&t, &format!("{RP1}/{p}")).unwrap()), "{p}"); }
+        for p in ["serial@30000", "dma@188000"] { assert!(!enabled(find(&t, &format!("{RP1}/{p}")).unwrap()), "{p}"); }
+        assert_eq!(find(&t, RP1_ETH).unwrap().prop("local-mac-address").unwrap(), MAC);
         // --smp 2: two cores left, the cache node stays
         let names: Vec<&str> = find(&t, "/cpus").unwrap().children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["cpu@0", "cpu@1", "l3-cache"]);
