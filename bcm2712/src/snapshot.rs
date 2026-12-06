@@ -5,8 +5,9 @@ use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
 /// Of the layout: raise it when what is saved changes. 2: the GIC's 320 lines, `pcie2`, the
-/// RP1 and MIP0, the network.
-const VERSION: u32 = 2;
+/// RP1 and MIP0, the network. 3: each USB host's second USB 2.0 root port (and a USB stick
+/// on it, `--usb-drive`).
+const VERSION: u32 = 3;
 /// The board a snapshot belongs to (its `--board` id).
 pub const BOARD: &str = "pi5";
 

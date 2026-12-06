@@ -22,7 +22,7 @@ sbc-emu run --board pi5 --kernel cache/pi5/Image --initrd cache/pi5/initramfs.cp
 It reaches the `pi5#` shell after about 1.6 s of virtual time (about a second on an M-series
 Mac). Options: `--smp N` (1 to 4, all four by default), `--ram-mb` (256 to 8192; 2048 by
 default), `--append` (the kernel command line), `--dump-dtb`, `--restore`/`--snapshot`, `--gdb`,
-`--script`, `--timeout`, `--no-jit`, and for the Ethernet port `--net nat|local|none` (as on
+`--script`, `--timeout`, `--no-jit`, `--usb-drive IMAGE` (a USB stick, below), and for the Ethernet port `--net nat|local|none` (as on
 the other boards: `nat`, the default, relays the guest's TCP and UDP to the host's network;
 `local` is sbc-net's virtual network alone, its gateway, DHCP and DNS; `none` leaves the cable
 out; `lockstep` plugs it into a lock-step kernel's wire as the port `eth0`, with `--lockstep`:
@@ -44,12 +44,13 @@ next wake-up, so inputs reach it at their exact time.
 | Debug UART (`uart10`) | yes | the PL011 at 0x10_7d00_1000 (SPI 121), Linux's `ttyAMA10`, as on the 3-pin connector between the HDMI ports; `peripherals::pl011` |
 | Hardware RNG (RNG200) | yes | `bcm2711::periph::Rng200` at 0x10_7d20_8000; `/dev/hwrng` |
 | RAM | 256 MiB to 8 GiB | at 0, one region |
-| SD card (`sdio1`, `brcm,bcm2712-sdhci`) | no | boot is direct (`--kernel`, `--initrd`) |
+| SD card (`sdio1`, `brcm,bcm2712-sdhci`) | no | boot is direct (`--kernel`, `--initrd`); a disk image goes on `--usb-drive` |
 | PCIe root complex `pcie2` | yes | `bcm2712/src/pcie.rs`: `brcm,bcm2712-pcie` at 0x10_0012_0000 (`pcie-brcmstb`'s BCM7712 registers): the bridge's reset, PERST#, the link (x4 at 5 GT/s), the root port's configuration space (14e4:2712), the RP1 on bus 1 through EXT_CFG, the outbound window (CPU 0x1f_0000_0000 = PCI 0), the inbound ones (RAM at PCI 0x10_0000_0000, MIP0 at 0xff_ffff_f000) |
 | MIP0 (`brcm,bcm2712-mip`) | yes | at 0x10_0013_0000: a write of vector n to its RAISE register is an edge on GIC SPI 128 + n; the host mask |
 | RP1 (PCI 1de4:0001) | partly | `bcm2712/src/rp1/`: BAR1 (the peripherals, 4 MiB at PCI 0), BAR2 (the 64 KiB SRAM), BAR0 (the 61-entry MSI-X table); SYSINFO's chip ID; the clock manager (registers that read back, PLLs that lock); PCIE_APBS's per-interrupt MSI-X configuration with the level-interrupt acknowledge (IACK) the `rp1` driver uses |
 | RP1 Ethernet (Cadence GEM, `macb`) | yes | `rp1/gem.rs`: 64-bit descriptors with the extended (timestamp) words, scatter-gather transmit with the checksum offload, receive into the driver's buffers, the BCM54213PE PHY at MDIO address 1 (link up at 1 Gb/s), on sbc-net's virtual network. No PTP timestamps (they read 0), no pause frames, one queue |
-| RP1 USB (two DWC3 + xHCI) | yes | `rp1/dwc3.rs`: the DWC3 core in host mode around the generic `peripherals::xhci`, one USB 2.0 and one USB 3.0 root port each; the keyboard on the first, the tablet on the second |
+| RP1 USB (two DWC3 + xHCI) | yes | `rp1/dwc3.rs`: the DWC3 core in host mode around the generic `peripherals::xhci`, two USB 2.0 root ports and one USB 3.0 port each, as the board's `lsusb -t` lists them (`2p, 480M` and `1p, 5000M`); the keyboard on the first controller, the tablet on the second, and with `--usb-drive` a USB stick on the first controller's second USB 2.0 port |
+| USB stick (`--usb-drive IMAGE`) | yes | `emu_core::usb::Storage`, the other boards' stick: bulk-only transport, a SCSI disk of 512-byte blocks (`usb-storage`, built into the stock kernel: `/dev/sda`). Copy-on-write: the guest's writes stay in memory and are in snapshots; the image file is only read |
 | RP1 GPIO (`pinctrl-rp1`) | yes | `rp1/gpio.rs`: 54 lines in three banks (IO_BANK, SYS_RIO, PADS with their XOR/SET/CLR aliases), output, input (driven from a script, or the pads' pulls), edge and level interrupts per bank |
 | RP1 I2C, SPI, PWM, UARTs, DMA, PIO, audio, MIPI | no | no nodes; the I2C and SPI controllers are DesignWare blocks (modules in the stock kernel) |
 | `pcie1` (the M.2 connector) | no | not in the device tree |
@@ -101,7 +102,7 @@ more than the Pi 4's 256 lines. `bcm2711::gic::Gic::with_lines(ncpu, n)` takes t
 still saves the `gic-v2` snapshot layout, so the Pi 4's snapshots are unchanged; other sizes
 save as `gic-v3`, which carries the count, and a mismatch refuses to load. The Pi 5's own
 snapshot format is version 2 (the GIC, `pcie2` with the RP1, MIP0, the network): version 1
-snapshots do not load.
+snapshots do not load; version 3 adds each USB host's second USB 2.0 port and the stick on it.
 
 ### The 16 KiB granule
 
@@ -130,6 +131,28 @@ it. For the Asimov 1 head (`asimov-head`) the fixture adds `alsa-lib` and `alsa-
 needs) and USB cameras (`uvcvideo`), from the same firmware release's `modules/6.18.50-v8-16k+`,
 pinned by SHA-256, uncompressed, with their `modules.dep`; `/init` loads them, as udev would.
 `scripts/quickstart.sh pi5` runs it.
+
+### A Raspberry Pi OS image on the USB stick
+
+The SD card is not modelled, but a Raspberry Pi OS image (or any Pi 5 image built the same way)
+boots from `--usb-drive` with its own kernel and initramfs, taken from its boot partition (the
+first, FAT): `kernel_2712.img` (gunzipped) and `initramfs_2712`. The stock kernel has
+`usb-storage`, the SCSI disk and ext4 built in; the machine's own device tree replaces the
+image's DTB. Its `cmdline.txt` names the root by `PARTUUID`, which does not depend on the
+device, so only the console changes:
+
+```sh
+sbc-emu run --board pi5 --kernel Image --initrd initramfs_2712 --usb-drive raspios.img --net local \
+  --append "console=ttyAMA10,115200 root=PARTUUID=xxxxxxxx-02 rootfstype=ext4 fsck.repair=yes rootwait"
+```
+
+Tried with Raspberry Pi OS Lite 2026-12-05 (trixie, its kernel `6.18.65+rpt-rpi-2712`, with
+`--net local`): the initramfs finds the root partition on `sda2` and checks it, systemd comes
+up, the first-boot resize of the root partition and the swap file run (into the copy-on-write
+overlay), Ethernet gets a DHCP lease from sbc-net's gateway, and the `raspberrypi login:` prompt
+shows on the console after 21 s of virtual time (about 75 s on an M-series Mac). The only unit
+that fails is `rpi-eeprom-update` (there is no bootloader EEPROM). Nothing is written to the
+image file.
 
 ## Tested
 
@@ -181,6 +204,13 @@ hand with `--net nat`: `wget` from a host-side HTTP server through the gateway.
 [    1.679074] macb 1f00100000.ethernet eth0: Link is Up - 1Gbps/Full - flow control off
 ```
 
+`scripts/pi5-usb-drive.sh` passes (about 5 s): it makes a 16 MiB image with an MBR and two
+partitions, runs `scripts/pi5-usb-drive.txt` with it as `--usb-drive`, and checks that the image
+file is unchanged afterwards. In the guest: `lsusb` shows the stick (`1209:0003`), `sda1` and
+`sda2` are in `/proc/partitions`, `/dev/sda` has 32768 sectors, a marker is read from the
+second partition, and 1 MiB written to the first reads back the same after the page cache is
+dropped.
+
 Unit tests:
 
 - `bcm2712/src/lib.rs`: the cores' identity (MIDR, MPIDR, no GIC system registers, 54 MHz);
@@ -194,7 +224,9 @@ Unit tests:
   reaching SYSINFO and BAR0 the MSI-X table, a level interrupt sent once per IACK
   (`mod.rs`); transmit gathering buffers and filling the checksum, received frames filling
   descriptors, MDIO (`gem.rs`); a line driven through SYS_RIO, an edge interrupt until IRQRESET
-  (`gpio.rs`); the DWC3's identity and the xHCI's port capabilities (`dwc3.rs`).
+  (`gpio.rs`); the DWC3's identity and the xHCI's port capabilities, a device on the second
+  USB 2.0 port next to the first one's (`dwc3.rs`); `--usb-drive` next to the keyboard or the
+  camera (`lib.rs`).
 - `bcm2711/src/gic.rs`: 320 lines (ITLinesNumber 9, an SPI past 256 delivered), and snapshots
   that carry the count and do not load into a GIC of another size.
 - `bcm2712/tests/device_tree.rs`: the reduced tree's devices, aliases, cores and memory, `pcie2`,
@@ -204,7 +236,8 @@ Unit tests:
   ranges and line names).
 - `bcm2712/tests/snapshot.rs`: a snapshot goes on as the machine, byte for byte; it needs the
   same cores and board; with the fixture, Linux (with the network connected) saved at 18 points
-  through its boot, the RP1's drivers probing and the USB devices enumerating, and at the shell,
+  through its boot, the RP1's drivers probing and the USB devices (a USB stick among them)
+  enumerating, and at the shell,
   interpreted (about 50 s).
 - `arm-a64/src/mmu.rs`: `the_16k_granule_walks_three_levels_of_11_bits` (TTBR1 with 47-bit
   addresses, TTBR0 with 48, a 32 MiB block, no level 1 blocks),
@@ -221,7 +254,8 @@ Unit tests:
   USB 3.0 root ports; the Ethernet's PTP timestamps; the PHY reset line (`phy-reset-gpios`,
   GPIO32) is driven but resets nothing.
 - **8c**: Wi-Fi (the CYW43455 on `sdio2`, as on the Pi 4).
-- The SD card (`sdio1`, sdhci-brcmstb), so Raspberry Pi OS boots from its image.
+- The SD card (`sdio1`, sdhci-brcmstb), so Raspberry Pi OS boots from its image as on the board
+  (`root=/dev/mmcblk0p2`, the firmware reading `config.txt`); until then, `--usb-drive`.
 - `--threads multi`, the browser build, the system timer, the watchdog, the mailbox and the
   firmware's services (clocks, `vcgencmd`), the PMIC and the fan, the AON GPIOs.
 - Snapshots of a run with the block JIT are not byte-identical to the interpreter after a

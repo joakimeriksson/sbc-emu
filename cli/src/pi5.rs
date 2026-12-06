@@ -1,7 +1,8 @@
 //! The Raspberry Pi 5 (BCM2712): Linux from `--kernel` (and `--initrd`) on the debug UART
 //! (`uart10`, ttyAMA10), with the RP1 behind `pcie2`: Ethernet on sbc-net's virtual network
 //! (`--net nat|local|none`, `--hostfwd`), the two USB hosts (a keyboard and a tablet plugged
-//! in), the GPIO lines (the `gpio` script command). The SD card is not modelled yet.
+//! in, and a USB stick with `--usb-drive IMAGE`: copy-on-write, the image file is never
+//! written), the GPIO lines (the `gpio` script command). The SD card is not modelled yet.
 //!
 //! `--board asimov-head` is the same machine as the Asimov 1 humanoid's head computer
 //! (`bcm2712::asimov_head`): the HAT's button, LED and buzzer on the GPIO header (their changes
@@ -87,7 +88,7 @@ pub(crate) fn run_asimov_head(args: &[String]) -> ExitCode {
 
 fn execute(args: &[String], head: bool) -> Result<(), String> {
     let tag = if head { HEAD } else { TAG };
-    let common = ["--smp", "--dump-dtb", "--restore", "--snapshot", "--net", "--hostfwd"];
+    let common = ["--smp", "--dump-dtb", "--restore", "--snapshot", "--net", "--hostfwd", "--usb-drive"];
     if head {
         // (--camera takes no value)
         let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
@@ -114,9 +115,13 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let smp = arg(args, "--smp").map_or(Ok(bcm2712::MAX_CPUS), |s| {
         s.parse::<usize>().ok().filter(|n| (1..=bcm2712::MAX_CPUS).contains(n)).ok_or(format!("--smp takes 1..{}", bcm2712::MAX_CPUS))
     })?;
+    // --usb-drive IMAGE: a USB stick (copy-on-write: writes stay in memory, each boot starts
+    // from the image), opened here so that a missing file stops the run before it starts
+    let usb_drive = arg(args, "--usb-drive");
+    if let Some(path) = usb_drive { crate::disk::CowFile::open(path).map_err(|e| format!("{path}: {e}"))?; }
     let restore = arg(args, "--restore").is_some();
     let kernel = arg(args, "--kernel").map(std::fs::read).transpose().map_err(|e| e.to_string())?;
-    if kernel.is_none() && !restore { return Err("provide --kernel Image (gunzip kernel_2712.img; the SD card is not modelled yet)".into()); }
+    if kernel.is_none() && !restore { return Err("provide --kernel Image (gunzip kernel_2712.img; the SD card is not modelled yet: --usb-drive IMAGE gives a disk)".into()); }
     if kernel.is_none() && arg(args, "--initrd").is_some() { return Err("--initrd requires --kernel".into()); }
     let initrd = arg(args, "--initrd").map(std::fs::read).transpose().map_err(|e| e.to_string())?;
     let cmdline = arg(args, "--append").unwrap_or(boot::DEFAULT_CMDLINE);
@@ -144,6 +149,9 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                 m.attach_camera(emu_core::usb::Camera::new());
             }
         }
+        if let Some(path) = usb_drive {
+            m.attach_usb_drive(Box::new(crate::disk::CowFile::open(path).map_err(|e| format!("{path}: {e}"))?));
+        }
         if !args.iter().any(|a| a == "--no-jit") { m.enable_jit(); }
         match net {
             "none" => {}
@@ -161,7 +169,7 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let extra = if head {
         format!(" as the Asimov 1 head: HAT (button GPIO4, LED GPIO17, buzzer GPIO27), PCM2900C USB audio{}", if camera || camera_source.is_some() { ", USB camera" } else { "" })
     } else { String::new() };
-    eprintln!("[{tag}] experimental Raspberry Pi 5 (BCM2712){extra}: {smp} Cortex-A76 core(s), GIC-400, debug UART (uart10), RP1 (Ethernet: --net {net}, USB, GPIO); {} MiB; no SD card; emulated firmware, reduced DT", ram >> 20);
+    eprintln!("[{tag}] experimental Raspberry Pi 5 (BCM2712){extra}: {smp} Cortex-A76 core(s), GIC-400, debug UART (uart10), RP1 (Ethernet: --net {net}, USB{}, GPIO); {} MiB; no SD card; emulated firmware, reduced DT", if usb_drive.is_some() { " with a stick" } else { "" }, ram >> 20);
     for &(host, guest_port) in &forwards { eprintln!("[{tag}] forwarding {host} -> guest port {guest_port}"); }
     serial_board::run(config, make_machine)
 }
