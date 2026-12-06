@@ -85,6 +85,8 @@ Events, each with `t`:
 | `serial` | in, out | `port, data` (hex). Out: the console's bytes as the guest wrote them. In on `console`: typed into the console as a `--script` `serial` step would |
 | `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`) |
 | `log` | out | `line`: one console line (without the line end), as `--events` has them |
+
+The console goes out twice: as `serial` events on the `console` port (its raw bytes, for a node wired to that port) and as `log` events (the same output split into lines, for readers of `events.ndjson`). They overlap by design; count one or the other, not both.
 | `script` | out | `step`: a `--script` step completed, as `--events` has them |
 | `reset` | out | `cause` (`guest` or `script`): the machine was made afresh; the kernel's time goes on |
 
