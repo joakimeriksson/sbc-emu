@@ -165,6 +165,10 @@ fn pi5_checks_the_rp1s_network_options_before_opening_images() {
     // the options pass and the kernel is opened
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--net", "none"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("sbc-board-test-kernel"));
+    // --usb-drive: the image is opened before the kernel is read
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--usb-drive", "/nonexistent/sbc-board-test-stick.img"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("[pi5] /nonexistent/sbc-board-test-stick.img"));
 }
 
 #[test]

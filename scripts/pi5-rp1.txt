@@ -2,8 +2,8 @@
 # PCIe link and the RP1 on it, its interrupts as MSI-X through MIP0, the Ethernet port (macb) on
 # the virtual network (a DHCP lease, pings to the gateway, a TCP exchange with it: with --net
 # local it refuses the connection, which takes a round trip), both USB hosts (dwc3 + xhci: two
-# root hubs each, the emulated keyboard and tablet), and the GPIO controller (54 named lines, an
-# input driven from outside, an edge interrupt). The BusyBox initramfs has no lspci or gpioinfo:
+# root hubs each, two USB 2.0 ports and one USB 3.0 port; the emulated keyboard and tablet), and
+# the GPIO controller (54 named lines, an input driven from outside, an edge interrupt). The BusyBox initramfs has no lspci or gpioinfo:
 # sysfs and debugfs say the same (scripts/pi5-rp1-sd.txt uses the real tools on Raspberry Pi OS).
 # Each value is waited for (the $((...)) and quotes keep the echoed command line from matching).
 #   sbc-emu run --board pi5 --kernel cache/pi5/Image --dtb cache/pi5/bcm2712-rpi-5-b.dtb \
@@ -30,6 +30,10 @@ wait-serial ETH_IRQS_1
 # USB: two root hubs per host (USB 2.0 and 3.0), the keyboard and the tablet (pid.codes 1209)
 serial sleep 1; printf 'ROOT_HUBS_%s USB_DEVS_%s' $(lsusb | grep -c '1d6b:000[23]') $(lsusb | grep -c '1209:000[12]'); echo\r
 wait-serial ROOT_HUBS_4 USB_DEVS_2
+# each host's root hubs: two USB 2.0 ports and one USB 3.0 port, as on the board (usb1 and usb3
+# are the USB 2.0 hubs)
+serial printf 'HUB_PORTS_%s' $(for b in 1 2 3 4; do cat /sys/bus/usb/devices/usb$b/maxchild; done | tr -d '\n'); echo\r
+wait-serial HUB_PORTS_2121
 # GPIO: the RP1's 54 lines with the stock names, the Ethernet PHY's reset driven by macb
 serial B=$(for c in /sys/class/gpio/gpiochip*; do [ "$(cat $c/label)" = pinctrl-rp1 ] && cat $c/base; done); printf 'RP1_GPIO_%s' $(cat /sys/class/gpio/gpiochip$B/ngpio); echo\r
 wait-serial RP1_GPIO_54

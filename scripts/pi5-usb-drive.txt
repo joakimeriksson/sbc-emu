@@ -1,0 +1,21 @@
+# A USB stick on the Raspberry Pi 5 (scripts/pi5-usb-drive.sh makes the image and runs this):
+#   D=cache/pi5-head    # scripts/pi5-head-fixture.sh
+#   sbc-emu run --board pi5 --kernel $D/Image --dtb $D/bcm2712-rpi-5-b.dtb --initrd $D/initramfs.cpio.gz \
+#     --net none --usb-drive STICK.img --script scripts/pi5-usb-drive.txt
+# STICK.img: 16 MiB, an MBR with two partitions (sectors 2048..10239 and 10240..32767); the
+# first sector of the second one starts with PI5_STICK_PART2.
+# Proves the stick on the first USB host's second USB 2.0 port (usb-storage, a SCSI disk), the
+# partition table read through it, a read from a partition, and a write that reads back after
+# the page cache is dropped (into the copy-on-write overlay: the image file stays as it was).
+wait-serial pi5#
+serial i=0; while ! lsusb | grep -q '1209:0003' && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; lsusb; printf 'STICK_%s' $(lsusb | grep -c '1209:0003'); echo\r
+wait-serial STICK_1
+serial i=0; while [ ! -b /dev/sda2 ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; cat /proc/partitions; printf 'PARTS_%s' $(grep -cE ' sda[12]$' /proc/partitions); echo\r
+wait-serial PARTS_2
+serial printf 'SECTORS_%s' $(cat /sys/block/sda/size); echo\r
+wait-serial SECTORS_32768
+serial dd if=/dev/sda2 bs=512 count=1 2>/dev/null | head -c 15; echo\r
+wait-serial PI5_STICK_PART2
+serial dd if=/dev/urandom of=/tmp/blob bs=64k count=16 2>/dev/null; dd if=/tmp/blob of=/dev/sda1 bs=64k conv=fsync 2>/dev/null; a=$(md5sum < /tmp/blob); echo 3 > /proc/sys/vm/drop_caches; b=$(dd if=/dev/sda1 bs=64k count=16 2>/dev/null | md5sum); [ "$a" = "$b" ] && printf 'STICK_RW_%s' OK; echo\r
+wait-serial STICK_RW_OK
+quit

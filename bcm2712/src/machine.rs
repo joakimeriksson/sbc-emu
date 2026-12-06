@@ -525,6 +525,15 @@ impl Machine {
         u.attach(emu_core::usb::DevId::Camera);
     }
 
+    /// Plug a USB stick (bulk-only mass storage, a SCSI disk) backed by `disk` into the first USB
+    /// host's second USB 2.0 port: Linux's `usb-storage` makes it `/dev/sda`. Before the guest
+    /// starts.
+    pub fn attach_usb_drive(&mut self, disk: Box<dyn emu_core::disk::Disk + Send>) {
+        let u = &mut self.soc.pcie.rp1.usb[0];
+        u.devs.storage = Some(emu_core::usb::Storage::new(disk));
+        u.attach_at(1, emu_core::usb::DevId::Storage);
+    }
+
     /// The HAT's button pressed or released (false: no HAT).
     pub fn press_button(&mut self, down: bool) -> bool {
         if self.soc.hat.is_none() { return false; }
@@ -958,8 +967,9 @@ pub(crate) fn psci_call(f: u32, x1: u64, n: usize, off: impl Fn(usize) -> bool) 
 
 const SNAP_MAGIC: &[u8; 8] = b"SBCPI5S1";
 /// The layout inside (raise it when what is saved changes). v2: `pcie2`, the RP1, MIP0 and the
-/// network.
-const SNAP_TAG: &str = "pi5-machine-v2";
+/// network. v3: each USB host's second USB 2.0 root port (and a USB stick on it, `--usb-drive`,
+/// with its copy-on-write overlay).
+const SNAP_TAG: &str = "pi5-machine-v3";
 
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
@@ -1010,7 +1020,7 @@ impl Machine {
         let raw = miniz_oxide::inflate::decompress_to_vec(&snap[8..]).map_err(|e| format!("the snapshot is damaged ({:?})", e.status))?;
         let e = |e: emu_core::snap::SnapError| e.0;
         let mut r = emu_core::snap::R::new(&raw);
-        r.tag(SNAP_TAG).map_err(|_| "the snapshot is from another version of the Raspberry Pi 5 machine (before the RP1): boot again and save a new one".to_string())?;
+        r.tag(SNAP_TAG).map_err(|_| "the snapshot is from another version of the Raspberry Pi 5 machine (an older layout): boot again and save a new one".to_string())?;
         let revision = r.u32().map_err(e)?;
         if revision != self.revision { return Err(format!("the snapshot is of a board with revision {revision:x} (this machine: {:x}; --ram-mb decides)", self.revision)); }
         let (now, exceptions, irqs) = (r.u64().map_err(e)?, r.u64().map_err(e)?, r.u64().map_err(e)?);
@@ -1283,6 +1293,46 @@ mod tests {
         assert_eq!(n.soc.read32(MIP0 + 0x80).unwrap(), 1 << 6);
         assert_eq!(n.save().unwrap(), snap, "the restored machine saves the same snapshot");
         assert!(Machine::new(64 << 20, 1).restore(&snap).unwrap_err().contains("network"));
+    }
+
+    /// `--usb-drive`: the stick goes into the first USB host's second USB 2.0 port, next to the
+    /// keyboard (or the camera that replaces it); the second host keeps its own device.
+    #[test]
+    fn a_usb_drive_plugs_in_next_to_the_keyboard() {
+        use emu_core::usb::DevId;
+        let mut m = Machine::new(64 << 20, 1);
+        m.attach_usb_drive(Box::new(emu_core::disk::MemDisk::new(64)));
+        let usb = &m.soc.pcie.rp1.usb;
+        assert_eq!(usb[0].xhci.attached(), vec![DevId::Keyboard, DevId::Storage]);
+        assert_eq!(usb[1].xhci.attached(), vec![DevId::Tablet]);
+        assert_eq!(usb[0].devs.storage.as_ref().map(|s| s.disk.sectors()), Some(64));
+        m.wire_asimov_head();
+        m.attach_camera(emu_core::usb::Camera::new());
+        let usb = &m.soc.pcie.rp1.usb;
+        assert_eq!(usb[0].xhci.attached(), vec![DevId::Camera, DevId::Storage]);
+        assert_eq!(usb[1].xhci.attached(), vec![DevId::Audio]);
+    }
+
+    /// A snapshot keeps the stick's written sectors (its copy-on-write overlay): restored into a
+    /// machine with the stick from the same image, the guest's writes are back and the machine
+    /// saves the same snapshot; a machine without a stick refuses it.
+    #[test]
+    fn a_snapshot_keeps_the_usb_drives_writes() {
+        use emu_core::disk::Disk;
+        let mut m = Machine::new(64 << 20, 1);
+        m.attach_usb_drive(Box::new(emu_core::disk::MemDisk::new(64)));
+        m.soc.pcie.rp1.usb[0].devs.storage.as_mut().unwrap().disk.write(5, &[0xa5; 512]);
+        m.load(0x8_0000, &SELF_LOOP.to_le_bytes());
+        m.boot_linux(0x8_0000, 0);
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(64 << 20, 1);
+        n.attach_usb_drive(Box::new(emu_core::disk::MemDisk::new(64)));
+        n.restore(&snap).unwrap();
+        let mut sector = [0u8; 512];
+        n.soc.pcie.rp1.usb[0].devs.storage.as_mut().unwrap().disk.read(5, &mut sector);
+        assert!(sector.iter().all(|&b| b == 0xa5));
+        assert_eq!(n.save().unwrap(), snap, "the restored machine saves the same snapshot");
+        assert!(Machine::new(64 << 20, 1).restore(&snap).unwrap_err().contains("--usb-drive"));
     }
 
     /// The Asimov 1 head (`wire_asimov_head`): the HAT sees each GPIO register write the guest
