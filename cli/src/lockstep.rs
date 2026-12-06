@@ -52,6 +52,16 @@ pub(crate) const IMU: Signal = Signal {
     units: &["rad/s", "rad/s", "rad/s", "m/s2", "m/s2", "m/s2", "degC"],
 };
 
+/// The Asimov 1 head's button (`--board asimov-head`, GPIO4): 1 pressed, 0 released.
+pub(crate) const BUTTON: Signal = Signal { name: "button", layout: &["pressed"], units: &["bool"] };
+/// What the head's HAT shows the world: its LED (GPIO17), the buzzer's line (GPIO27) and the
+/// buzzer's tone (Hz, 0 when it stops), as `signal` events when they change.
+pub(crate) const HEAD_OUT: [Signal; 3] = [
+    Signal { name: "led", layout: &["on"], units: &["bool"] },
+    Signal { name: "buzzer", layout: &["level"], units: &["bool"] },
+    Signal { name: "buzzer_hz", layout: &["hz"], units: &["Hz"] },
+];
+
 /// Something another node sent, for the board when its clock reaches the input's time.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Input {
@@ -123,8 +133,8 @@ pub(crate) struct Lockstep {
 
 impl Lockstep {
     /// Connect to the kernel (or open the recording), take its hello and answer it with the
-    /// board's ports and signals. `now`: the machine's clock.
-    pub(crate) fn start(opts: &Options, ports: &[Port], signals_in: &[Signal], now: u64) -> Result<Self, String> {
+    /// board's ports and signals (those it takes in, those it gives out). `now`: the machine's clock.
+    pub(crate) fn start(opts: &Options, ports: &[Port], signals_in: &[Signal], signals_out: &[Signal], now: u64) -> Result<Self, String> {
         let mut record = opts.record.as_deref().map(|p| File::create(p).map(BufWriter::new).map_err(|e| format!("--lockstep-record {p}: {e}"))).transpose()?;
         let mut peer = match (opts.connect.as_deref(), opts.replay.as_deref()) {
             (Some(_), Some(_)) => return Err("--lockstep and --lockstep-replay: give one".into()),
@@ -150,7 +160,7 @@ impl Lockstep {
             steps: 0, delivered: 0, dropped: 0, late: 0, frames_out: 0, diverged: None, stopped: None,
         };
         // the guest has only just started: it is busy
-        let done = hello_done(t, t + slice, ports, signals_in);
+        let done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out);
         ls.send_done(&done)?;
         ls.answered = true;
         Ok(ls)
@@ -187,6 +197,13 @@ impl Lockstep {
         let t = self.stamp(t);
         self.frames_out += 1;
         self.out.push((t, eth_event(port, t, data)));
+    }
+
+    /// A signal the board gives out changed at machine time `t` (one of the hello's
+    /// `signals.out`, a single number).
+    pub(crate) fn signal(&mut self, t: u64, name: &str, value: f64) {
+        let t = self.stamp(t);
+        self.out.push((t, format!(r#"{{"type":"signal","t":{t},"name":{},"value":{value}}}"#, quote(name))));
     }
 
     /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
@@ -251,7 +268,7 @@ impl Lockstep {
         while now >= self.boundary {
             if !self.answered {
                 let t = self.boundary;
-                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t + self.slice);
+                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t.saturating_add(self.slice));
                 let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, self.take_out());
                 self.send_done(&done)?;
                 self.answered = true;
@@ -392,11 +409,11 @@ impl Lockstep {
 }
 
 /// The answer to the kernel's hello: what the board has.
-fn hello_done(t: u64, wake: u64, ports: &[Port], signals_in: &[Signal]) -> String {
+fn hello_done(t: u64, wake: u64, ports: &[Port], signals_in: &[Signal], signals_out: &[Signal]) -> String {
     let ports: Vec<String> = ports.iter().map(|p| format!(r#"{{"name":{},"kind":{}}}"#, quote(&p.name), quote(p.kind))).collect();
     let list = |v: &[&str]| v.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
-    let signals: Vec<String> = signals_in.iter().map(|s| format!(r#"{{"name":{},"layout":[{}],"units":[{}]}}"#, quote(s.name), list(s.layout), list(s.units))).collect();
-    format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[],"ports":[{}],"signals":{{"in":[{}],"out":[]}},"deterministic":true}}"#, ports.join(","), signals.join(","))
+    let signals = |v: &[Signal]| v.iter().map(|s| format!(r#"{{"name":{},"layout":[{}],"units":[{}]}}"#, quote(s.name), list(s.layout), list(s.units))).collect::<Vec<_>>().join(",");
+    format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[],"ports":[{}],"signals":{{"in":[{}],"out":[{}]}},"deterministic":true}}"#, ports.join(","), signals(signals_in), signals(signals_out))
 }
 
 const END_OF_RECORDING: &str = "lockstep: end of the recording";
@@ -612,13 +629,14 @@ fn parse_input(j: &Json) -> Option<(u64, Input)> {
 /// Options that need the host clock (or a person) to drive the guest, refused with lock-step.
 pub(crate) fn refused(args: &[String]) -> Result<(), String> {
     let has = |o: &str| args.iter().any(|a| a == o);
-    for o in ["--gdb", "--gdb-wait", "--vnc", "--timeout", "--fast-time", "--cosim", "--can-replay", "--can-record"] {
+    for o in ["--gdb", "--gdb-wait", "--vnc", "--timeout", "--fast-time", "--camera-source", "--cosim", "--can-replay", "--can-record"] {
         if has(o) {
             return Err(format!("{o} cannot be used with lock-step (--lockstep, --lockstep-replay): {}", match o {
                 "--gdb" | "--gdb-wait" => "a debugger halts the guest at wall-clock moments",
                 "--vnc" => "a viewer's input reaches the guest at wall-clock moments",
                 "--timeout" => "it ends the run on wall time; the kernel ends a lock-step run",
                 "--fast-time" => "it paces idle time by the wall clock; the kernel's steps do",
+                "--camera-source" => "its frames arrive at wall-clock moments (--camera, the test pattern, can be used)",
                 _ => "--cosim is the older lock-step protocol; use one",
             }));
         }

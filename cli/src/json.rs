@@ -15,6 +15,9 @@ pub(crate) fn quote(s: &str) -> String {
     q + "\""
 }
 
+/// How deep arrays and objects may nest (the protocols' messages need 4).
+const MAX_DEPTH: usize = 64;
+
 /// A parsed JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Json {
@@ -32,7 +35,7 @@ impl Json {
     pub(crate) fn parse(s: &str) -> Result<Json, String> {
         let b = s.as_bytes();
         let mut i = 0;
-        let v = Self::value(b, &mut i)?;
+        let v = Self::value(b, &mut i, 0)?;
         Self::ws(b, &mut i);
         if i != b.len() { return Err(format!("JSON: trailing text at {i}")) }
         // keep an object's own text, to record it as it came
@@ -41,8 +44,10 @@ impl Json {
     fn ws(b: &[u8], i: &mut usize) {
         while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1 }
     }
-    fn value(b: &[u8], i: &mut usize) -> Result<Json, String> {
+    fn value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
         Self::ws(b, i);
+        // arrays and objects nest by recursion: a line nested deeper is refused, not a stack overflow
+        if depth > MAX_DEPTH { return Err(format!("JSON: nested deeper than {MAX_DEPTH} at {i}")) }
         let err = |i: usize| format!("JSON: unexpected input at {i}");
         match b.get(*i) {
             Some(b'{') => {
@@ -52,11 +57,11 @@ impl Json {
                 if b.get(*i) == Some(&b'}') { *i += 1; return Ok(Json::Object(fields, String::new())) }
                 loop {
                     Self::ws(b, i);
-                    let Json::Str(k) = Self::value(b, i)? else { return Err(err(*i)) };
+                    let Json::Str(k) = Self::value(b, i, depth + 1)? else { return Err(err(*i)) };
                     Self::ws(b, i);
                     if b.get(*i) != Some(&b':') { return Err(err(*i)) }
                     *i += 1;
-                    fields.push((k, Self::value(b, i)?));
+                    fields.push((k, Self::value(b, i, depth + 1)?));
                     Self::ws(b, i);
                     match b.get(*i) {
                         Some(b',') => *i += 1,
@@ -71,7 +76,7 @@ impl Json {
                 Self::ws(b, i);
                 if b.get(*i) == Some(&b']') { *i += 1; return Ok(Json::Array(items)) }
                 loop {
-                    items.push(Self::value(b, i)?);
+                    items.push(Self::value(b, i, depth + 1)?);
                     Self::ws(b, i);
                     match b.get(*i) {
                         Some(b',') => *i += 1,
@@ -143,5 +148,23 @@ impl Json {
     /// An object as it came (others: a short form, for messages).
     pub(crate) fn text(&self) -> String {
         match self { Json::Object(_, s) if !s.is_empty() => s.clone(), other => format!("{other:?}") }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Json;
+
+    /// (The brackets are built from their codes: emu-core's `snap_skips` scanner reads this
+    /// source and would trip over unbalanced ones in string literals.)
+    #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        let (open, close, brace) = (char::from(0x5b).to_string(), char::from(0x5d).to_string(), char::from(0x7b).to_string());
+        let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+        assert!(Json::parse(&nested(64)).is_ok());
+        assert!(Json::parse(&nested(65)).is_err_and(|e| e.contains("nested deeper")));
+        // far deeper than any thread's stack would take
+        let bomb = format!("{open}{brace}\"a\":").repeat(1_000_000);
+        assert!(Json::parse(&bomb).is_err());
     }
 }

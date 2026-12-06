@@ -12,6 +12,11 @@ const HELLO: &str = r#"{"type":"hello","proto":1,"id":1,"name":"mcb","seed":7,"a
 /// A kernel on a socket that sends `script` (one line per message, after the hello) and
 /// returns every line the node sent.
 fn kernel(script: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    kernel_with(HELLO, script)
+}
+
+/// `kernel` with its own hello.
+fn kernel_with(hello: &'static str, script: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = format!("tcp:{}", l.local_addr().unwrap());
     let h = std::thread::spawn(move || {
@@ -19,7 +24,7 @@ fn kernel(script: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>)
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut w = s;
         let mut seen = Vec::new();
-        writeln!(w, "{HELLO}").unwrap();
+        writeln!(w, "{hello}").unwrap();
         let mut read = |seen: &mut Vec<String>| {
             let mut line = String::new();
             r.read_line(&mut line).unwrap();
@@ -45,7 +50,7 @@ fn ports() -> Vec<Port> {
 #[test]
 fn hello_is_answered_with_the_ports_and_signals() {
     let (addr, k) = kernel(vec![r#"{"type":"stop","t":0,"reason":"test"}"#.into()]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[IMU], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[IMU], &[], 0).unwrap();
     assert_eq!(ls.exchange(0, None).unwrap(), Next::Stop("test".into()));
     let seen = k.join().unwrap();
     assert_eq!(seen[0], concat!(
@@ -61,7 +66,7 @@ fn a_step_delivers_inputs_at_their_time_and_answers_at_its_end() {
         r#"{"type":"step","t":3000000,"in":[{"type":"serial","t":1000000,"port":"console","data":"6c730d"}]}"#.into(),
         r#"{"type":"stop","t":3000000,"reason":"completed"}"#.into(),
     ]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[IMU], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[IMU], &[], 0).unwrap();
     // the first step: the signal is due at once, the frame stops the guest at 0.5 ms
     assert_eq!(ls.exchange(0, Some(0)).unwrap(), Next::Run);
     assert_eq!(ls.horizon(), 0);
@@ -103,7 +108,7 @@ fn late_inputs_are_delivered_at_once_and_counted() {
         r#"{"type":"step","t":2000000,"in":[{"type":"frame","t":400000,"port":"can_a","can_id":1,"data":""}]}"#.into(),
         r#"{"type":"stop","t":2000000,"reason":"x"}"#.into(),
     ]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     ls.exchange(0, None).unwrap();
     ls.exchange(1_000_000, None).unwrap();
     assert_eq!(ls.late, 1);
@@ -115,7 +120,7 @@ fn late_inputs_are_delivered_at_once_and_counted() {
 #[test]
 fn a_reset_keeps_the_kernels_clock() {
     let (addr, k) = kernel(vec![r#"{"type":"step","t":5000000,"in":[]}"#.into(), r#"{"type":"step","t":6000000,"in":[]}"#.into(), r#"{"type":"stop","t":6000000,"reason":"x"}"#.into()]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     ls.exchange(0, None).unwrap();
     ls.console(3_000_000, b"half");
     ls.reset(4_000_000, "guest");
@@ -132,7 +137,7 @@ fn a_reset_keeps_the_kernels_clock() {
 #[test]
 fn a_restored_machine_maps_its_clock_to_the_kernels() {
     let (addr, k) = kernel(vec![r#"{"type":"step","t":1000000,"in":[]}"#.into(), r#"{"type":"stop","t":1000000,"reason":"x"}"#.into()]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 7_000_000_000).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 7_000_000_000).unwrap();
     ls.exchange(7_000_000_000, None).unwrap();
     assert_eq!(ls.horizon(), 7_001_000_000);
     ls.exchange(7_001_000_000, None).unwrap();
@@ -159,16 +164,16 @@ fn record_and_replay() {
         ls.report("test");
     };
     let (addr, k) = kernel(script);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), record: Some(rec.clone()), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), record: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     guest(&mut ls, 0x10);
     drop(ls);
     k.join().unwrap();
     let recorded = std::fs::read_to_string(&rec).unwrap();
     assert_eq!(recorded.lines().count(), 7, "{recorded}");
-    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     guest(&mut r, 0x10);
     assert_eq!(r.diverged, None);
-    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     guest(&mut r, 0x11);
     assert!(r.diverged.as_deref().is_some_and(|d| d.starts_with("done #2 (t=1000000 ns)")), "{:?}", r.diverged);
     // a kernel's session file, with the node's name
@@ -180,8 +185,8 @@ fn record_and_replay() {
         text += &format!("{{\"dir\":\"{dir}\",\"node\":\"world\",{}\n", &line[1..]);
     }
     std::fs::write(&session, text).unwrap();
-    assert!(Lockstep::start(&Options { replay: Some(session.clone()), ..Default::default() }, &ports(), &[], 0).is_err_and(|e| e.contains("FILE#NODE")));
-    let mut r = Lockstep::start(&Options { replay: Some(format!("{session}#mcb")), ..Default::default() }, &ports(), &[], 0).unwrap();
+    assert!(Lockstep::start(&Options { replay: Some(session.clone()), ..Default::default() }, &ports(), &[], &[], 0).is_err_and(|e| e.contains("FILE#NODE")));
+    let mut r = Lockstep::start(&Options { replay: Some(format!("{session}#mcb")), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     guest(&mut r, 0x10);
     assert_eq!(r.diverged, None);
     std::fs::remove_file(rec).unwrap();
@@ -195,7 +200,7 @@ fn a_finished_guest_answers_quietly_until_stop() {
         r#"{"type":"step","t":9000000,"in":[{"type":"frame","t":8000000,"port":"can_a","can_id":1,"data":""}]}"#.into(),
         r#"{"type":"stop","t":9000000,"reason":"completed"}"#.into(),
     ]);
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     ls.exchange(0, None).unwrap();
     ls.console(500_000, b"Power down");
     ls.finish_quiet().unwrap();
@@ -223,7 +228,7 @@ fn inputs_parse_and_bad_ones_are_refused() {
 fn host_clock_options_are_refused() {
     let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     assert!(refused(&args("sbc-emu run --lockstep tcp:h:1 --script s.txt --max-insns 5")).is_ok());
-    for bad in ["--gdb 1234", "--vnc :1", "--timeout 5", "--fast-time", "--threads multi", "--cosim h:1"] {
+    for bad in ["--gdb 1234", "--vnc :1", "--timeout 5", "--fast-time", "--threads multi", "--cosim h:1", "--camera-source avfoundation:0"] {
         assert!(refused(&args(&format!("sbc-emu run --lockstep tcp:h:1 {bad}"))).is_err(), "{bad}");
     }
     assert!(refused(&args("sbc-emu run --lockstep-record f")).is_err());
@@ -247,7 +252,7 @@ fn ethernet_frames_go_both_ways_whole() {
         r#"{"type":"stop","t":1000000,"reason":"x"}"#.into(),
     ]);
     let ports = vec![Port::new("eth0", "eth"), Port::new(CONSOLE, "serial")];
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports, &[], 0).unwrap();
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports, &[], &[], 0).unwrap();
     assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
     // the frame stops the guest at its time and is handed over whole
     assert_eq!(ls.horizon(), 250_000);
@@ -267,4 +272,73 @@ fn ethernet_frames_go_both_ways_whole() {
     // an event read back is the same frame
     let j = Json::parse(&eth_event("eth0", 7, &frame)).unwrap();
     assert_eq!(parse_input(&j), Some((7, Input::Eth { port: "eth0".into(), data: frame })));
+}
+
+/// A kernel's huge slice (or a step near the end of time) saturates the node's `wake` instead
+/// of overflowing.
+#[test]
+fn a_huge_slice_does_not_overflow() {
+    const BIG: &str = r#"{"type":"hello","proto":1,"t":0,"slice_ns":18446744073709551615}"#;
+    let (addr, k) = kernel_with(BIG, vec![
+        r#"{"type":"step","t":18446744073709551000,"in":[]}"#.into(),
+        r#"{"type":"stop","t":18446744073709551000,"reason":"test"}"#.into(),
+    ]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
+    assert_eq!(ls.exchange(u64::MAX, None).unwrap(), Next::Stop("test".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[0].contains(r#""wake":18446744073709551615"#), "{}", seen[0]);
+    assert!(seen[1].contains(r#""t":18446744073709551000,"wake":18446744073709551615"#), "{}", seen[1]);
+}
+
+/// The Asimov 1 head: the hello declares the button in and the LED and buzzer out; a change
+/// goes out as a `signal` event in time order with the step's other outputs.
+#[test]
+fn the_heads_signals_are_declared_and_sent() {
+    let (addr, k) = kernel(vec![
+        r#"{"type":"step","t":1000000,"in":[]}"#.into(),
+        r#"{"type":"stop","t":1000000,"reason":"test"}"#.into(),
+    ]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[BUTTON], &HEAD_OUT, 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
+    ls.console(600_000, b"x");
+    ls.signal(300_000, "buzzer_hz", 2800.0);
+    ls.signal(700_000, "led", 1.0);
+    assert_eq!(ls.exchange(1_000_000, None).unwrap(), Next::Stop("test".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[0].contains(concat!(
+        r#""signals":{"in":[{"name":"button","layout":["pressed"],"units":["bool"]}],"#,
+        r#""out":[{"name":"led","layout":["on"],"units":["bool"]},{"name":"buzzer","layout":["level"],"units":["bool"]},{"name":"buzzer_hz","layout":["hz"],"units":["Hz"]}]}"#)), "{}", seen[0]);
+    assert_eq!(seen[1], concat!(
+        r#"{"type":"done","t":1000000,"wake":2000000,"out":[{"type":"signal","t":300000,"name":"buzzer_hz","value":2800},"#,
+        r#"{"type":"serial","t":600000,"port":"console","data":"78"},{"type":"signal","t":700000,"name":"led","value":1}]}"#));
+}
+
+/// The head's `button` signal presses the HAT's button (GPIO4 low); a plain Pi 5 has none.
+#[test]
+fn the_button_signal_presses_the_heads_button() {
+    use crate::serial_board::SerialBoard;
+    let mut m = bcm2712::Machine::new(64 << 20, 1);
+    assert!(m.lockstep_signals_in().is_empty() && m.lockstep_signals_out().is_empty());
+    assert!(m.signal_in(0, "button", &[1.0]).is_err());
+    m.wire_asimov_head();
+    assert_eq!(m.lockstep_signals_in(), vec![BUTTON]);
+    assert_eq!(m.lockstep_signals_out(), HEAD_OUT.to_vec());
+    assert!(m.soc.pcie.rp1.gpio.pad_level(4), "released: the pull-up");
+    m.signal_in(0, "button", &[1.0]).unwrap();
+    assert!(!m.soc.pcie.rp1.gpio.pad_level(4), "pressed: low");
+    m.signal_in(0, "button", &[0.0]).unwrap();
+    assert!(m.soc.pcie.rp1.gpio.pad_level(4));
+    assert!(m.signal_in(0, "button", &[1.0, 0.0]).is_err());
+    assert!(m.signal_in(0, "imu", &[0.0; 7]).is_err());
+}
+
+/// What the run loop sends for the head's GPIO events.
+#[test]
+fn gpio_events_become_signals() {
+    use crate::serial_board::{GpioChange, GpioEvent};
+    let ev = |name, change| GpioEvent { t: 0, pin: "GPIO27".into(), name, change };
+    assert_eq!(ev("led", GpioChange::Level(true)).signal(), ("led".into(), 1.0));
+    assert_eq!(ev("buzzer", GpioChange::Tone(2800)).signal(), ("buzzer_hz".into(), 2800.0));
+    assert_eq!(ev("buzzer", GpioChange::Tone(0)).signal(), ("buzzer_hz".into(), 0.0));
 }
