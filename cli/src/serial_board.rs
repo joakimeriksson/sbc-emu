@@ -369,7 +369,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         }
         if let Some(c) = cosim.as_mut() {
             if let Err(e) = c.advance(m.now()) { break Err(e); }
-            if let Some(s) = c.imu.take() { m.imu_sample(s.t, s.gyro, s.accel, s.temp); }
+            // an IMU sample reaches the chip when the guest's clock reaches its time
+            if c.imu.as_ref().is_some_and(|s| s.t <= m.now()) {
+                let s = c.imu.take().unwrap();
+                m.imu_sample(s.t, s.gyro, s.accel, s.temp);
+            }
             for (bus, f) in c.due(m.now()) {
                 match m.can_send(&bus, &f) {
                     Ok(true) => c.delivered += 1,

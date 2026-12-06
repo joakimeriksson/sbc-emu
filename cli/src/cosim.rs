@@ -118,7 +118,9 @@ impl Cosim {
 
     /// Where the guest must stop next: the period's end, or an incoming frame's time.
     pub(crate) fn horizon(&self) -> u64 {
-        self.inbox.front().map_or(self.boundary, |f| f.0.min(self.boundary))
+        let h = self.inbox.front().map_or(self.boundary, |f| f.0.min(self.boundary));
+        // and an IMU sample's time: it reaches the chip when the guest's clock does
+        self.imu.as_ref().map_or(h, |s| s.t.min(h))
     }
 
     /// A frame the board sent at `t` (kept inside the period: a device's clock lags the cores'
@@ -429,6 +431,25 @@ mod tests {
             seen
         });
         (addr, h)
+    }
+
+    /// An IMU sample later in the period is a stop for the guest: it reaches the chip when the
+    /// guest's clock gets there, not at the exchange.
+    #[test]
+    fn an_imu_sample_is_due_at_its_time() {
+        let rec = std::env::temp_dir().join(format!("cosim-imu-test-{}.ndjson", std::process::id()));
+        let lines = [
+            r#"{"v":1,"op":"hello","node":"test","time_unit":"ns","period_ns":1000000,"t":0,"buses":["a"],"imu":"i2c7"}"#,
+            r#"{"v":1,"op":"hello","period_ns":1000000}"#,
+            r#"{"op":"step","t":1000000,"out":[]}"#,
+            r#"{"op":"done","t":1000000,"in":[],"imu":{"t":1500000,"gyro":[0,0,0],"accel":[0,0,9.81],"temp":25}}"#,
+        ];
+        std::fs::write(&rec, lines.join("\n") + "\n").unwrap();
+        let mut c = Cosim::start(None, None, Some(rec.to_str().unwrap()), "test", &["a"], Some("i2c7"), 0).unwrap();
+        c.advance(1_000_000).unwrap();
+        assert_eq!(c.horizon(), 1_500_000);
+        assert_eq!(c.imu.as_ref().map(|s| s.t), Some(1_500_000));
+        std::fs::remove_file(rec).unwrap();
     }
 
     #[test]
