@@ -4,14 +4,19 @@
 //! adjusts it (`fdt.rs`), to a shell on the debug UART. Blocks the BCM2712 shares with the
 //! BCM2711 (GIC-400, mailbox, SD host, system timer, PM watchdog, RNG200) come from the
 //! `bcm2711` crate at this SoC's addresses and interrupt numbers; the PL011 is the shared one.
-//! Not modelled yet (their device-tree nodes are disabled): PCIe and the RP1 I/O chip behind
-//! it (Ethernet, USB, the 40-pin GPIO, I2C, SPI), Wi-Fi and Bluetooth, display, video, GPU.
+//! The RP1 I/O chip sits behind the PCIe root complex `pcie2` (`pcie`, `rp1`): its Ethernet,
+//! its two USB hosts and its GPIO are modelled, with its interrupts as MSI-X messages through
+//! MIP0. Not modelled yet (their device-tree nodes are disabled): the RP1's I2C, SPI, UARTs,
+//! PWM, DMA and the rest, the other two PCIe root complexes, Wi-Fi and Bluetooth, display,
+//! video, GPU.
 pub mod boot;
 pub mod fdt;
 pub mod machine;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod mt;
+pub mod pcie;
 pub mod periph;
+pub mod rp1;
 #[cfg(test)]
 mod tests_fat;
 

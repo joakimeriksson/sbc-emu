@@ -11,8 +11,14 @@
 //! models at this SoC's addresses and interrupt numbers: the GIC-400 (with the BCM2712's 320
 //! interrupt IDs), the mailbox (firmware properties), the SD host (as `brcm,bcm2712-sdhci`),
 //! the system timer, the PM watchdog, the RNG200; the debug UART is the shared PL011.
+//! `pcie2` (`crate::pcie`, its registers at 0x10_0012_0000) has the RP1 (`crate::rp1`) on its
+//! bus 1; the CPU reaches PCI memory at 0x1f_0000_0000 (the RP1's BARs), and the RP1's
+//! MSI-X messages go to MIP0 (0x10_0013_0000), which raises GIC SPIs 160..223. The RP1's
+//! Ethernet is connected to sbc-net's virtual network (`connect_network`), its USB hosts carry
+//! the emulated keyboard and tablet, its GPIO lines can be driven from outside (`set_gpio`).
 //! Only what `crate::fdt` leaves enabled in the stock tree is modelled; the rest of the
 //! peripheral window reads as zero and is logged once.
+use crate::pcie::{self, mip::Mip, Pcie};
 use crate::periph::{BrcmstbGpio, Regs, Thermal};
 use arm_a64::{Cpu, CpuProfile};
 use bcm2711::gic::Gic;
@@ -44,6 +50,11 @@ pub const GIO_AON: u64 = SOC + 0x7d51_7c00;
 /// the AVS monitor (its temperature register for `brcm,bcm2711-thermal`)
 pub const AVS: u64 = SOC + 0x7d54_2000;
 pub const GICD: u64 = SOC + 0x7fff_9000;
+/// `pcie2`'s registers (`/axi/pcie@1000120000`) and MIP0's (`/axi/msi-controller@1000130000`)
+pub const PCIE2: u64 = pcie::BASE;
+pub const PCIE2_END: u64 = pcie::BASE + pcie::SIZE;
+pub const MIP0: u64 = pcie::mip::BASE;
+pub const MIP0_END: u64 = pcie::mip::BASE + pcie::mip::SIZE;
 pub const GICC: u64 = SOC + 0x7fff_a000;
 const PPI_VTIMER: usize = 27;
 const PPI_PTIMER: usize = 30;
@@ -80,6 +91,14 @@ pub struct Soc {
     pub pm: Pm,
     pub systimer: SysTimer,
     pub thermal: Thermal,
+    /// `pcie2` and the RP1 behind it (Ethernet, USB, GPIO)
+    pub pcie: Pcie,
+    /// MIP0, the MSI controller the RP1's interrupts go through
+    pub mip: Mip,
+    /// the virtual network behind the RP1's Ethernet port (`Machine::connect_network`)
+    pub net: Option<sbc_net::net::VirtualNet>,
+    /// when the network is next polled (ns)
+    pub next_net_poll: u64,
     pub unknown: Vec<u64>,
     /// a device register was touched: interrupt lines must be re-derived
     pub dirty: bool,
@@ -104,8 +123,14 @@ impl Soc {
             AVS..=0x10_7d54_2eff => self.thermal.read(a - AVS),
             GICD..=0x10_7fff_9fff => self.gic.dist_read(self.cur, a - GICD),
             GICC..=0x10_7fff_bfff => self.gic.cpu_read(self.cur, a - GICC),
+            PCIE2..PCIE2_END => self.pcie.read(a - PCIE2),
+            MIP0..MIP0_END => self.mip.read(a - MIP0),
             SOC..SOC_END => { self.note(a); 0 }
-            _ => return Err(Fault::Unmapped),
+            // PCI memory behind pcie2's outbound window (the RP1's BARs)
+            _ => match Pcie::window(a) {
+                Some(p) => self.pcie.mem_read(p),
+                None => return Err(Fault::Unmapped),
+            },
         })
     }
 
@@ -115,6 +140,8 @@ impl Soc {
         if (SDIO1..=0x10_00ff_f0ff).contains(&a) { self.sd.write(a - SDIO1, v, size, &mut self.ram); return Ok(()); }
         if (0x10_00ff_f100..=0x10_00ff_f25f).contains(&a) { self.sd_cqe.write(a - SDIO1 - 0x100, v, size); return Ok(()); }
         if (SDIO1_CFG..=0x10_00ff_f5ff).contains(&a) { self.sd_cfg.write(a - SDIO1_CFG, v, size); return Ok(()); }
+        if (PCIE2..PCIE2_END).contains(&a) { self.pcie.write(a - PCIE2, v, size); return Ok(()); }
+        if let Some(p) = Pcie::window(a) { self.pcie.mem_write(p, v, size, &mut self.ram); return Ok(()); }
         if (GICD..=0x10_7fff_9fff).contains(&a) && size < 4 {
             // byte-accessible registers (priorities, targets): read-modify-write of the word
             let (o, sh) = ((a - GICD) & !3, 8 * (a & 3));
@@ -136,6 +163,7 @@ impl Soc {
             AVS..=0x10_7d54_2eff => {}
             GICD..=0x10_7fff_9fff => self.gic.dist_write(self.cur, a - GICD, v),
             GICC..=0x10_7fff_bfff => self.gic.cpu_write(self.cur, a - GICC, v),
+            MIP0..MIP0_END => { if let Some(irq) = self.mip.write(a - MIP0, v) { self.gic.pulse(irq); } }
             SOC..SOC_END => self.note(a),
             _ => return Err(Fault::Unmapped),
         }
@@ -153,12 +181,56 @@ impl Soc {
         self.pm.now = now;
         self.systimer.set_now(now);
         for k in 0..4 { let l = self.systimer.irq(k); self.gic.set_level(SPI_SYSTIMER + k, l); }
+        self.rp1_messages();
         self.dirty = false;
     }
 
-    /// The next device deadline (the watchdog, the system timer's compares).
+    /// The RP1's interrupts: its MSI-X messages due now, written where the device tree's
+    /// `dma-ranges` send them: MIP0's RAISE register (an edge on its GIC SPI), else RAM.
+    fn rp1_messages(&mut self) {
+        if !self.pcie.link_up() { return; }
+        for (addr, data) in self.pcie.rp1.signal() {
+            if let Some(o) = addr.checked_sub(pcie::MSI_PCI).filter(|&o| o < 0x1000) {
+                if let Some(irq) = self.mip.write(o, data) { self.gic.pulse(irq); }
+            } else if let Some(r) = addr.checked_sub(crate::rp1::gem::DMA_BASE).and_then(|o| usize::try_from(o).ok())
+                .and_then(|o| self.ram.get_mut(o..o.checked_add(4)?))
+            {
+                // a message to RAM (no driver asks for that, but it is where it would go)
+                r.copy_from_slice(&data.to_le_bytes());
+            }
+        }
+    }
+
+    /// Device work up to time `now` (ns): the RP1's Ethernet frames to and from the network
+    /// (its timers: a poll every millisecond), the USB hosts' transfers.
+    pub(crate) fn service(&mut self, now: u64) {
+        let rp1 = &mut self.pcie.rp1;
+        match self.net.as_mut() {
+            Some(net) => {
+                let now_us = now / 1000;
+                let receiving = rp1.gem.receiving();
+                for frame in std::mem::take(&mut rp1.gem.tx_out) {
+                    let replies = net.handle(&frame, now_us);
+                    if receiving { sbc_net::net::enqueue_bounded(&mut rp1.gem.rx_queue, replies); }
+                }
+                if now >= self.next_net_poll {
+                    let replies = net.poll(now_us);
+                    if receiving { sbc_net::net::enqueue_bounded(&mut rp1.gem.rx_queue, replies); }
+                    self.next_net_poll = now.saturating_add(1_000_000);
+                }
+                if !rp1.gem.rx_queue.is_empty() { rp1.gem.deliver(&mut self.ram); self.dirty = true; }
+            }
+            None => rp1.gem.tx_out.clear(),
+        }
+        for u in rp1.usb.iter_mut() { u.tick(now, &mut self.ram); }
+    }
+
+    /// The next device deadline (the watchdog, the system timer's compares, the network's poll
+    /// with NAT or frames waiting, USB).
     pub(crate) fn next_event(&self) -> Option<u64> {
-        [self.pm.next_event(), self.systimer.next_event()].into_iter().flatten().min()
+        let rp1 = &self.pcie.rp1;
+        let net = self.net.as_ref().filter(|n| n.nat.is_some() || !rp1.gem.rx_queue.is_empty()).map(|_| self.next_net_poll);
+        [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event()].into_iter().flatten().min()
     }
 
     fn note(&mut self, a: u64) {
@@ -286,7 +358,7 @@ impl Machine {
             ram: vec![0; ram], cur: 0, gic: Gic::with_lines(ncpu, GIC_LINES), uart: Pl011::new(), mbox,
             sd: Sdhci::new(None), sd_cfg: Regs::new(0x200), sd_cqe: Regs::new(0x160), gio_aon,
             pinctrl: Regs::new(0x30), pinctrl_aon: Regs::new(0x20), rng: Rng200::new(), pm: Pm::new(), systimer: SysTimer::new(),
-            thermal: Thermal { temp_mc: 45_000 }, unknown: Vec::new(), dirty: true,
+            thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, next_net_poll: 0, unknown: Vec::new(), dirty: true,
         };
         let mut m = Machine { cpus: Vec::new(), state: vec![CoreState::Off; ncpu], soc, revision, now: 0, exceptions: 0, irqs: 0, cur: 0, next_check: 0,
                               round_end: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false,
@@ -347,6 +419,35 @@ impl Machine {
     pub fn serial_output(&self) -> &[u8] { &self.soc.uart.out }
     pub fn take_serial_output(&mut self) -> Vec<u8> { std::mem::take(&mut self.soc.uart.out) }
 
+    /// Plug the Ethernet port into sbc-net's virtual network (gateway, DHCP, DNS); `nat` also
+    /// relays guest TCP/UDP to the host's network (native builds only).
+    pub fn connect_network(&mut self, nat: bool, log: bool) {
+        #[allow(unused_mut)]
+        let mut net = sbc_net::net::VirtualNet::new(log);
+        #[cfg(not(target_arch = "wasm32"))]
+        if nat { net.nat = Some(sbc_net::nat::Nat::new(log)); }
+        let _ = nat;
+        self.soc.net = Some(net);
+        self.soc.pcie.rp1.gem.trace = log;
+    }
+
+    /// Relay host TCP address `host` to the guest's TCP `guest_port` over Ethernet (QEMU's
+    /// hostfwd); needs `connect_network` with NAT first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+        let nat = self.soc.net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs --net nat")?;
+        nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+    }
+
+    /// Drive RP1 GPIO `n` (0..53, the 40-pin header's GPIO0..27 among them) from outside;
+    /// `None` lets it float to its pad's pull.
+    pub fn set_gpio(&mut self, n: usize, level: Option<bool>) -> Result<(), String> {
+        if n >= crate::rp1::gpio::NGPIO { return Err(format!("the RP1 has GPIO0..{}", crate::rp1::gpio::NGPIO - 1)); }
+        self.soc.pcie.rp1.gpio.set_input(n, level);
+        self.soc.dirty = true;
+        Ok(())
+    }
+
     /// Physical inputs: the SoC temperature (`cpu-temp`, degrees C).
     pub fn set_sensor(&mut self, what: &str, v: f64) {
         if matches!(what, "cpu-temp" | "soc-temp") { self.soc.thermal.temp_mc = (v * 1000.0) as i32; self.soc.mbox.temp_mc = (v * 1000.0).max(0.0) as u32; }
@@ -406,6 +507,7 @@ impl Machine {
             self.soc.gic.set_ppi(k, PPI_VTIMER, v);
             self.soc.gic.set_ppi(k, PPI_PTIMER, p);
         }
+        self.soc.service(now);
         self.soc.device_lines(now);
         for k in 0..self.cpus.len() {
             if self.state[k] == CoreState::Off { continue; }
@@ -756,12 +858,15 @@ pub(crate) fn psci_call(f: u32, x1: u64, n: usize, off: impl Fn(usize) -> bool) 
 }
 
 const SNAP_MAGIC: &[u8; 8] = b"SBCPI5S1";
+/// The layout inside (raise it when what is saved changes). v2: `pcie2`, the RP1, MIP0 and the
+/// network.
+const SNAP_TAG: &str = "pi5-machine-v2";
 
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let mut w = emu_core::snap::W::default();
-        w.tag("pi5-machine-v1");
+        w.tag(SNAP_TAG);
         w.u32(self.revision);
         w.u64(self.now); w.u64(self.exceptions); w.u64(self.irqs);
         w.u32(self.cpus.len() as u32);
@@ -782,6 +887,10 @@ impl Machine {
         self.soc.rng.save_state(&mut w);
         self.soc.pm.save_state(&mut w);
         self.soc.systimer.save_state(&mut w);
+        self.soc.pcie.save_state(&mut w);
+        self.soc.mip.save_state(&mut w);
+        emu_core::snap::save_fitted(&mut w, &self.soc.net);
+        w.u64(self.soc.next_net_poll);
         emu_core::snap::save_ram(&mut w, &self.soc.ram);
         let mut out = SNAP_MAGIC.to_vec();
         out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&w.0, 1));
@@ -798,7 +907,7 @@ impl Machine {
         let raw = miniz_oxide::inflate::decompress_to_vec(&snap[8..]).map_err(|e| format!("the snapshot is damaged ({:?})", e.status))?;
         let e = |e: emu_core::snap::SnapError| e.0;
         let mut r = emu_core::snap::R::new(&raw);
-        r.tag("pi5-machine-v1").map_err(e)?;
+        r.tag(SNAP_TAG).map_err(|_| "the snapshot is from another version of the Raspberry Pi 5 machine (before the RP1): boot again and save a new one".to_string())?;
         let revision = r.u32().map_err(e)?;
         if revision != self.revision { return Err(format!("the snapshot is of a board with revision {revision:x} (this machine: {:x}; --ram-mb decides)", self.revision)); }
         let (now, exceptions, irqs) = (r.u64().map_err(e)?, r.u64().map_err(e)?, r.u64().map_err(e)?);
@@ -836,6 +945,10 @@ impl Machine {
         self.soc.rng.load_state(&mut r).map_err(e)?;
         self.soc.pm.load_state(&mut r).map_err(e)?;
         self.soc.systimer.load_state(&mut r).map_err(e)?;
+        self.soc.pcie.load_state(&mut r).map_err(e)?;
+        self.soc.mip.load_state(&mut r).map_err(e)?;
+        emu_core::snap::load_fitted(&mut r, &mut self.soc.net, "a network (--net local or nat)").map_err(e)?;
+        self.soc.next_net_poll = r.u64().map_err(e)?;
         emu_core::snap::load_ram(&mut r, &mut self.soc.ram).map_err(e)?;
         for c in self.cpus.iter_mut() { c.ram = self.soc.ram.as_mut_ptr(); c.ram_len = self.soc.ram.len() as u64; }
         self.next_check = 0;
