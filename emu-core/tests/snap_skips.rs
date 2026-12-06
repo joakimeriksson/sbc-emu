@@ -14,6 +14,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("peripherals", "Gic", "affinities ready"),             // fixed board topology; cache dropped by `after`
     ("peripherals", "Pe", "cached"),                        // cache dropped by the Gic's `after`
     ("peripherals", "Pl330", "log"),                        // debugging output
+    ("peripherals", "Xhci", "layout trace"),                // the board's port layout (fixed at construction); debugging output
     ("midgard", "MaliT760", "trace"),                       // debugging output
     ("rockchip-rk3288", "Dsi", "log"),                      // debugging output
     ("rockchip-rk3288", "DwMmc", "base irq"),               // constants of the board

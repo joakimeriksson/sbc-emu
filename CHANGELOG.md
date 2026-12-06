@@ -17,6 +17,13 @@ in an earlier repository whose history was rewritten; it is summarised here with
   RNG200. Raspberry Pi's own Pi 5 kernel (`kernel_2712.img`) boots to a shell from an initramfs
   (`scripts/pi5-fixture.sh`, `scripts/quickstart.sh pi5`), with a reduced device tree checked
   against the stock `bcm2712-rpi-5-b.dtb` (docs/raspberry-pi-5.md).
+- Raspberry Pi 5: the PCIe root complex `pcie2` and the RP1 behind it (`bcm2712/src/pcie.rs`,
+  `bcm2712/src/rp1/`): its Ethernet (Cadence GEM, `macb`) on the virtual network (`--net`,
+  `--hostfwd`), its two USB hosts (DWC3 around the generic xHCI), its 54 GPIO lines, and its
+  interrupts as MSI-X through MIP0. `scripts/pi5-rp1.txt`; the fixture adds pciutils and
+  libgpiod. The GIC-400 model takes a line count (`Gic::with_lines`: 320 on the BCM2712; the
+  Pi 4's 256 keep their snapshot layout); the Pi 5's snapshot format is now version 2.
+- `peripherals::xhci`: snapshots.
 - `arm-a64`: the 16 KiB translation granule (TGran16 in ID_AA64MMFR0_EL1), which the Pi 5's
   kernel is built with.
 - StarFive VisionFive 2 v1.3B (`--board visionfive2`): the JH7110 machine of the Orange Pi RV,

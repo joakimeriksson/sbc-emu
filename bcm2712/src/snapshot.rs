@@ -4,8 +4,9 @@
 use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
-/// Of the layout: raise it when what is saved changes.
-const VERSION: u32 = 1;
+/// Of the layout: raise it when what is saved changes. 2: the GIC's 320 lines, `pcie2`, the
+/// RP1 and MIP0, the network.
+const VERSION: u32 = 2;
 /// The board a snapshot belongs to (its `--board` id).
 pub const BOARD: &str = "pi5";
 
@@ -17,21 +18,31 @@ impl Default for CoreState {
 
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, gic, rng, cur, dirty, unknown } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown } = self;
         snap::save_ram(w, ram);
         uart.save_state(w);
         gic.save_state(w);
         rng.save_state(w);
+        pcie.save_state(w);
+        mip.save_state(w);
+        snap::save_fitted(w, net);
+        next_net_poll.save(w);
+        now.save(w);
         cur.save(w);
         dirty.save(w);
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, gic, rng, cur, dirty, unknown } = self;
+        let Self { ram, uart, gic, rng, pcie, mip, net, next_net_poll, now, cur, dirty, unknown } = self;
         snap::load_ram(r, ram)?;
         uart.load_state(r)?;
         gic.load_state(r)?;
         rng.load_state(r)?;
+        pcie.load_state(r)?;
+        mip.load_state(r)?;
+        snap::load_fitted(r, net, "a network (--net)")?;
+        next_net_poll.load(r)?;
+        now.load(r)?;
         cur.load(r)?;
         dirty.load(r)?;
         unknown.load(r)

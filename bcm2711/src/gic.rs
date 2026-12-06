@@ -2,8 +2,13 @@
 //! per CPU; SPIs are shared and reach the CPUs in their ITARGETSR mask. Level inputs come from
 //! devices (`set_level`) and the per-core timers (`set_ppi`); SGIs and edge SPIs latch pending;
 //! each CPU interface acknowledges its highest-priority pending interrupt above its priority mask.
+//!
+//! The number of interrupt lines is the chip's: 256 on the BCM2711 (`with_cpus`), 320 on the
+//! BCM2712 (`with_lines`). A 256-line GIC keeps its snapshot layout (`gic-v2`); other sizes
+//! save as `gic-v3`, which carries the line count.
 use std::cell::Cell;
 
+/// The BCM2711's lines (the default).
 pub const NIRQ: usize = 256;
 pub const SPURIOUS: u32 = 1023;
 
@@ -38,16 +43,18 @@ pub struct Gic {
     pub dctlr: u32,
     ncpu: usize,
     banks: Vec<Bank>,
+    /// interrupt lines (IDs 0..nirq), a multiple of 64
+    nirq: usize,
     // shared state; entries below 32 are unused (banked)
-    enabled: [bool; NIRQ],
-    pending: [bool; NIRQ],
-    active: [bool; NIRQ],
-    level: [bool; NIRQ],
-    edge: [bool; NIRQ],
-    prio: [u8; NIRQ],
-    target: [u8; NIRQ],
+    enabled: Vec<bool>,
+    pending: Vec<bool>,
+    active: Vec<bool>,
+    level: Vec<bool>,
+    edge: Vec<bool>,
+    prio: Vec<u8>,
+    target: Vec<u8>,
     /// SPI lines that may be pending (a superset): the priority scan only looks at these
-    hot: [Cell<u64>; NIRQ / 64],
+    hot: Vec<Cell<u64>>,
 }
 
 impl Default for Gic {
@@ -57,12 +64,25 @@ impl Default for Gic {
 impl Gic {
     pub fn new() -> Self { Self::with_cpus(1) }
 
-    pub fn with_cpus(ncpu: usize) -> Self {
+    pub fn with_cpus(ncpu: usize) -> Self { Self::with_lines(ncpu, NIRQ) }
+
+    /// A GIC-400 with `nirq` interrupt lines (a multiple of 64, at most 1020 rounded down).
+    pub fn with_lines(ncpu: usize, nirq: usize) -> Self {
         assert!((1..=8).contains(&ncpu));
-        let mut edge = [false; NIRQ];
+        assert!(nirq % 64 == 0 && (64..=960).contains(&nirq));
+        let mut edge = vec![false; nirq];
         edge[..16].iter_mut().for_each(|e| *e = true);
-        Gic { dctlr: 0, ncpu, banks: vec![Bank::new(); ncpu], enabled: [false; NIRQ], pending: [false; NIRQ], active: [false; NIRQ],
-              level: [false; NIRQ], edge, prio: [0; NIRQ], target: [1; NIRQ], hot: Default::default() }
+        Gic { dctlr: 0, ncpu, banks: vec![Bank::new(); ncpu], nirq, enabled: vec![false; nirq], pending: vec![false; nirq], active: vec![false; nirq],
+              level: vec![false; nirq], edge, prio: vec![0; nirq], target: vec![1; nirq], hot: (0..nirq / 64).map(|_| Cell::new(0)).collect() }
+    }
+
+    /// The number of interrupt lines.
+    pub fn lines(&self) -> usize { self.nirq }
+
+    /// An edge on SPI `irq` from a message (an MSI): it latches pending whatever the line's
+    /// configured trigger.
+    pub fn pulse(&mut self, irq: usize) {
+        if (32..self.nirq).contains(&irq) { self.pending[irq] = true; self.mark(irq); }
     }
 
     #[inline]
@@ -162,7 +182,7 @@ impl Gic {
 
     fn eoi(&mut self, c: usize, v: u32) {
         let id = (v & 0x3ff) as usize;
-        if id >= NIRQ { return; }
+        if id >= self.nirq { return; }
         let b = &mut self.banks[c];
         if let Some(pos) = b.running.iter().rposition(|&(i, _)| i as usize == id) { b.running.remove(pos); }
         // EOImode 0: priority drop and deactivation together
@@ -172,14 +192,14 @@ impl Gic {
     /// 32 one-bit flags of interrupts `base..base+32` as CPU `c` sees them.
     fn bits(&self, c: usize, base: usize, f: impl Fn(&Self, &Bank, usize) -> bool) -> u32 {
         let b = &self.banks[c];
-        (0..32).fold(0, |acc, k| acc | ((base + k < NIRQ && f(self, b, base + k)) as u32) << k)
+        (0..32).fold(0, |acc, k| acc | ((base + k < self.nirq && f(self, b, base + k)) as u32) << k)
     }
 
     pub fn dist_read(&self, c: usize, off: u64) -> u32 {
         let o = off as usize;
         match o {
             0x000 => self.dctlr,
-            0x004 => ((NIRQ as u32 / 32) - 1) | ((self.ncpu as u32 - 1) << 5), // ITLinesNumber, CPUNumber
+            0x004 => ((self.nirq as u32 / 32) - 1) | ((self.ncpu as u32 - 1) << 5), // ITLinesNumber, CPUNumber
             0x008 => 0x0200_143b,                                              // IIDR: GIC-400
             0x100..=0x17c | 0x180..=0x1fc => self.bits(c, (o & 0x7f) * 8, |g, b, i| if i < 32 { b.enabled[i] } else { g.enabled[i] }),
             0x200..=0x27c | 0x280..=0x2fc => self.bits(c, (o & 0x7f) * 8, |g, b, i| if i < 32 { g.private_pending(b, i) } else { g.is_pending(i) }),
@@ -203,7 +223,7 @@ impl Gic {
             }
             0xc00..=0xcfc => {
                 let base = (o - 0xc00) * 4;
-                (0..16).fold(0, |acc, k| acc | (if base + k < NIRQ && self.edge[base + k] { 2 } else { 0 }) << (2 * k))
+                (0..16).fold(0, |acc, k| acc | (if base + k < self.nirq && self.edge[base + k] { 2 } else { 0 }) << (2 * k))
             }
             0xf10..=0xf1f | 0xf20..=0xf2f => {
                 // SPENDSGIR/CPENDSGIR: one byte of sender bits per SGI
@@ -218,7 +238,7 @@ impl Gic {
     pub fn dist_write(&mut self, c: usize, off: u64, v: u32) {
         let o = off as usize;
         let set = |g: &mut Self, base: usize, f: &dyn Fn(&mut Self, usize)| {
-            for k in 0..32 { if v & (1 << k) != 0 && base + k < NIRQ { f(g, base + k); } }
+            for k in 0..32 { if v & (1 << k) != 0 && base + k < g.nirq { f(g, base + k); } }
         };
         match o {
             0x000 => self.dctlr = v & 1,
@@ -242,7 +262,7 @@ impl Gic {
             },
             0xc00..=0xcfc => {
                 let base = (o - 0xc00) * 4;
-                for k in 0..16 { let i = base + k; if (16..NIRQ).contains(&i) { self.edge[i] = (v >> (2 * k + 1)) & 1 != 0; } }
+                for k in 0..16 { let i = base + k; if (16..self.nirq).contains(&i) { self.edge[i] = (v >> (2 * k + 1)) & 1 != 0; } }
             }
             0xf00 => {
                 // SGIR: 0 = the CPUs in the target list, 1 = all but the sender, 2 = the sender
@@ -277,7 +297,7 @@ impl Gic {
             0x04 => self.banks[c].pmr = v & 0xff,
             0x08 => self.banks[c].bpr = v & 7,
             0x10 => self.eoi(c, v),
-            0x1000 => { let id = (v & 0x3ff) as usize; if id < NIRQ { self.deactivate(c, id); } }
+            0x1000 => { let id = (v & 0x3ff) as usize; if id < self.nirq { self.deactivate(c, id); } }
             _ => {}
         }
     }
@@ -285,7 +305,8 @@ impl Gic {
 
 impl Gic {
     pub fn save_state(&self, w: &mut emu_core::snap::W) {
-        w.tag("gic-v2");
+        // the 256-line layout is unchanged (the Raspberry Pi 4's snapshots); other sizes say theirs
+        if self.nirq == NIRQ { w.tag("gic-v2"); } else { w.tag("gic-v3"); w.u32(self.nirq as u32); }
         w.u32(self.dctlr);
         w.u32(self.ncpu as u32);
         for b in &self.banks {
@@ -295,7 +316,7 @@ impl Gic {
             w.u64(b.running.len() as u64);
             for &(i, p) in &b.running { w.u32(i); w.u8(p); }
         }
-        for i in 0..NIRQ {
+        for i in 0..self.nirq {
             w.bool(self.enabled[i]); w.bool(self.pending[i]); w.bool(self.active[i]); w.bool(self.level[i]); w.bool(self.edge[i]);
             w.u8(self.prio[i]); w.u8(self.target[i]);
         }
@@ -303,7 +324,14 @@ impl Gic {
 
     pub fn load_state(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
         let p0 = r.p;
-        if r.tag("gic-v2").is_err() { r.p = p0; return self.load_v1(r); }
+        let lines = if r.tag("gic-v3").is_ok() {
+            r.u32()? as usize
+        } else {
+            r.p = p0;
+            if r.tag("gic-v2").is_err() { r.p = p0; return self.load_v1(r); }
+            NIRQ
+        };
+        if lines != self.nirq { return Err(emu_core::snap::SnapError(format!("snapshot GIC has {lines} interrupt lines, machine has {}", self.nirq))); }
         self.dctlr = r.u32()?;
         let n = r.u32()? as usize;
         if n != self.ncpu { return Err(emu_core::snap::SnapError(format!("snapshot GIC has {n} CPU interfaces, machine has {}", self.ncpu))); }
@@ -315,7 +343,7 @@ impl Gic {
             for _ in 0..r.u64()? { let i = r.u32()?; let p = r.u8()?; b.running.push((i, p)); }
             b.hot.set(u32::MAX);
         }
-        for i in 0..NIRQ {
+        for i in 0..self.nirq {
             self.enabled[i] = r.bool()?; self.pending[i] = r.bool()?; self.active[i] = r.bool()?; self.level[i] = r.bool()?; self.edge[i] = r.bool()?;
             self.prio[i] = r.u8()?; self.target[i] = r.u8()?;
         }
@@ -326,6 +354,7 @@ impl Gic {
     /// Snapshots from the single-CPU GIC model: everything banked belongs to CPU 0.
     fn load_v1(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
         r.tag("gic-v1")?;
+        if self.nirq != NIRQ { return Err(emu_core::snap::SnapError(format!("a gic-v1 snapshot has {NIRQ} interrupt lines, machine has {}", self.nirq))); }
         self.dctlr = r.u32()?;
         for b in self.banks.iter_mut() { *b = Bank::new(); }
         let b = &mut self.banks[0];
@@ -351,5 +380,41 @@ impl Gic {
         b.hot.set(u32::MAX);
         for w in &self.hot { w.set(u64::MAX); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emu_core::snap::{R, W};
+
+    fn snapshot(g: &Gic) -> Vec<u8> { let mut w = W(Vec::new()); g.save_state(&mut w); w.0 }
+
+    /// The BCM2712's 320 lines: ITLinesNumber 9, an SPI above 256 is delivered, and its
+    /// snapshot carries the line count; a 256-line GIC's snapshot is the Pi 4's layout and the
+    /// two do not load into each other.
+    #[test]
+    fn the_line_count_is_a_parameter_and_snapshots_carry_it() {
+        let mut g = Gic::with_lines(1, 320);
+        assert_eq!(g.lines(), 320);
+        assert_eq!(g.dist_read(0, 4) & 0x1f, 9);
+        let irq = 32 + 128 + 6; // MIP0 vector 6
+        g.dist_write(0, 0, 1);
+        g.cpu_write(0, 0, 1);
+        g.cpu_write(0, 4, 0xff);
+        g.dist_write(0, 0x800 + irq as u64 / 4 * 4, 1 << (8 * (irq % 4)));
+        g.dist_write(0, 0x100 + irq as u64 / 32 * 4, 1 << (irq % 32));
+        g.pulse(irq);
+        assert!(g.irq_out(0));
+        let big = snapshot(&g);
+        let mut h = Gic::with_lines(1, 320);
+        h.load_state(&mut R::new(&big)).unwrap();
+        assert!(h.irq_out(0));
+        assert_eq!(h.cpu_read(0, 0xc) & 0x3ff, irq as u32);
+
+        let small = snapshot(&Gic::with_cpus(1));
+        assert!(Gic::with_cpus(1).load_state(&mut R::new(&small)).is_ok());
+        assert!(Gic::with_lines(1, 320).load_state(&mut R::new(&small)).is_err());
+        assert!(Gic::with_cpus(1).load_state(&mut R::new(&big)).is_err());
     }
 }

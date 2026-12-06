@@ -1,12 +1,15 @@
-//! BCM2712, the Raspberry Pi 5's SoC, without the RP1 behind its PCIe: four Cortex-A76 cores, the
-//! GIC-400 (GICv2), the generic timer (54 MHz), the PL011 debug UART (`uart10`, the 3-pin
-//! connector between the HDMI ports), the RNG200 and RAM. Direct Linux boot with a reduced
-//! device tree generated from the stock `bcm2712-rpi-5-b.dtb`'s nodes (`boot`); PSCI is the
-//! host's, as Trusted Firmware-A provides it on the board.
+//! BCM2712, the Raspberry Pi 5's SoC: four Cortex-A76 cores, the GIC-400 (GICv2, 320 lines), the
+//! generic timer (54 MHz), the PL011 debug UART (`uart10`, the 3-pin connector between the HDMI
+//! ports), the RNG200, RAM, and the PCIe root complex `pcie2` with the RP1 behind it (`pcie`,
+//! `rp1`: Ethernet, USB, GPIO) and the MIP0 MSI controller its interrupts go through. Direct
+//! Linux boot with a reduced device tree generated from the stock `bcm2712-rpi-5-b.dtb`'s nodes
+//! (`boot`); PSCI is the host's, as Trusted Firmware-A provides it on the board.
 //!
 //! The cores take turns on one host thread in rounds of virtual time, as on the Orange Pi 5
 //! (`rk3588`): runs are repeatable.
 pub mod boot;
+pub mod pcie;
+pub mod rp1;
 mod snapshot;
 
 use arm_a64::{Cpu, CpuProfile};
@@ -29,6 +32,8 @@ pub const RNG: u64 = SOC + 0x7d20_8000;
 pub const RNG_SIZE: u64 = 0x28;
 /// uart10's interrupt: SPI 121
 pub const UART10_IRQ: usize = 32 + 121;
+/// The BCM2712's GIC-400 has 320 interrupt lines (SPIs up to 287: `pcie2`'s are 229 to 234).
+pub const GIC_LINES: usize = 320;
 /// The generic timer's frequency (the 54 MHz crystal, as on the Pi 4).
 pub const CNTFRQ: u64 = 54_000_000;
 pub const MAX_CPUS: usize = 4;
@@ -49,6 +54,15 @@ pub struct Soc {
     pub uart: Pl011,
     pub gic: Gic,
     pub rng: bcm2711::periph::Rng200,
+    /// `pcie2` and the RP1 behind it
+    pub pcie: pcie::Pcie,
+    pub mip: pcie::mip::Mip,
+    /// the virtual network behind the RP1's Ethernet port (`connect_network`)
+    pub net: Option<sbc_net::net::VirtualNet>,
+    /// when the network is next polled (ns)
+    pub next_net_poll: u64,
+    /// virtual time devices have seen (ns)
+    pub now: u64,
     /// the core whose accesses reach the GIC's banked registers
     pub cur: usize,
     /// a device register was touched: interrupt lines must be re-derived
@@ -59,7 +73,8 @@ pub struct Soc {
 
 impl Soc {
     fn new(ram: usize, ncpu: usize) -> Self {
-        Soc { ram: vec![0; ram], uart: Pl011::new(), gic: Gic::with_cpus(ncpu), rng: Default::default(), cur: 0, dirty: true, unknown: Vec::new() }
+        Soc { ram: vec![0; ram], uart: Pl011::new(), gic: Gic::with_lines(ncpu, GIC_LINES), rng: Default::default(), pcie: Default::default(), mip: Default::default(),
+              net: None, next_net_poll: 0, now: 0, cur: 0, dirty: true, unknown: Vec::new() }
     }
 
     fn note(&mut self, a: u64) {
@@ -75,9 +90,14 @@ impl Soc {
             GICD..=0x10_7fff_9fff => self.gic.dist_read(self.cur, a - GICD),
             GICC..=0x10_7fff_bfff => self.gic.cpu_read(self.cur, a - GICC),
             RNG..=0x10_7d20_8027 => self.rng.read(a - RNG),
+            pcie::BASE..=0x10_0012_930f => self.pcie.read(a - pcie::BASE),
+            pcie::mip::BASE..=0x10_0013_00bf => self.mip.read(a - pcie::mip::BASE),
             // the rest of the window: devices not modelled (no node in the device tree)
             0x10_0000_0000..=0x10_7fff_ffff => { self.note(a); 0 }
-            _ => return Err(Fault::Unmapped),
+            _ => match pcie::Pcie::window(a) {
+                Some(p) => self.pcie.mem_read(p),
+                None => return Err(Fault::Unmapped),
+            },
         })
     }
 
@@ -92,22 +112,66 @@ impl Soc {
             self.gic.dist_write(self.cur, o, v);
             return Ok(());
         }
+        if (pcie::BASE..=0x10_0012_930f).contains(&a) { self.pcie.write(a - pcie::BASE, v, size); return Ok(()); }
+        if let Some(p) = pcie::Pcie::window(a) { self.pcie.mem_write(p, v, size, &mut self.ram); return Ok(()); }
         let a = a & !3;
         match a {
             UART10..=0x10_7d00_1fff => self.uart.write(a - UART10, v),
             GICD..=0x10_7fff_9fff => self.gic.dist_write(self.cur, a - GICD, v),
             GICC..=0x10_7fff_bfff => self.gic.cpu_write(self.cur, a - GICC, v),
             RNG..=0x10_7d20_8027 => self.rng.write(a - RNG, v),
+            pcie::mip::BASE..=0x10_0013_00bf => { if let Some(irq) = self.mip.write(a - pcie::mip::BASE, v) { self.gic.pulse(irq); } }
             0x10_0000_0000..=0x10_7fff_ffff => self.note(a),
             _ => return Err(Fault::Unmapped),
         }
         Ok(())
     }
 
-    /// The devices' interrupt lines into the GIC.
+    /// The devices' interrupt lines into the GIC; the RP1's as MSI-X messages through MIP0.
     pub fn device_lines(&mut self) {
         let u = self.uart.irq();
         self.gic.set_level(UART10_IRQ, u);
+        if self.pcie.link_up() {
+            for (addr, data) in self.pcie.rp1.signal() {
+                // the inbound window to MIP0's registers: a write of the vector to RAISE
+                if let Some(o) = addr.checked_sub(pcie::MSI_PCI).filter(|&o| o < 0x1000) {
+                    if let Some(irq) = self.mip.write(o, data) { self.gic.pulse(irq); }
+                } else if let Some(r) = addr.checked_sub(rp1::gem::DMA_BASE).map(|o| o as usize).filter(|&o| o + 4 <= self.ram.len()) {
+                    // a message to RAM (no driver asks for that, but it is where it would go)
+                    self.ram[r..r + 4].copy_from_slice(&data.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Device work up to time `now` (ns): Ethernet frames and the network's timers, USB.
+    pub fn service(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        let rp1 = &mut self.pcie.rp1;
+        match self.net.as_mut() {
+            Some(net) => {
+                let now_us = now / 1000;
+                let receiving = rp1.gem.receiving();
+                for frame in std::mem::take(&mut rp1.gem.tx_out) {
+                    let replies = net.handle(&frame, now_us);
+                    if receiving { sbc_net::net::enqueue_bounded(&mut rp1.gem.rx_queue, replies); }
+                }
+                if now >= self.next_net_poll {
+                    let replies = net.poll(now_us);
+                    if receiving { sbc_net::net::enqueue_bounded(&mut rp1.gem.rx_queue, replies); }
+                    self.next_net_poll = now.saturating_add(1_000_000);
+                }
+                if !rp1.gem.rx_queue.is_empty() { rp1.gem.deliver(&mut self.ram); }
+            }
+            None => rp1.gem.tx_out.clear(),
+        }
+        for u in rp1.usb.iter_mut() { u.tick(now, &mut self.ram); }
+    }
+
+    /// The next time a device has work (ns): the network poll, USB.
+    pub fn next_event(&self) -> Option<u64> {
+        let net = self.net.as_ref().filter(|n| n.nat.is_some() || !self.pcie.rp1.gem.rx_queue.is_empty()).map(|_| self.next_net_poll);
+        [net, self.pcie.rp1.usb[0].next_event(), self.pcie.rp1.usb[1].next_event()].into_iter().flatten().min()
     }
 
     #[inline]
@@ -234,6 +298,33 @@ impl Machine {
         true
     }
     pub fn serial_output(&self) -> &[u8] { &self.soc.uart.out }
+
+    /// Plug the Ethernet port into sbc-net's virtual network (gateway, DHCP, DNS); `nat` also
+    /// relays guest TCP/UDP to the host's network (native builds only).
+    pub fn connect_network(&mut self, nat: bool, log: bool) {
+        let mut net = sbc_net::net::VirtualNet::new(log);
+        #[cfg(not(target_arch = "wasm32"))]
+        if nat { net.nat = Some(sbc_net::nat::Nat::new(log)); }
+        let _ = nat;
+        self.soc.net = Some(net);
+        self.soc.pcie.rp1.gem.trace = log;
+    }
+
+    /// Relay host TCP address `host` to the guest's TCP `guest_port` over Ethernet (QEMU's
+    /// hostfwd); needs `connect_network` with NAT first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_tcp(&mut self, host: std::net::SocketAddr, guest_port: u16) -> Result<(), String> {
+        let nat = self.soc.net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("port forwarding needs --net nat")?;
+        nat.add_forward(host, guest_port).map_err(|e| format!("{host}: {e}"))
+    }
+
+    /// Drive RP1 GPIO `n` (0..53) from outside; None lets it float to its pull.
+    pub fn set_gpio(&mut self, n: usize, level: Option<bool>) -> Result<(), String> {
+        if n >= rp1::gpio::NGPIO { return Err(format!("the RP1 has GPIO0..{}", rp1::gpio::NGPIO - 1)); }
+        self.soc.pcie.rp1.gpio.set_input(n, level);
+        self.soc.dirty = true;
+        Ok(())
+    }
     pub fn take_serial_output(&mut self) -> Vec<u8> { std::mem::take(&mut self.soc.uart.out) }
 
     /// 54 MHz counter ticks to ns, rounded up (27 ticks are 500 ns).
@@ -267,7 +358,7 @@ impl Machine {
     /// The earliest deadline after `t` that core `c` must notice: its own timers and those of
     /// sleeping cores (cores waiting for their turn check their own).
     fn deadline_after(&self, t: u64, c: usize) -> Option<u64> {
-        let mut d: Option<u64> = None;
+        let mut d: Option<u64> = self.soc.next_event().filter(|&x| x > t);
         for (k, cpu) in self.cpus.iter().enumerate() {
             if self.state[k] == CoreState::Off || (k != c && self.state[k] == CoreState::Run) { continue; }
             for ns in Self::timer_deadlines(cpu) { if ns > t { d = Some(d.map_or(ns, |x| x.min(ns))); } }
@@ -276,7 +367,7 @@ impl Machine {
     }
     /// The next timer deadline of any core that is on.
     fn next_deadline(&self) -> Option<u64> {
-        self.cpus.iter().enumerate().filter(|(k, _)| self.state[*k] != CoreState::Off).flat_map(|(_, c)| Self::timer_deadlines(c))
+        self.cpus.iter().enumerate().filter(|(k, _)| self.state[*k] != CoreState::Off).flat_map(|(_, c)| Self::timer_deadlines(c)).chain(self.soc.next_event())
             // an expired timer whose interrupt is off wakes nobody: it must not stop time
             .filter(|&t| t > self.now).min()
     }
@@ -296,6 +387,7 @@ impl Machine {
             self.soc.gic.set_ppi(k, 30, p);
             self.soc.gic.set_ppi(k, 27, v);
         }
+        self.soc.service(now);
         self.soc.device_lines();
         for k in 0..self.cpus.len() {
             if self.state[k] == CoreState::Off { continue; }
@@ -577,7 +669,7 @@ mod tests {
         assert!(m.cpus[0].irq, "the UART's line reaches core 0");
         assert_eq!(m.soc.read32(GICC + 0xc).unwrap(), UART10_IRQ as u32, "acknowledged as SPI 121");
         assert_eq!(m.soc.read32(UART10).unwrap(), b'5' as u32);
-        assert_eq!(m.soc.read32(GICD + 0x4).unwrap() & 0x1f, 7, "256 interrupt lines");
+        assert_eq!(m.soc.read32(GICD + 0x4).unwrap() & 0x1f, 9, "320 interrupt lines");
     }
 
     #[test]
