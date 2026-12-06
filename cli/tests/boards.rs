@@ -181,3 +181,18 @@ fn net_lockstep_needs_a_lockstep_kernel() {
         assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
     }
 }
+
+#[test]
+fn a_usb_drive_goes_with_net_lockstep_on_the_pi5_boards() {
+    // a head booted from a stick on the lock-step wire: --usb-drive is not in the way of
+    // --net lockstep (the stick is opened, then the run asks for its kernel)
+    let stick = std::env::temp_dir().join(format!("sbc-board-test-stick-{}.img", std::process::id()));
+    std::fs::write(&stick, vec![0u8; 512 * 64]).unwrap();
+    for board in ["pi5", "asimov-head"] {
+        let output = run(&["run", "--board", board, "--kernel", "/dev/null", "--usb-drive", stick.to_str().unwrap(), "--net", "lockstep"]);
+        assert_eq!(output.status.code(), Some(1), "{board}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
+    }
+    std::fs::remove_file(&stick).unwrap();
+}

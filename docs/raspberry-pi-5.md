@@ -64,6 +64,18 @@ Mac, one thread), with no unit failed. Nothing is written to the image file (its
 same afterwards). Since each boot starts from the image, a guest reboot is a first boot again;
 `--sd` (with `--sd-persist` if wanted) is the way to keep changes across reboots.
 
+The same works as a lock-step node: `--usb-drive` with `--net lockstep --lockstep ADDR` (on
+`pi5` and `asimov-head`). The stick's overlay starts from the image file on each run, so its
+reads are part of the deterministic run and a full OS boot from a stick replays like an
+initramfs boot. Tried with a Raspberry Pi OS trixie image on the `asimov-head` board, one 1 GbE
+wire to an `asimov-mcb` node and a third node under a 100 µs slice: systemd boots to its
+services in about 20 s of virtual time, NetworkManager's static address comes up on the wire and
+the two boards exchange UDP for the rest of the run (about 25 s of wall time per virtual second
+for the three nodes together on an M-series Mac; the head alone, under a 1 ms slice, about
+5 s). With `systemd.debug_shell=/dev/ttyAMA10` on the command line, a first boot's
+`systemd-firstboot` waits for answers on that console and the boot stops there: add
+`systemd.mask=systemd-firstboot.service`.
+
 `scripts/pi5-usb-drive.sh` passes (about 4 s, on `scripts/pi5-head-fixture.sh`'s direct boot):
 it makes a 16 MiB image with an MBR and two partitions, runs `scripts/pi5-usb-drive.txt` with it
 as `--usb-drive`, and checks that the image file is unchanged afterwards. In the guest: `lsusb`
@@ -72,7 +84,8 @@ sectors, a marker is read from the second partition, and 1 MiB written to the fi
 the same after the page cache is dropped. Unit tests: a device on the second USB 2.0 port next to
 the first one's, the xHCI's port capabilities (`rp1/dwc3.rs`); the stick next to the keyboard or
 the camera, a snapshot that keeps the stick's writes and is refused without a stick
-(`machine.rs`); the stick's image opened before the kernel (`cli/tests/boards.rs`).
+(`machine.rs`); the stick's image opened before the kernel, `--usb-drive` with `--net lockstep`
+(`cli/tests/boards.rs`).
 
 ## How the firmware's work is done
 
