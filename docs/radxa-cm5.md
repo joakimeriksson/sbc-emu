@@ -32,6 +32,7 @@ Mac). Options: `--smp N` (all eight cores by default), `--threads single|multi`,
 | Ethernet (GMAC1, `rgmii-id`, PHY at MDIO address 1) | yes | the module's GbE, as mainline's `rk3588s-radxa-cm5.dtsi` has it. The PHY runs on Linux's generic driver: the model is the Orange Pi 5's YT8531, not the CM5's own PHY |
 | RAM | 128 MiB to 2 GiB | real modules have 4 to 16 GB; the machine's limit |
 | eMMC (SDHCI) | no | boot is direct (`--kernel`, `--initrd`) |
+| microSD (the IO board's slot, DW MSHC) | yes, `--sd IMAGE` | a root filesystem for the direct boot: the Orange Pi 5's SD host, in the device tree only with a card. Copy-on-write unless `--sd-persist`. A whole eMMC image (GPT, A/B root partitions) works as the card: it appears as `mmcblk0` |
 | PMIC (RK806 on SPI2), RK8602 regulators, CRU, pinctrl | no | clocks are fixed or SCMI, as on the Orange Pi 5 |
 | GPIO0..GPIO4 (`gpio-rockchip`, v2 banks) and the pin controller | yes | below |
 | SPI0, SPI1, SPI4 (`spi-rockchip`) | yes | below; SPI2 (the PMIC's) is not there |
@@ -74,7 +75,7 @@ controllers' aliases, so the names are the SoC's (`spi4.1` is SPI4).
 The device tree is generated. Its root compatible is the module's own (`"radxa,cm5",
 "rockchip,rk3588s"`, as in mainline's `rk3588s-radxa-cm5.dtsi`, Linux 7.0); a carrier puts its
 compatible in front. It describes the cores, GIC, timer, UART2, SCMI clocks and resets,
-Ethernet, the pin controller with its GPIO banks and SPI0, SPI1 and SPI4, and none of the Orange Pi 5's board devices (microSD, USB-A, M.2, audio, HDMI).
+Ethernet, the pin controller with its GPIO banks and SPI0, SPI1 and SPI4, the microSD host when `--sd` gives a card, and none of the Orange Pi 5's other board devices (USB-A, M.2, audio, HDMI).
 
 ## The guest
 

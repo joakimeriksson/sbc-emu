@@ -83,7 +83,7 @@ fn initramfs_rejects_unknown_board_before_opening_busybox() {
 
 #[test]
 fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
-    for extra in [["--sd", "/nonexistent/sbc-board-test-image"], ["--nvme", "/nonexistent/sbc-board-test-image"]] {
+    for extra in [["--nvme", "/nonexistent/sbc-board-test-image"], ["--usb-drive", "/nonexistent/sbc-board-test-image"]] {
         let mut args = vec!["run", "--board", "radxa-cm5", "--kernel", "/nonexistent/sbc-board-test-kernel"];
         args.extend(extra);
         let output = run(&args);
@@ -93,6 +93,11 @@ fn radxa_cm5_refuses_the_orange_pi_5s_devices_before_opening_images() {
     }
     let output = run(&["run", "--board", "radxa-cm5"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("provide --kernel"));
+    // the IO board's microSD slot is the CM5's own: --sd is taken (and its image opened)
+    let output = run(&["run", "--board", "radxa-cm5", "--kernel", "/nonexistent/sbc-board-test-kernel", "--sd", "/nonexistent/sbc-board-test-image"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("unsupported option") && stderr.contains("No such file"), "{stderr}");
 }
 
 #[test]

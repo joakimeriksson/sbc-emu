@@ -365,11 +365,19 @@ fn radxa_cm5_device_tree_is_the_module_alone() {
     let eth=child(&cm5,"ethernet@fe1c0000").expect("the CM5's Ethernet");
     assert_eq!(eth.prop("phy-mode").unwrap(),b"rgmii-id\0");
     assert!(child(&cm5,"serial@feb50000").is_some());
-    // none of the Orange Pi 5's board devices, even with a card in its (absent) slot
-    for gone in ["usb@fcd00000","mmc@fe2c0000","analog-sound","hdmi0-sound"] {
+    // ethernet0, as mainline's CM5 tree has it (systemd's end0)
+    assert_eq!(child(&cm5,"aliases").unwrap().prop("ethernet0").unwrap(),b"/ethernet@fe1c0000\0");
+    // none of the Orange Pi 5's other board devices
+    for gone in ["usb@fcd00000","analog-sound","hdmi0-sound"] {
         assert!(!names.contains(&gone),"{gone} in the CM5's DT: {names:?}");
     }
     assert!(!names.iter().any(|n|n.starts_with("pcie@")),"{names:?}");
+    // the IO board's microSD host, only with a card in the slot (--sd)
+    assert!(names.contains(&"mmc@fe2c0000"),"{names:?}");
+    let bare=parse(device_tree_for(1<<30,"",None,&Hardware{board:BoardModel::RadxaCm5,cpus:8,sd:false,..Default::default()}));
+    assert!(child(&bare,"mmc@fe2c0000").is_none());
+    let mcb=parse(device_tree_for(1<<30,"",None,&hw(BoardModel::AsimovMcb)));
+    assert_eq!(child(&mcb,"mmc@fe2c0000").unwrap().prop("compatible").unwrap(),b"rockchip,rk3588-dw-mshc\0rockchip,rk3288-dw-mshc\0");
     // the Orange Pi 5 keeps all of them
     let opi5=parse(device_tree_for(1<<30,"",None,&hw(BoardModel::OrangePi5)));
     assert_eq!(opi5.prop("compatible").unwrap(),b"xunlong,orangepi-5\0rockchip,rk3588s\0");

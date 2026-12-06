@@ -61,6 +61,9 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         for (name,(base,_)) in crate::spi::NAMES.iter().zip(crate::spi::CONTROLLERS) {f.str(name,&format!("/spi@{base:x}"));}
         // and the IMU's bus number: /dev/i2c-7, as on the robot
         if hw.board==BoardModel::AsimovMcb {f.str("i2c7",&format!("/i2c@{:x}",crate::I2C7));}
+        // the module's Ethernet is ethernet0, as in mainline's rk3588s-radxa-cm5.dtsi: systemd
+        // names it end0 from that alias (its OF naming), as on a real CM5
+        f.str("ethernet0","/ethernet@fe1c0000");
     }
     f.end();
     f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path","serial2:1500000n8");
@@ -144,7 +147,12 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     f.begin("ethernet-phy@1"); f.cells("reg",&[1]); f.cells("phandle",&[3]); f.end(); f.end(); f.end();
     // The rest is the Orange Pi 5's: its USB-A port, M.2 slot, audio, HDMI and microSD. A CM5
     // carrier wires its own (the CM5's eMMC is not modelled).
-    if !opi5 { pin_nodes(&mut f); spi_nodes(&mut f,hw); if hw.board==BoardModel::AsimovMcb {i2c7_node(&mut f);} f.end(); return f.finish(); }
+    if !opi5 {
+        pin_nodes(&mut f); spi_nodes(&mut f,hw); if hw.board==BoardModel::AsimovMcb {i2c7_node(&mut f);}
+        // a card in the CM5 IO board's microSD slot (`--sd`): the same SD host as the Orange Pi 5's
+        if sd {sd_node(&mut f);}
+        f.end(); return f.finish();
+    }
     // The USB 3.0 host (usb_host2_xhci): the board's USB-A port. Its DWC3 glue is left in
     // host mode by the firmware, so Linux sees a platform xHCI.
     f.begin("usb@fcd00000");f.str("compatible","generic-xhci");
@@ -164,12 +172,18 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     audio_nodes(&mut f,hw.framebuffer.is_some());
     if hw.framebuffer.is_some() { display_nodes(&mut f); }
     if sd {
-        f.begin("mmc@fe2c0000");f.strs("compatible",&["rockchip,rk3588-dw-mshc","rockchip,rk3288-dw-mshc"]);
-        f.cells("reg",&[0,0xfe2c0000,0,0x4000]);f.cells("interrupts",&[0,203,4]);
-        f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
-        f.cells("bus-width",&[4]);f.cells("max-frequency",&[24000000]);f.empty("disable-wp");f.end();
+        sd_node(&mut f);
     }
     f.end();f.finish()
+}
+
+/// The SD host (`sdmmc`, DW MSHC) with a card in its slot: the Orange Pi 5's microSD, and the
+/// CM5 IO board's (`--sd` on the CM5 boards).
+fn sd_node(f:&mut Fdt) {
+    f.begin("mmc@fe2c0000");f.strs("compatible",&["rockchip,rk3588-dw-mshc","rockchip,rk3288-dw-mshc"]);
+    f.cells("reg",&[0,0xfe2c0000,0,0x4000]);f.cells("interrupts",&[0,203,4]);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
+    f.cells("bus-width",&[4]);f.cells("max-frequency",&[24000000]);f.empty("disable-wp");f.end();
 }
 
 /// Phandles of the SCMI and display nodes.

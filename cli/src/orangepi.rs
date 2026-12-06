@@ -175,7 +175,7 @@ pub(crate) fn run_asimov_mcb(args:&[String])->ExitCode {
 fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     let mcb=board==rk3588::BoardModel::AsimovMcb;
     // the carrier's chips are on every chip select: no room for loopbacks
-    let options:&[&str]=if mcb {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--can-log", "--cosim", "--can-record", "--can-replay"]} else {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--spi-loopback"]};
+    let options:&[&str]=if mcb {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--sd", "--can-log", "--cosim", "--can-record", "--can-replay"]} else {&["--threads", "--dump-dtb", "--net", "--smp", "--restore", "--snapshot", "--sd", "--spi-loopback"]};
     serial_board::validate_options(args, options)?;
     let (mut multi,smp,net)=(threads(args)?,smp(args)?,net(args)?);
     // lock-step runs repeat: the cores take turns on one thread
@@ -187,16 +187,20 @@ fn execute_cm5(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     let loopbacks=spi_loopbacks(arg(args,"--spi-loopback"))?;
     let restore=arg(args,"--restore").is_some();
     let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
-    if kernel.is_none() && !restore { return Err("provide --kernel Image (the CM5's eMMC is not modelled)".into()); }
+    if kernel.is_none() && !restore { return Err("provide --kernel Image (the CM5's eMMC is not modelled; --sd IMAGE is a card in the IO board's microSD slot, for the root filesystem)".into()); }
     if kernel.is_none() && arg(args,"--initrd").is_some() { return Err("--initrd requires --kernel".into()); }
     let initrd=arg(args,"--initrd").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
     let cmdline=arg(args,"--append").unwrap_or(rk3588::boot::DEFAULT_CMDLINE);
     let ram=serial_board::ram_bytes(args, 1024)?;
     let config=RunConfig::from_args(board.id(), args)?;
+    // --sd IMAGE: a card in the CM5 IO board's microSD slot (copy-on-write unless --sd-persist)
+    let persist=args.iter().any(|a|a=="--sd-persist");
+    let disk=arg(args,"--sd").map(|p|SharedDisk::open(p,persist).map_err(|e|format!("{p}: {e}"))).transpose()?;
     let restored=std::cell::Cell::new(false);
     let make_machine=||->Result<rk3588::Machine,String>{
         let mut m=rk3588::Machine::with_cpus(ram,smp)?;
         m.board=board;
+        m.soc.mmc.card.disk=disk.clone().map(|d|Box::new(d) as Box<dyn emu_core::disk::Disk>);
         m.multi=multi;
         if mcb { m.soc.wire_asimov_mcb(); }
         for &(k,cs) in &loopbacks { m.soc.spi[k].devices[cs]=Some(Box::new(rk3588::spi::Loopback)); }
