@@ -1,7 +1,8 @@
 #cloud-config
-# Seeds Raspberry Pi OS with desktop for the emulator: copied over user-data on the image's boot
-# partition before the first boot (scripts/raspios-desktop-fixture.sh), as Raspberry Pi Imager's
-# OS customisation does for trixie images. A test account for the emulated Pi only.
+# Seeds Raspberry Pi OS (with desktop, or Lite for the Pi 5) for the emulator: copied over
+# user-data on the image's boot partition before the first boot (scripts/raspios-desktop-fixture.sh,
+# scripts/pi5-fixture.sh), as Raspberry Pi Imager's OS customisation does for trixie images. A
+# test account for the emulated Pi only.
 hostname: raspberrypi
 manage_etc_hosts: true
 users:

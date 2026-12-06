@@ -23,6 +23,7 @@ n = lambda *p: os.path.join(os.environ.get('NANO', c('jetson-nano')), *p)
 # the guest, its shell prompt, its cores, its architecture
 BOARDS = {
     'pi4b': (['--kernel', c('fw', 'Image'), '--initrd', c('initramfs.cpio'), '--shell', 'serial', '--ram-mb', '512', '--net', 'none'], 'pi4# ', 4, 'aarch64'),
+    'pi5': (['--kernel', c('pi5', 'Image'), '--dtb', c('pi5', 'bcm2712-rpi-5-b.dtb'), '--initrd', c('pi5', 'initramfs.cpio'), '--ram-mb', '512'], 'pi5# ', 4, 'aarch64'),
     'orangepi5': (['--kernel', c('orangepi5', 'Image'), '--initrd', c('orangepi5', 'initramfs.cpio.gz'), '--smp', '4', '--ram-mb', '512', '--net', 'none'], 'orangepi5# ', 4, 'aarch64'),
     'orangepi-one': (['--kernel', c('orangepi-one', 'zImage'), '--dtb', c('orangepi-one', 'sun8i-h3-orangepi-one.dtb'), '--initrd', c('orangepi-one', 'initramfs.cpio.gz')], 'orangepi-one# ', 4, 'arm'),
     'tinkerboard': (['--kernel', c('tinker-board', 'zImage'), '--dtb', c('tinker-board', 'rk3288-tinker-s.dtb'), '--initrd', c('tinker-board', 'initramfs.cpio.gz')], 'tinker-board# ', 4, 'arm'),

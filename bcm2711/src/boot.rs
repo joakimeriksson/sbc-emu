@@ -98,12 +98,17 @@ pub struct Firmware<'a> {
     /// the firmware's audio service is modelled: `dtparam=audio=on` turns on `snd_bcm2835`'s
     /// headphone output as the real firmware does, through the command line
     pub audio: bool,
+    /// the kernels the firmware looks for when `config.txt` names none, in order: the first
+    /// one on the boot partition is loaded (the Pi 5's firmware prefers `kernel_2712.img`, its
+    /// 16 KiB-page kernel, then `kernel8.img`)
+    pub kernels: &'a [&'a str],
 }
 
 /// The Pi 4's firmware: `[pi4]`, serial0 is the PL011 here (the mini UART is the Bluetooth
 /// controller's, or `--serial1`).
 pub const PI4_FIRMWARE: Firmware<'static> = Firmware {
     sections: &["pi4", "pi400", "board-type=0x11"], arm64_default: true, serial0: "ttyAMA0", serial1: "ttyS0", kms: true, composite: false, audio: false,
+    kernels: &["kernel8.img"],
 };
 
 /// Parse config.txt for a Pi 4 (sections [all] and [pi4] apply) and load kernel, initramfs and
@@ -143,7 +148,7 @@ pub struct BootConfig {
 /// Parse `config.txt` as board `fw`'s firmware does: lines before the first filter and in
 /// `[all]` or the board's own model sections apply, lines in every other section do not.
 pub fn parse_config(config: &str, fw: &Firmware) -> BootConfig {
-    let mut c = BootConfig { kernel: "kernel8.img".into(), cmdline: "cmdline.txt".into(), ..Default::default() };
+    let mut c = BootConfig { kernel: fw.kernels.first().copied().unwrap_or("kernel8.img").into(), cmdline: "cmdline.txt".into(), ..Default::default() };
     let mut applies = true;
     for line in config.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -214,6 +219,10 @@ pub fn read_sd_boot_for(disk: &mut dyn crate::sdhci::Disk, fw: &Firmware) -> Res
     if arm64.is_none() && !fw.arm64_default && !kernel_set {
         return Err("config.txt does not ask for a 64-bit kernel (arm_64bit=1); this board's firmware would start the 32-bit kernel7.img: not supported".into());
     }
+    if !kernel_set {
+        // the firmware's own choice: the first of its kernels on the partition
+        if let Some(k) = fw.kernels.iter().find(|k| fat.find(&format!("{os_prefix}{k}")).is_some()) { kernel_name = k.to_string(); }
+    }
     if initramfs_name.is_none() && auto_initramfs {
         let name = kernel_name.replace("kernel", "initramfs").trim_end_matches(".img").to_string();
         if fat.find(&format!("{os_prefix}{name}")).is_some() { initramfs_name = Some(name); }
@@ -280,7 +289,7 @@ mod tests {
         let pi4 = parse_config(CONFIG, &PI4_FIRMWARE);
         assert_eq!((pi4.kernel.as_str(), pi4.cmdline.as_str(), pi4.initramfs.as_deref()), ("pi4.img", "cmdline.txt", Some("extra.cpio")));
         assert!(pi4.auto_initramfs && pi4.arm64 == Some(true));
-        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true };
+        let pi3 = Firmware { sections: &["pi3", "pi3+"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
         let c = parse_config(CONFIG, &pi3);
         assert!(!c.kms);
         assert!(parse_config("[pi3]\ndtoverlay=vc4-kms-v3d,cma-128\n", &pi3).kms);
@@ -306,7 +315,7 @@ mod tests {
 
     #[test]
     fn composite_from_the_overlay_and_sdtv_mode() {
-        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true };
+        let pi3 = Firmware { sections: &["pi3"], arm64_default: false, serial0: "ttyS0", serial1: "ttyAMA1", kms: true, composite: true, audio: true, kernels: &["kernel8.img"] };
         let c = parse_config("dtoverlay=vc4-kms-v3d\ndisable_fw_kms_setup=1\n", &pi3);
         assert_eq!((c.outputs, c.disable_fw_kms_setup), (KmsOutputs { hdmi: true, composite: false }, true));
         let c = parse_config("dtoverlay=vc4-kms-v3d,cma-128,composite\nsdtv_mode=2\n", &pi3);

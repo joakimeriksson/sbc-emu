@@ -12,6 +12,21 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Raspberry Pi 5 Model B (`--board pi5`, step a): a BCM2712 machine (`bcm2712/`) that boots
+  Raspberry Pi OS Lite from the SD card as the Pi 5's firmware does (`config.txt`'s `[pi5]`
+  sections, `kernel_2712.img`, `initramfs_2712`, the image's own `bcm2712-rpi-5-b.dtb` with
+  `/memory`, `/chosen`, `/system` set and the devices not modelled disabled), or a kernel with
+  `--dtb`, to a login and root shell on the debug UART (ttyAMA10) on four Cortex-A76s. The
+  BCM2711's GIC-400, mailbox, SDHCI, system timer, watchdog and RNG200 at the BCM2712's
+  addresses; its always-on GPIO bank (SD card detect and power), pin controllers and thermal
+  sensor; 2, 4 or 8 GiB (`--ram-mb`) with the matching revision code; `--threads multi`,
+  snapshots, gdb. No PCIe/RP1, Wi-Fi or display yet (docs/raspberry-pi-5.md).
+- arm-a64: the 16 KiB translation granule (TCR TG0/TG1, ID_AA64MMFR0_EL1.TGran16 = 1), which the
+  Pi 5's kernel uses; a TLBI by address drops the whole 16 KiB page. A Cortex-A76 profile without
+  GICv3 system registers (`CORTEX_A76_GIC400`).
+- bcm2711: the GIC-400 model takes a number of interrupt IDs (`Gic::with_lines`; the Pi 4 keeps
+  256 and its snapshot layout); the firmware's default kernel names are per board
+  (`Firmware::kernels`).
 - StarFive VisionFive 2 v1.3B (`--board visionfive2`): the JH7110 machine of the Orange Pi RV,
   wired as this board. The board EEPROM's product ID (`VF7110B1-…`) makes U-Boot SPL pick the
   v1.3B device tree; a PHY on each of the two GMACs (the second with no cable); the eMMC socket

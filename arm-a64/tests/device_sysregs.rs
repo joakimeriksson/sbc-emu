@@ -51,3 +51,15 @@ fn a78ae_reports_csv3_so_linux_skips_kpti() {
         assert_eq!(cpu.x[0]>>60,csv3);assert_eq!(cpu.x[0]&0xffff,0x1112);
     }
 }
+
+/// TGran16 (ID_AA64MMFR0_EL1 bits 23:20) only where the profile has the 16 KiB granule: the
+/// Raspberry Pi 5's A76; the Pi 4's A72, the Pi 3's A53 and the Jetson Nano's A57 have none.
+#[test]
+fn only_the_pi5_core_advertises_16k_pages() {
+    for (p,tgran16) in [(CpuProfile::CORTEX_A76_GIC400,1),(CpuProfile::CORTEX_A72,0),(CpuProfile::CORTEX_A53,0),(CpuProfile::CORTEX_A76,0)] {
+        let mut cpu=Cpu::new();let mut ram=FlatRam::new(0,64);cpu.brk_to_host=true;cpu.profile=p;
+        ram.write32(0,0xd5380700).unwrap(); // MRS X0,ID_AA64MMFR0_EL1
+        cpu.step(&mut ram).unwrap();
+        assert_eq!((cpu.x[0]>>20)&0xf,tgran16);assert_eq!(cpu.x[0]&!(0xf<<20),0x0f00_0022);
+    }
+}
