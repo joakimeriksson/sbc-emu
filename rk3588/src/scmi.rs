@@ -1,7 +1,7 @@
 //! The firmware's SCMI services (as Trusted Firmware-A provides them on the RK3588), over
 //! the SMC transport: Linux writes a message into the shared memory at 0x10f000 and calls
 //! SMC 0x82000010; the reply is in place when the call returns. Base (v2.0), clock (v1.0)
-//! and reset (v1.0) protocols: the clocks are the display's (the CRU is not modelled), with
+//! and reset (v1.0) protocols: the clocks are the display's and the cores' (the CRU is not modelled), with
 //! any rate settable (each is a range with step 1) and remembered; resets are accepted.
 //!
 //! Shared memory: +0x04 channel status (bit 0: free, set again after every reply), +0x14
@@ -44,6 +44,11 @@ pub mod clk {
     pub const HCLK_VO1: u32 = 12;
     pub const HDPTX_REF: u32 = 13;
     pub const HDPTX_APB: u32 = 14;
+    /// the cores' clocks: the A55 cluster and the two A76 pairs (cpufreq through them on the
+    /// CM5 boards, as mainline's rk3588s.dtsi does with SCMI_CLK_CPUL/CPUB01/CPUB23)
+    pub const CPUL: u32 = 15;
+    pub const CPUB01: u32 = 16;
+    pub const CPUB23: u32 = 17;
 }
 
 /// The reset IDs in the DT (`scmi_reset N`).
@@ -56,7 +61,7 @@ pub mod rst {
     pub const HDPTX_LANE: u32 = 5;
 }
 
-const CLOCKS: [(&str, u64); 15] = [
+const CLOCKS: [(&str, u64); 18] = [
     ("scmi_aclk_vop", 750_000_000),
     ("scmi_hclk_vop", 200_000_000),
     ("scmi_dclk_vp0", 74_250_000),
@@ -72,6 +77,10 @@ const CLOCKS: [(&str, u64); 15] = [
     ("scmi_hclk_vo1", 200_000_000),
     ("scmi_hdptx_ref", 24_000_000),
     ("scmi_hdptx_apb", 100_000_000),
+    // the clusters at their top OPPs, as the firmware leaves them
+    ("scmi_cpul", 1_800_000_000),
+    ("scmi_cpub01", 2_400_000_000),
+    ("scmi_cpub23", 2_400_000_000),
 ];
 const RESETS: [&str; 6] = ["scmi_rst_hdmi_ref", "scmi_rst_hdmi_hdp", "scmi_rst_ptx_apb", "scmi_rst_ptx_ini", "scmi_rst_ptx_cmn", "scmi_rst_ptx_lan"];
 
@@ -152,8 +161,9 @@ impl Scmi {
                 None => (NOT_FOUND, Vec::new()),
             },
             (PROTO_CLOCK, 4) => match self.clocks.get(arg(0) as usize) {
-                // a range [1 kHz, 2 GHz] in steps of 1 Hz: Linux asks for exact rates
-                Some(_) => (SUCCESS, words(&[3 | 1 << 12, 1000, 0, 2_000_000_000, 0, 1, 0])),
+                // a range [1 kHz, 3 GHz] in steps of 1 Hz: Linux asks for exact rates (the big
+                // cores' top OPP is 2.4 GHz)
+                Some(_) => (SUCCESS, words(&[3 | 1 << 12, 1000, 0, 3_000_000_000, 0, 1, 0])),
                 None => (NOT_FOUND, Vec::new()),
             },
             (PROTO_CLOCK, 5) => match self.clocks.get_mut(arg(1) as usize) {
