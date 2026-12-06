@@ -204,8 +204,11 @@ impl Default for I2s {
 impl I2s {
     pub fn read(&self, off: u64) -> u32 {
         match off {
-            // TX enabled, master, 4 channels, 32-bit words, 16-deep FIFO, 32-bit APB
-            0x1f4 => (5 << 16) | (1 << 9) | (1 << 5) | (1 << 4) | (3 << 2) | 2,
+            // COMP_PARAM_1: TX enabled, master, 4 channels, 32-bit words (TX_WORDSIZE_0 = 4:
+            // this field counts 12, 16, 20, 24, 32 bits from 0, unlike TCR's WLEN), 16-deep
+            // FIFO, 32-bit APB. Linux's DesignWare driver offers S32_LE from it; with 5 it
+            // offered no format, and StarFive's 6.6 kernel failed with "No matching formats".
+            0x1f4 => (4 << 16) | (1 << 9) | (1 << 5) | (1 << 4) | (3 << 2) | 2,
             0x1f0 => 0,
             0x1f8 => 0x3130_302a,
             0x1fc => 0x4457_01a0,
@@ -455,6 +458,18 @@ emu_core::snap_struct!(AxiDmac { cfg, ch, last, transfers });
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// COMP_PARAM_1 as Linux's DesignWare I2S driver decodes it (`dw_configure_dai`): TX
+    /// enabled, and a word size whose format the Inno HDMI's audio DAI also takes (S16_LE
+    /// or S32_LE: index 1 or 4 of its table 12, 16, 20, 24, 32 bits).
+    #[test]
+    fn the_i2s_parameters_name_a_format_the_hdmi_takes() {
+        let comp1 = I2s::default().read(0x1f4);
+        assert_ne!(comp1 & 1 << 5, 0, "TX enabled");
+        let word = (comp1 >> 16) & 7;
+        assert!(word == 1 || word == 4, "TX_WORDSIZE_0 {word}");
+        assert_eq!((comp1 >> 9) & 3, 1, "TX channels: 2 pairs");
+    }
 
     #[test]
     fn i2s_frames_by_word_length() {
