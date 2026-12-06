@@ -365,6 +365,18 @@ fn radxa_cm5_device_tree_is_the_module_alone() {
     let eth=child(&cm5,"ethernet@fe1c0000").expect("the CM5's Ethernet");
     assert_eq!(eth.prop("phy-mode").unwrap(),b"rgmii-id\0");
     assert!(child(&cm5,"serial@feb50000").is_some());
+    // cpufreq as on the module: each core's cluster clock through SCMI and the cluster's shared
+    // OPP table (mainline's frequencies, 1.8 GHz A55s, 2.4 GHz A76 pairs)
+    let cpus=child(&cm5,"cpus").unwrap();
+    let cells=|n:&Node,p:&str|n.prop(p).unwrap().chunks(4).map(|c|u32::from_be_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+    let (c0,c4,c6)=(child(cpus,"cpu@0").unwrap(),child(cpus,"cpu@400").unwrap(),child(cpus,"cpu@600").unwrap());
+    assert_eq!(cells(c0,"clocks")[1],rk3588::scmi::clk::CPUL);
+    assert_eq!(cells(c4,"clocks")[1],rk3588::scmi::clk::CPUB01);
+    assert_eq!(cells(c6,"clocks")[1],rk3588::scmi::clk::CPUB23);
+    assert_ne!(cells(c4,"operating-points-v2"),cells(c6,"operating-points-v2"),"one policy per A76 pair");
+    let big=child(&cm5,"opp-table-cluster1").unwrap();
+    assert!(big.prop("opp-shared").is_some() && child(big,"opp-2400000000").is_some());
+    assert!(child(child(&cm5,"opp-table-cluster0").unwrap(),"opp-1800000000").is_some());
     // ethernet0, as mainline's CM5 tree has it (systemd's end0)
     assert_eq!(child(&cm5,"aliases").unwrap().prop("ethernet0").unwrap(),b"/ethernet@fe1c0000\0");
     // none of the Orange Pi 5's other board devices

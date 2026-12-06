@@ -99,7 +99,15 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         f.str("compatible",if k<4 {"arm,cortex-a55"} else {"arm,cortex-a76"});f.cells("reg",&[reg]);f.str("enable-method","psci");
         // relative capacities as in the mainline rk3588s.dtsi (energy-aware scheduling)
         f.cells("capacity-dmips-mhz",&[if k<4 {530} else {1024}]);
-        f.cells("clocks",&[if k<4 {6} else {7}]);f.cells("phandle",&[CPU_PHANDLE+k as u32]);f.end();
+        if opi5 {
+            f.cells("clocks",&[if k<4 {6} else {7}]);
+        } else {
+            // the CM5 boards: the cluster's SCMI clock and OPP table, so Linux's cpufreq-dt
+            // runs the cores (`scaling_governor` and the rest), as on a real module
+            let (clk,opp)=match k {0..=3=>(crate::scmi::clk::CPUL,PH_OPP[0]),4|5=>(crate::scmi::clk::CPUB01,PH_OPP[1]),_=>(crate::scmi::clk::CPUB23,PH_OPP[2])};
+            f.cells("clocks",&[PH_SCMI_CLK,clk]);f.cells("operating-points-v2",&[opp]);
+        }
+        f.cells("phandle",&[CPU_PHANDLE+k as u32]);f.end();
     }
     // Clusters as in the mainline rk3588s.dtsi: the A55s share one, the A76s are in pairs.
     // Linux reads the capacities above only through a cpu-map.
@@ -116,6 +124,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     for (name,hz,ph) in [("cpu-little-clock",1_800_000_000u32,6),("cpu-big-clock",2_400_000_000,7)] {
         f.begin(name);f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[hz]);f.cells("phandle",&[ph]);f.end();
     }
+    if !opi5 { opp_tables(&mut f); }
     f.begin("psci");f.strs("compatible",&["arm,psci-1.0","arm,psci-0.2"]);f.str("method","smc");f.end();
     f.begin("timer");f.str("compatible","arm,armv8-timer");f.empty("always-on");
     f.cells("interrupts",&[1,13,4,1,14,4,1,11,4,1,10,4]);f.end();
@@ -175,6 +184,23 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         sd_node(&mut f);
     }
     f.end();f.finish()
+}
+
+/// The clusters' OPP tables: the frequencies of mainline's rk3588-opp.dtsi (Linux 6.11+; the
+/// A55s up to 1.8 GHz, the A76 pairs up to 2.4 GHz as on the RK3588S2), without voltages (no
+/// regulators are modelled). Shared per cluster: one cpufreq policy each, as on the board.
+const PH_OPP:[u32;3]=[0x50,0x51,0x52];
+fn opp_tables(f:&mut Fdt) {
+    const LITTLE:&[u32]=&[408,600,816,1008,1200,1416,1608,1800];
+    const BIG:&[u32]=&[408,600,816,1008,1200,1416,1608,1800,2016,2208,2400];
+    for (c,mhz) in [LITTLE,BIG,BIG].into_iter().enumerate() {
+        f.begin(&format!("opp-table-cluster{c}"));f.str("compatible","operating-points-v2");f.empty("opp-shared");f.cells("phandle",&[PH_OPP[c]]);
+        for &m in mhz {
+            let hz=m as u64*1_000_000;
+            f.begin(&format!("opp-{hz}"));f.cells("opp-hz",&[(hz>>32) as u32,hz as u32]);f.cells("clock-latency-ns",&[40_000]);f.end();
+        }
+        f.end();
+    }
 }
 
 /// The SD host (`sdmmc`, DW MSHC) with a card in its slot: the Orange Pi 5's microSD, and the
