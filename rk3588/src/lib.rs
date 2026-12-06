@@ -32,6 +32,9 @@ pub mod es8388;
 pub mod audio;
 pub mod grf;
 pub mod gpio;
+/// I2C7 (the RK3588's i2c7, `rockchip,rk3588-i2c`) and its interrupt
+pub const I2C7: u64 = 0xfec9_0000;
+pub const I2C7_IRQ: usize = 32 + 324;
 pub mod asimov_mcb;
 pub mod spi;
 pub mod hdmi_qp;
@@ -71,6 +74,8 @@ pub struct Soc {
     pub usb: emu_core::usb::Devices,
     /// the headphone codec (ES8388 on I2C6, I2S1) and HDMI audio (I2S5), fed by the PL330s
     pub audio: audio::Audio,
+    /// I2C7: on the Asimov 1 motion control board, its LSM6DSV IMU (`asimov_mcb`); elsewhere empty
+    pub i2c7: i2c::Rk3xI2c,
     /// the GRFs (syscons): SYS, VOP, VO1, HDPTXPHY0, PMU
     pub grf: [grf::Grf; 5],
     /// the I/O controller's registers (pin multiplexing, pulls, drive strength): a syscon the
@@ -116,6 +121,7 @@ impl Soc {
         else if (pcie::MEM..pcie::MEM+pcie::MEM_SIZE).contains(&addr) { self.pcie.mem_read(addr&!3).unwrap_or(u32::MAX) }
         else if (MMC..MMC+0x4000).contains(&addr) { self.mmc.read((addr-MMC)&!3) }
         else if audio::Audio::contains(addr) { self.audio.read(addr&!3) }
+        else if (I2C7..I2C7+i2c::SIZE).contains(&addr) { self.i2c7.now_ns=self.now; self.i2c7.read(addr-I2C7) }
         else if let Some((k,off))=Self::grf_at(addr) { self.grf_read(k,off) }
         else if (hdmi_qp::BASE..hdmi_qp::BASE+hdmi_qp::SIZE).contains(&addr) { self.hdmi.read((addr-hdmi_qp::BASE)&!3) }
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) { self.vop2.read((addr-vop2::BASE)&!3) }
@@ -155,6 +161,7 @@ impl Soc {
         else if (pcie::MEM..pcie::MEM+pcie::MEM_SIZE).contains(&addr) {self.pcie.mem_write(addr&!3,v,&mut self.ram);}
         else if (MMC..MMC+0x4000).contains(&addr) {self.mmc.write((addr-MMC)&!3,v);}
         else if audio::Audio::contains(addr) {self.audio.write(addr&!3,v,&mut self.ram);}
+        else if (I2C7..I2C7+i2c::SIZE).contains(&addr) {self.i2c7.now_ns=self.now;self.i2c7.write(addr-I2C7,v);}
         else if let Some((k,off))=Self::grf_at(addr) {self.grf[k].write(off,v);}
         else if (hdmi_qp::BASE..hdmi_qp::BASE+hdmi_qp::SIZE).contains(&addr) {self.hdmi.write((addr-hdmi_qp::BASE)&!3,v);}
         else if (vop2::BASE..vop2::BASE+vop2::SIZE).contains(&addr) {self.vop2.write((addr-vop2::BASE)&!3,v,self.now);}
@@ -255,6 +262,7 @@ impl Soc {
         self.gic.set_line(UART_IRQ,self.uart.irq());
         self.gic.set_line(32+203,self.mmc.irq());
         for (irq,level) in self.audio.lines() { self.gic.set_line(irq,level); }
+        self.gic.set_line(I2C7_IRQ,self.i2c7.irq());
         self.gic.set_line(hdmi_qp::IRQ_MAIN,self.hdmi.irq());
         self.gic.set_line(vop2::IRQ,self.vop2.irq());
         // SPI devices' interrupt outputs into the GPIOs they drive (low while active)
@@ -364,7 +372,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;

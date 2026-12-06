@@ -33,6 +33,12 @@ impl SerialBoard for rk3588::Machine {
         self.soc.take_can_sent().into_iter().map(|(bus, t, f)| (rk3588::asimov_mcb::BUS_NAMES[bus], t, f)).collect()
     }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
+    fn imu_bus(&self) -> Option<&'static str> {
+        (self.board == rk3588::BoardModel::AsimovMcb).then_some("i2c7")
+    }
+    fn imu_sample(&mut self, t: u64, gyro: [f64; 3], accel: [f64; 3], temp: f64) {
+        self.soc.imu_sample(t, gyro, accel, temp);
+    }
     // the RK3588's banks by Rockchip name (GPIO4_A2)
     fn set_gpio(&mut self, pin: &str, level: Option<bool>) -> Result<(), String> {
         let (bank, n) = rk3588::gpio::parse_pin(pin).ok_or_else(|| format!("{pin}: not a pin (GPIO0_A0 to GPIO4_D7)"))?;

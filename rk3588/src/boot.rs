@@ -59,6 +59,8 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         // and the buses' (Linux names a device spiN.CS after its controller's alias)
         for (k,(base,_)) in crate::gpio::BANKS.iter().enumerate() {f.str(&format!("gpio{k}"),&format!("/pinctrl/gpio@{base:x}"));}
         for (name,(base,_)) in crate::spi::NAMES.iter().zip(crate::spi::CONTROLLERS) {f.str(name,&format!("/spi@{base:x}"));}
+        // and the IMU's bus number: /dev/i2c-7, as on the robot
+        if hw.board==BoardModel::AsimovMcb {f.str("i2c7",&format!("/i2c@{:x}",crate::I2C7));}
     }
     f.end();
     f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path","serial2:1500000n8");
@@ -142,7 +144,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
     f.begin("ethernet-phy@1"); f.cells("reg",&[1]); f.cells("phandle",&[3]); f.end(); f.end(); f.end();
     // The rest is the Orange Pi 5's: its USB-A port, M.2 slot, audio, HDMI and microSD. A CM5
     // carrier wires its own (the CM5's eMMC is not modelled).
-    if !opi5 { pin_nodes(&mut f); spi_nodes(&mut f,hw); f.end(); return f.finish(); }
+    if !opi5 { pin_nodes(&mut f); spi_nodes(&mut f,hw); if hw.board==BoardModel::AsimovMcb {i2c7_node(&mut f);} f.end(); return f.finish(); }
     // The USB 3.0 host (usb_host2_xhci): the board's USB-A port. Its DWC3 glue is left in
     // host mode by the firmware, so Linux sees a platform xHCI.
     f.begin("usb@fcd00000");f.str("compatible","generic-xhci");
@@ -190,6 +192,14 @@ fn pin_nodes(f:&mut Fdt) {
         f.empty("interrupt-controller");f.cells("#gpio-cells",&[2]);f.cells("#interrupt-cells",&[2]);f.cells("phandle",&[PH_GPIO[k]]);f.end();
     }
     f.end();
+}
+
+/// I2C7 as the motion control board's `mcb-io.dts` enables it: the controller alone, with no
+/// device node. The robot's software reads its LSM6DSV IMU through `/dev/i2c-7` (i2c-dev).
+fn i2c7_node(f:&mut Fdt) {
+    f.begin(&format!("i2c@{:x}",crate::I2C7));f.strs("compatible",&["rockchip,rk3588-i2c","rockchip,rk3399-i2c"]);reg(f,crate::I2C7,crate::i2c::SIZE);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["i2c","pclk"]);f.cells("interrupts",&[0,(crate::I2C7_IRQ-32) as u32,4]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);f.cells("clock-frequency",&[400_000]);f.end();
 }
 
 /// SPI0, SPI1 and SPI4, the controllers a CM5 carrier wires, with the devices the board put on

@@ -19,7 +19,7 @@ impl Default for CoreState {
 
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::save_ram(w, ram);
         uart.save(w);
         mmc.save(w);
@@ -32,6 +32,7 @@ impl Snap for Soc {
         pcie.save(w);
         usb.save(w);
         audio.save(w);
+        i2c7.save(w);
         grf.save(w);
         ioc.save(w);
         gpio.save(w);
@@ -46,7 +47,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, mmc, gpu, gmac, net, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::load_ram(r, ram)?;
         uart.load(r)?;
         mmc.load(r)?;
@@ -59,6 +60,7 @@ impl Snap for Soc {
         pcie.load(r)?;
         usb.load(r)?;
         audio.load(r)?;
+        i2c7.load(r)?;
         grf.load(r)?;
         ioc.load(r)?;
         gpio.load(r)?;
