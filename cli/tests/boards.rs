@@ -154,7 +154,7 @@ fn pi5_checks_the_rp1s_network_options_before_opening_images() {
     // the RP1's Ethernet: --net as on the other boards, --hostfwd only with nat
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "bogus"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("nat, local or none") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+    assert!(stderr.contains("nat, local, none or lockstep") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--net", "local", "--hostfwd", "tcp::2222-:22"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("--hostfwd needs --net nat"));
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--hostfwd", "udp::2222-:22"]);
@@ -165,4 +165,15 @@ fn pi5_checks_the_rp1s_network_options_before_opening_images() {
     // the options pass and the kernel is opened
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--net", "none"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("sbc-board-test-kernel"));
+}
+
+#[test]
+fn net_lockstep_needs_a_lockstep_kernel() {
+    // the port goes to a lock-step kernel's wire (docs/lockstep.md): without one it is refused
+    for board in ["pi5", "asimov-head", "radxa-cm5", "asimov-mcb"] {
+        let output = run(&["run", "--board", board, "--kernel", "/dev/null", "--net", "lockstep"]);
+        assert_eq!(output.status.code(), Some(1), "{board}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
+    }
 }
