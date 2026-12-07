@@ -137,9 +137,12 @@ const TRANSFER_CMD_BYTES: usize = 192;
 /// render: guest-controlled sizes must not exhaust host memory or time.
 const MAX_DRAW_VERTICES: u64 = 1 << 22;
 const MAX_RENDER_SIZE: u32 = 8192;
-/// The most primitives a scene collects before its fragment job (geometry kicked again and
-/// again with no render drops it with a GPU fault).
-const MAX_SCENE_PRIMITIVES: usize = 1 << 20;
+/// The most primitives a scene collects before its fragment job, checked after every draw:
+/// a primitive with its vertex outputs takes about 1 KiB, so this bounds a scene's memory
+/// (geometry kicked again and again with no render, or one huge draw) to about 256 MiB.
+/// Past it the scene is dropped with a GPU fault; this, not `MAX_DRAW_VERTICES`, is the
+/// tighter limit on one draw.
+const MAX_SCENE_PRIMITIVES: usize = 1 << 18;
 
 fn f(v: u32) -> f32 {
     f32::from_bits(v)
@@ -310,6 +313,8 @@ impl Gfx {
         let mut pc = stream;
         let mut ret = Vec::new();
         let mut prims = Vec::new();
+        // what the scene already holds from earlier geometry jobs of this render
+        let have = self.scenes.get(&hwrt).map_or(0, |s| s.prims.len());
         for _ in 0..100_000 {
             let w0 = job.read(pc)?;
             match w0 >> 29 {
@@ -411,6 +416,11 @@ impl Gfx {
                         let verts = shade_vertices(&mut job, &vdm, &mut shareds, &idx, n)?;
                         job.stats.vertices += verts.len() as u64;
                         assemble(&verts, topology, &ppp, snap, &mut prims, &mut job.stats, trace)?;
+                        if have + prims.len() > MAX_SCENE_PRIMITIVES {
+                            // geometry that no fragment job renders: drop it rather than keep growing
+                            self.scenes.remove(&hwrt);
+                            return Err(format!("scene of HWRT {hwrt:#x} exceeds {MAX_SCENE_PRIMITIVES} primitives"));
+                        }
                     }
                     self.draws = self.draws.wrapping_add(1);
                 }
@@ -431,13 +441,7 @@ impl Gfx {
         if trace {
             eprintln!("[gpu geom] hwrt {hwrt:#x}: {} primitives, {:?}", prims.len(), job.stats);
         }
-        let scene = self.scenes.entry(hwrt).or_default();
-        if scene.prims.len() + prims.len() > MAX_SCENE_PRIMITIVES {
-            // geometry that no fragment job renders: drop it rather than keep growing
-            self.scenes.remove(&hwrt);
-            return Err(format!("scene of HWRT {hwrt:#x} exceeds {MAX_SCENE_PRIMITIVES} primitives"));
-        }
-        scene.prims.extend(prims);
+        self.scenes.entry(hwrt).or_default().prims.extend(prims);
         Ok(())
     }
 }
