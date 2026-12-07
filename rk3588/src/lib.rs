@@ -762,6 +762,20 @@ impl Machine {
 mod tests {
     use super::*;
 
+    /// The counter's arithmetic without 128-bit division gives what the 128-bit one did, edges
+    /// and saturation included.
+    #[test]
+    fn counter_arithmetic_matches_the_128_bit_division() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut values = vec![0, 1, 2, 3, 124, 125, 126, u64::MAX, u64::MAX - 1, u64::MAX / 125 * 3, u64::MAX / 3 * 3, u64::MAX / 125 * 3 + 2];
+        for _ in 0..100_000 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; values.push(x >> (x % 64)); }
+        for v in values {
+            let ns = ((v as u128 * 1_000_000_000).div_ceil(CNTFRQ as u128)).min(u64::MAX as u128) as u64;
+            assert_eq!(Machine::ns_of_count(v), ns, "ns_of_count({v})");
+            assert_eq!(arm_a64::sysreg::count_at(v, CNTFRQ), (v as u128 * CNTFRQ as u128 / 1_000_000_000) as u64, "count_at({v})");
+        }
+    }
+
     /// The two cores' counter slots, then the count of reads behind the other core's
     /// (`arm_a64::sysreg::COUNTER_TEST_LOOP`)
     const SLOTS: u64 = 0x20000;
