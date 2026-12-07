@@ -11,10 +11,16 @@ const RI: u32 = 1 << 6;
 const NIS: u32 = 1 << 15;
 const FBE: u32 = 1 << 12;
 const AIS: u32 = 1 << 14;
+const DMA_BASE: u64 = 0x1100;
+const DMA_WORDS: usize = 32;
 
 #[derive(Default)]
 pub struct Gmac {
     regs: BTreeMap<u64, u32>,
+    /// `regs` at the DMA channel's 0x1100..0x1180 (control, descriptor lists, status, interrupt
+    /// enables), which the machine reads after every device access: a copy kept in step by
+    /// `set_raw`. Not saved: rebuilt on restore.
+    dma: [u32; DMA_WORDS],
     pub phy: Yt8531,
     tx_index: u32,
     rx_index: u32,
@@ -34,13 +40,13 @@ impl Gmac {
             }
             0x110 => 0x42, // GMAC 4.20
             0x1008 => u32::from(self.irq()), // channel interrupt summary
-            _ => *self.regs.get(&off).unwrap_or(&0),
+            _ => self.read_raw(off),
         }
     }
     pub fn write(&mut self, off: u64, mut value: u32) {
         match off {
             0x1000 if value & 1 != 0 => { // DMA software reset, PHY is external
-                self.regs.clear(); self.tx_index = 0; self.rx_index = 0; self.tx_partial.clear(); self.tx_dropping=false; self.tx_active=false; self.rx_queue.clear(); self.tx_out.clear();
+                self.regs.clear(); self.dma = [0; DMA_WORDS]; self.tx_index = 0; self.rx_index = 0; self.tx_partial.clear(); self.tx_dropping=false; self.tx_active=false; self.rx_queue.clear(); self.tx_out.clear();
                 value &= !1;
             }
             0x200 if value & 1 != 0 => {
@@ -48,7 +54,7 @@ impl Gmac {
                 let reg = ((value >> 16) & 31) as u8;
                 match (value >> 2) & 3 {
                     1 => self.phy.write(addr, reg, self.read(0x204) as u16),
-                    3 => { let data = self.phy.read(addr, reg); self.regs.insert(0x204, data as u32); }
+                    3 => { let data = self.phy.read(addr, reg); self.set_raw(0x204, data as u32); }
                     _ => {}
                 }
                 value &= !1;
@@ -59,7 +65,7 @@ impl Gmac {
             0x111c => self.rx_index = 0,
             _ => {}
         }
-        self.regs.insert(off, value);
+        self.set_raw(off, value);
     }
     pub fn irq(&self) -> bool {
         let status = self.read_raw(0x1160);
@@ -67,8 +73,21 @@ impl Gmac {
         (enabled & NIS != 0 && status & enabled & (TI | RI) != 0) ||
         (enabled & AIS != 0 && status & enabled & FBE != 0)
     }
-    fn read_raw(&self, off: u64) -> u32 { *self.regs.get(&off).unwrap_or(&0) }
-    fn signal(&mut self, flag: u32) { let v = self.read_raw(0x1160) | flag; self.regs.insert(0x1160, v); }
+    fn dma_word(off: u64) -> Option<usize> {
+        let i = off.wrapping_sub(DMA_BASE);
+        (i < DMA_WORDS as u64 * 4 && i % 4 == 0).then_some((i / 4) as usize)
+    }
+    fn read_raw(&self, off: u64) -> u32 {
+        match Self::dma_word(off) { Some(i) => self.dma[i], None => *self.regs.get(&off).unwrap_or(&0) }
+    }
+    fn set_raw(&mut self, off: u64, v: u32) {
+        if let Some(i) = Self::dma_word(off) { self.dma[i] = v; }
+        self.regs.insert(off, v);
+    }
+    fn rebuild_dma(&mut self) {
+        self.dma = std::array::from_fn(|i| *self.regs.get(&(DMA_BASE + 4 * i as u64)).unwrap_or(&0));
+    }
+    fn signal(&mut self, flag: u32) { let v = self.read_raw(0x1160) | flag; self.set_raw(0x1160, v); }
     fn descriptor_addr(&self, base: u64, index: u32) -> Option<usize> {
         let lo = self.read_raw(base) as u64;
         let hi = self.read_raw(base - 4) as u64;
@@ -83,7 +102,7 @@ impl Gmac {
         slice.copy_from_slice(&value.to_le_bytes()); true
     }
     pub fn receiving(&self)->bool {self.read_raw(0x1108)&1!=0}
-    fn bus_error(&mut self) {self.signal(FBE); self.regs.insert(0x1104,self.read_raw(0x1104)&!1);self.regs.insert(0x1108,self.read_raw(0x1108)&!1);self.rx_queue.clear();}
+    fn bus_error(&mut self) {self.signal(FBE); self.set_raw(0x1104,self.read_raw(0x1104)&!1);self.set_raw(0x1108,self.read_raw(0x1108)&!1);self.rx_queue.clear();}
     /// Service owned TX descriptors and queued received frames.
     pub fn service(&mut self, ram: &mut [u8]) {
         if self.read_raw(0x1104) & 1 != 0 {
@@ -135,7 +154,7 @@ impl Gmac {
     }
 }
 
-emu_core::snap_struct!(Gmac { regs, phy, tx_index, rx_index, tx_partial, tx_dropping, tx_active, tx_out, rx_queue });
+emu_core::snap_struct!(Gmac { regs, phy, tx_index, rx_index, tx_partial, tx_dropping, tx_active, tx_out, rx_queue } skip { dma } after |g| { g.rebuild_dma(); Ok(()) });
 
 #[cfg(test)]
 mod tests {
@@ -189,6 +208,37 @@ mod tests {
         }
         g.write(0x1114,64);g.write(0x112c,5);g.write(0x1104,1);g.service(&mut ram);
         assert!(g.tx_out.is_empty());for i in 0..6 {assert_eq!(Gmac::word(&ram,76+i*16).unwrap()&OWN,0);}
+    }
+    /// The DMA registers' copy (`dma`) is what `regs` holds, through writes, signals, a bus
+    /// error, a software reset and a restore (it is not in the snapshot).
+    #[test]
+    fn the_dma_register_copy_follows_the_registers_and_a_restore() {
+        use emu_core::snap::{Snap, R, W};
+        fn same(g: &Gmac, what: &str) {
+            for i in 0..DMA_WORDS { let off = DMA_BASE + 4 * i as u64; assert_eq!(g.dma[i], *g.regs.get(&off).unwrap_or(&0), "{what}: {off:#x}"); }
+        }
+        let mut g = Gmac::default(); let mut ram = vec![0u8; 1024];
+        same(&g, "new");
+        g.write(0x1134, NIS | TI | RI); g.write(0x1108, (128 << 1) | 1); g.write(0x111c, 96);
+        put(&mut ram, 64, 512); put(&mut ram, 72, 4); put(&mut ram, 76, OWN | FIRST | LAST);
+        g.write(0x1114, 64); g.write(0x1104, 1);
+        g.service(&mut ram);
+        same(&g, "after a transmit");
+        assert!(g.irq() && g.receiving());
+        let mut w = W::default(); g.save(&mut w);
+        let mut back = Gmac::default();
+        back.load(&mut R::new(&w.0)).unwrap();
+        same(&back, "restored");
+        assert!(back.irq() && back.receiving(), "the restored MAC's interrupt and receiver");
+        let mut again = W::default(); back.save(&mut again);
+        assert_eq!(again.0, w.0, "the same snapshot");
+        put(&mut ram, 76, OWN | FIRST | LAST); put(&mut ram, 64, u32::MAX);
+        g.service(&mut ram);
+        same(&g, "after a bus error");
+        assert!(!g.receiving());
+        g.write(0x1000, 1);
+        same(&g, "after a software reset");
+        assert!(!g.irq());
     }
 
 }
