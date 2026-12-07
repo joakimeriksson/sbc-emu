@@ -137,6 +137,9 @@ const TRANSFER_CMD_BYTES: usize = 192;
 /// render: guest-controlled sizes must not exhaust host memory or time.
 const MAX_DRAW_VERTICES: u64 = 1 << 22;
 const MAX_RENDER_SIZE: u32 = 8192;
+/// The most primitives a scene collects before its fragment job (geometry kicked again and
+/// again with no render drops it with a GPU fault).
+const MAX_SCENE_PRIMITIVES: usize = 1 << 20;
 
 fn f(v: u32) -> f32 {
     f32::from_bits(v)
@@ -428,7 +431,13 @@ impl Gfx {
         if trace {
             eprintln!("[gpu geom] hwrt {hwrt:#x}: {} primitives, {:?}", prims.len(), job.stats);
         }
-        self.scenes.entry(hwrt).or_default().prims.extend(prims);
+        let scene = self.scenes.entry(hwrt).or_default();
+        if scene.prims.len() + prims.len() > MAX_SCENE_PRIMITIVES {
+            // geometry that no fragment job renders: drop it rather than keep growing
+            self.scenes.remove(&hwrt);
+            return Err(format!("scene of HWRT {hwrt:#x} exceeds {MAX_SCENE_PRIMITIVES} primitives"));
+        }
+        scene.prims.extend(prims);
         Ok(())
     }
 }
@@ -1052,10 +1061,10 @@ fn tsp(douti: u64, prim: &Prim, origin: (u32, u32), coeffs: &mut [u32]) -> Resul
 impl Gfx {
     /// A fragment job: render the scene of its HWRT data.
     pub(crate) fn frag(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
-        check_len(cmd, FRAG_CMD_BYTES, "fragment")?;
-        let hwrt = word(cmd, 1);
         // the scene goes with the job, rendered or not
+        let hwrt = word(cmd, 1);
         let scene = self.scenes.remove(&hwrt).unwrap_or_default();
+        check_len(cmd, FRAG_CMD_BYTES, "fragment")?;
         let (w, h) = render_size(screen)?;
         let r = |off: usize| word(cmd, (16 + off) / 4);
         let r64 = |off: usize| u64_at(cmd, 16 + off);
@@ -1115,10 +1124,10 @@ impl Gfx {
     /// Depth / stencil loads and stores are not located in this layout: the depth buffer
     /// is the background depth in every tile. Depth bias is not implemented.
     pub(crate) fn frag_ddk(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
-        check_len(cmd, ddk::FRAG_CMD_BYTES, "fragment")?;
-        let hwrt = word(cmd, 1);
         // the scene goes with the job, rendered or not
+        let hwrt = word(cmd, 1);
         let scene = self.scenes.remove(&hwrt).unwrap_or_default();
+        check_len(cmd, ddk::FRAG_CMD_BYTES, "fragment")?;
         let render = ddk::frag_render(cmd, render_size(screen)?)?;
         self.render_scene(mem, hwrt, &scene, &render, trace)
     }
@@ -1593,6 +1602,10 @@ mod tests {
         g.scenes.insert(hwrt, Scene::default());
         let cmd = words(120, &[(1, &[hwrt]), ((16 + 44) / 4, &[1])]);
         assert!(g.frag(&mut mem, &cmd, 0x003f_003f, false).is_err());
+        assert!(g.scenes.is_empty());
+        // and a command too short for its structure
+        g.scenes.insert(hwrt, Scene::default());
+        assert!(g.frag_ddk(&mut mem, &[0, hwrt], 0x003f_003f, false).is_err());
         assert!(g.scenes.is_empty());
     }
 
