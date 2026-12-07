@@ -137,11 +137,11 @@ const TRANSFER_CMD_BYTES: usize = 192;
 /// render: guest-controlled sizes must not exhaust host memory or time.
 const MAX_DRAW_VERTICES: u64 = 1 << 22;
 const MAX_RENDER_SIZE: u32 = 8192;
-/// The most primitives a scene collects before its fragment job, checked after every draw:
-/// a primitive with its vertex outputs takes about 1 KiB, so this bounds a scene's memory
-/// (geometry kicked again and again with no render, or one huge draw) to about 256 MiB.
-/// Past it the scene is dropped with a GPU fault; this, not `MAX_DRAW_VERTICES`, is the
-/// tighter limit on one draw.
+/// The most primitives a scene collects before its fragment job, checked after every draw
+/// (each instance of one): a primitive with its vertex outputs takes about 1 KiB, so this
+/// keeps geometry kicked again and again with no render to about 256 MiB. Past it the scene
+/// is dropped with a GPU fault. One draw is limited by `MAX_DRAW_VERTICES` only: before the
+/// check, a single huge draw can still build several million primitives (as before).
 const MAX_SCENE_PRIMITIVES: usize = 1 << 18;
 
 fn f(v: u32) -> f32 {
