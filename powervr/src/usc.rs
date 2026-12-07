@@ -1525,6 +1525,10 @@ impl Machine<'_> {
     fn exec_main(&mut self, g: &Group, inst: &mut Instance, lane: usize, k: u16, stats: &mut Stats, quad: &QuadValues) -> Result<(), String> {
         let mut s = self.srcs(g, inst, lane, k)?;
         if let Some(MainOp::F16Sop { enc }) = g.p0 {
+            // only groups of an F16SOP alone were seen; one with other ops is not modelled
+            if g.p1.is_some() || g.pck.is_some() || g.tst.is_some() || g.mov.is_some() || g.backend.is_some() {
+                return Err("f16sop grouped with other ops not implemented".into());
+            }
             let w = f16sop(&enc, &s)?;
             for (i, d) in g.dst.iter().enumerate() {
                 if let Some(d) = d {

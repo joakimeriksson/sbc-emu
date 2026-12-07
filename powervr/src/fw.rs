@@ -260,7 +260,8 @@ pub struct Firmware {
     /// compute invocations run, and GPU programs abandoned on an unimplemented instruction
     pub invocations: u64,
     pub gpu_faults: u64,
-    /// DDK 1.19 compute jobs and read-modify-write updates skipped (not modelled)
+    /// DDK 1.19 commands skipped (not modelled): compute jobs, read-modify-write updates and
+    /// task commands other than geometry, fragment, partial render and TQ_3D
     pub unrun_jobs: u64,
     /// the 3D pipeline: scenes between their geometry and fragment jobs
     pub gfx: crate::gfx::Gfx,
@@ -531,8 +532,9 @@ impl Firmware {
     /// RGXFWIF_KCCB_CMD_KICK_DATA, at `kick`): run them in order.
     ///
     /// Under DDK 1.19 the geometry, fragment and transfer jobs run from their own layouts
-    /// (`gfx::ddk`); its compute jobs and read-modify-write updates are not modelled: they
-    /// are counted in `unrun_jobs` and skipped.
+    /// (`gfx::ddk`); its compute jobs, read-modify-write updates and other task commands
+    /// (2D and TDM transfers, null and timestamp commands, ...) are not modelled: they are
+    /// counted in `unrun_jobs` and skipped.
     ///
     /// The walk is bounded (`MAX_RING_STEPS`); a command whose size is not a multiple of 4,
     /// larger than `MAX_CCB_CMD_SIZE` or larger than the ring, or one that would not move
@@ -586,11 +588,11 @@ impl Firmware {
                         self.wr(ram, addr, value);
                     }
                 }
-                // DDK 1.19's compute jobs and read-modify-write updates (its TDM transfers'):
-                // not modelled
+                // DDK 1.19's compute jobs, read-modify-write updates (its TDM transfers') and
+                // other task commands: not modelled
                 _ if self.ddk && (ty == CCB_CMD_CDM || ty == DDK_CCB_CMD_RMW_UPDATE || ty == DDK_CCB_CMD_UNFENCED_RMW_UPDATE || (ty & CCB_TYPE_TASK != 0 && !matches!(ty, CCB_CMD_GEOM | CCB_CMD_FRAG | CCB_CMD_FRAG_PR | CCB_CMD_TQ_3D))) => {
                     if self.unrun_jobs == 0 {
-                        eprintln!("[gpu fw] DDK 1.19 command {ty:#x}: not run (its compute jobs and RMW updates are not modelled)");
+                        eprintln!("[gpu fw] DDK 1.19 command {ty:#x}: not run (its compute jobs, RMW updates and task commands other than geometry, fragment and TQ_3D are not modelled)");
                     }
                     self.unrun_jobs = self.unrun_jobs.wrapping_add(1);
                 }
@@ -672,7 +674,7 @@ impl Firmware {
         dump_words(&format!("ctx {ctx:#x}"), &w);
         let mut vm = crate::vm::Vm::new(pc);
         let dump_va = |vm: &mut crate::vm::Vm, ram: &FlatRam, label: &str, va: u64, n: u64| {
-            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, va + 4 * i).unwrap_or(0xdead_beef)).collect();
+            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, va.wrapping_add(4 * i)).unwrap_or(0xdead_beef)).collect();
             dump_words(&format!("{label} va {va:#x}"), &w);
         };
         if let Ok(v) = std::env::var("SBC_GPU_DUMP") {
@@ -681,14 +683,16 @@ impl Firmware {
                 if let (Some(a), Some(n)) = (it.next(), it.next()) {
                     let (pds, usc) = (n.ends_with('p'), n.ends_with('u'));
                     if let (Ok(a), Ok(n)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), n.trim_end_matches(['p', 'u']).parse::<u64>()) {
+                        // a dump is debugging output: at most 64 KiB of it per item
+                        let n = n.min(16384);
                         if usc {
-                            let b: Vec<u8> = (0..n).flat_map(|i| vm.read32(ram, a + 4 * i).unwrap_or(0).to_le_bytes()).collect();
+                            let b: Vec<u8> = (0..n).flat_map(|i| vm.read32(ram, a.wrapping_add(4 * i)).unwrap_or(0).to_le_bytes()).collect();
                             eprintln!("[gpu dump] usc {a:#x}:");
                             for l in crate::usc::disassemble(&b).lines() {
                                 eprintln!("[gpu dump]   {l}");
                             }
                         } else if pds {
-                            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, a + 4 * i).unwrap_or(0)).collect();
+                            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, a.wrapping_add(4 * i)).unwrap_or(0)).collect();
                             eprintln!("[gpu dump] pds {a:#x}:");
                             for l in crate::pds::disassemble(&w).lines() {
                                 eprintln!("[gpu dump]   {l}");

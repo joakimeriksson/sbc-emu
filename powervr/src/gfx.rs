@@ -1054,7 +1054,9 @@ impl Gfx {
     pub(crate) fn frag(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
         check_len(cmd, FRAG_CMD_BYTES, "fragment")?;
         let hwrt = word(cmd, 1);
-        let (w, h) = self.render_size(hwrt, screen)?;
+        // the scene goes with the job, rendered or not
+        let scene = self.scenes.remove(&hwrt).unwrap_or_default();
+        let (w, h) = render_size(screen)?;
         let r = |off: usize| word(cmd, (16 + off) / 4);
         let r64 = |off: usize| u64_at(cmd, 16 + off);
         let out_ctrl = r(0);
@@ -1100,7 +1102,7 @@ impl Gfx {
             depth_scale,
             scissor_base: Some(r64(96) & 0xff_ffff_fffc),
         };
-        self.render_scene(mem, hwrt, &render, trace)
+        self.render_scene(mem, hwrt, &scene, &render, trace)
     }
 
     /// A DDK 1.19 fragment job (RGXFWIF_CMD3D, 320 bytes): CMDTA3D_SHARED, then the 3D
@@ -1115,14 +1117,14 @@ impl Gfx {
     pub(crate) fn frag_ddk(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
         check_len(cmd, ddk::FRAG_CMD_BYTES, "fragment")?;
         let hwrt = word(cmd, 1);
-        let size = self.render_size(hwrt, screen)?;
-        let render = ddk::frag_render(cmd, size)?;
-        self.render_scene(mem, hwrt, &render, trace)
+        // the scene goes with the job, rendered or not
+        let scene = self.scenes.remove(&hwrt).unwrap_or_default();
+        let render = ddk::frag_render(cmd, render_size(screen)?)?;
+        self.render_scene(mem, hwrt, &scene, &render, trace)
     }
 
-    /// Render the scene of `hwrt` (and drop it).
-    fn render_scene(&mut self, mem: &mut GpuMem, hwrt: u32, render: &Render, trace: bool) -> Result<(), String> {
-        let scene = self.scenes.remove(&hwrt).unwrap_or_default();
+    /// Render `scene`, the one taken from `hwrt`.
+    fn render_scene(&mut self, mem: &mut GpuMem, hwrt: u32, scene: &Scene, render: &Render, trace: bool) -> Result<(), String> {
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
         let tiles = render.run(&mut job, &scene.prims)?;
         self.tiles = self.tiles.wrapping_add(tiles);
@@ -1196,17 +1198,13 @@ impl Gfx {
     }
 }
 
-impl Gfx {
-    /// The render size from a screen-pixel-max word (x in 14:0, y in 30:16, both size - 1).
-    /// A render too large to run drops its scene.
-    fn render_size(&mut self, hwrt: u32, screen: u32) -> Result<(u32, u32), String> {
-        let (w, h) = ((screen & 0x7fff) + 1, ((screen >> 16) & 0x7fff) + 1);
-        if w > MAX_RENDER_SIZE || h > MAX_RENDER_SIZE {
-            self.scenes.remove(&hwrt);
-            return Err(format!("render of {w}x{h} exceeds {MAX_RENDER_SIZE}x{MAX_RENDER_SIZE}"));
-        }
-        Ok((w, h))
+/// The render size from a screen-pixel-max word (x in 14:0, y in 30:16, both size - 1).
+fn render_size(screen: u32) -> Result<(u32, u32), String> {
+    let (w, h) = ((screen & 0x7fff) + 1, ((screen >> 16) & 0x7fff) + 1);
+    if w > MAX_RENDER_SIZE || h > MAX_RENDER_SIZE {
+        return Err(format!("render of {w}x{h} exceeds {MAX_RENDER_SIZE}x{MAX_RENDER_SIZE}"));
     }
+    Ok((w, h))
 }
 
 /// The background object's programs from the three PDS_BGND words: (kick data,
@@ -1577,6 +1575,25 @@ mod tests {
         let mut vm = crate::vm::Vm::new(0);
         let mut mem = GpuMem { ram: &mut ram, vm: &mut vm };
         assert!(gfx.frag_ddk(&mut mem, &[0; 40], 0x003f_003f, false).is_err());
+    }
+
+    #[test]
+    fn a_fragment_job_that_faults_drops_its_scene() {
+        let mut ram = emu_core::FlatRam::new(0, 0x1000);
+        let mut vm = crate::vm::Vm::new(0);
+        let mut mem = GpuMem { ram: &mut ram, vm: &mut vm };
+        let mut g = Gfx::default();
+        // a multisampled render (ISP AA, not implemented) under both drivers
+        let hwrt = 0xc002_b600;
+        g.scenes.insert(hwrt, Scene::default());
+        let mut cmd = ddk_clear_cmd(0x100);
+        cmd[(ddk::FRAG_REGS + ddk::FRAG_ISP_AA) / 4] = 1;
+        assert!(g.frag_ddk(&mut mem, &cmd, 0x003f_003f, false).is_err());
+        assert!(g.scenes.is_empty());
+        g.scenes.insert(hwrt, Scene::default());
+        let cmd = words(120, &[(1, &[hwrt]), ((16 + 44) / 4, &[1])]);
+        assert!(g.frag(&mut mem, &cmd, 0x003f_003f, false).is_err());
+        assert!(g.scenes.is_empty());
     }
 
     #[test]
