@@ -215,7 +215,14 @@ pub enum MainOp {
     Tst { op: u8, ty: u8, elem: u8, pwen: bool, p2end: bool },
     /// phase 2: w0 = ftt ? movw0 : is4; w1 = ftt ? movw1 : is5
     Movc { movw0: u8, movw1: u8, maskw0: u8, aw: bool, p2end: bool },
+    /// F16SOP, the sum-of-products unit (`sngl` op 4 with its extension): its whole
+    /// encoding, 14 bytes. Mesa's ISA description leaves it undocumented; Imagination's
+    /// compiler uses it to convert and pack colours (`F16SOP_CONFIGS`).
+    F16Sop { enc: [u8; F16SOP_BYTES] },
 }
+
+/// The length of an F16SOP op's encoding.
+pub const F16SOP_BYTES: usize = 14;
 
 /// Where a backend op's burst length comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +461,10 @@ fn decode_main(r: &Rd, phase: Phase) -> Result<(MainOp, usize), DecodeError> {
         }
         4 => {
             let sop = b0 & 0xf;
+            if sop == 4 && ext {
+                let enc: [u8; F16SOP_BYTES] = std::array::from_fn(|i| r.at(i));
+                return Ok((MainOp::F16Sop { enc }, F16SOP_BYTES));
+            }
             if sop == 12 {
                 if !ext {
                     return err("pck/upck without its extension byte");
@@ -658,6 +669,31 @@ fn decode_ctrl(r: &Rd, ctrlop: u8) -> Result<(Ctrl, usize), DecodeError> {
     })
 }
 
+/// Disassemble a program from its first group to its end (or the end of `code`, or the first
+/// group that does not decode), one group per line.
+pub fn disassemble(code: &[u8]) -> String {
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos < code.len() {
+        match Group::decode(&code[pos..]) {
+            Ok(g) => {
+                let raw: Vec<String> = code[pos..(pos + g.hdr.len as usize).min(code.len())].iter().map(|b| format!("{b:02x}")).collect();
+                out.push_str(&format!("{pos:#05x}: {g}    [{}]\n", raw.join(" ")));
+                let end = g.hdr.end || (g.hdr.alu == Alu::Control && g.hdr.miscctl && g.ctrl == Some(Ctrl::Nop));
+                pos += g.hdr.len as usize;
+                if end {
+                    break;
+                }
+            }
+            Err(e) => {
+                out.push_str(&format!("{pos:#05x}: ({})\n", e.0));
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The bytes of the group at `va`, if readable.
 fn fetch(mem: &mut dyn Memory, va: u64) -> Option<Vec<u8>> {
     let byte = |mem: &mut dyn Memory, a: u64| mem.read32(a & !3).map(|w| (w >> (8 * (a & 3))) as u8);
@@ -833,7 +869,8 @@ impl Group {
             let (up, _, n) = decode_srcs(&r);
             g.src[3..].copy_from_slice(&up);
             r.pos += n;
-            if alu == Alu::Main {
+            // an F16SOP group has no internal source selectors: its op routes its results
+            if alu == Alu::Main && !matches!(g.p0, Some(MainOp::F16Sop { .. })) {
                 let b = r.at(0);
                 g.iss = [0, b & 1, (b >> 1) & 1, (b >> 2) & 3, (b >> 4) & 3, b >> 6];
                 r.pos += 1;
@@ -875,6 +912,10 @@ impl fmt::Display for MainOp {
                 write!(f, "fmad{} ft0, {}, {}, {}", sat(s), fmods(s0, "s0"), fmods(s1, "s1"), fmods(s2, "s2"))
             }
             MainOp::Sngl { op, s0 } => write!(f, "{} {}", format!("{op:?}").to_lowercase(), fmods(s0, "src")),
+            MainOp::F16Sop { enc } => {
+                let name = F16SOP_CONFIGS.iter().find(|c| c.0 == enc).map_or("?", |c| c.1);
+                write!(f, "f16sop.{name} [{}]", enc.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "))
+            }
             MainOp::Upck { elem, scale_rtz, fmt } => write!(f, "upck.{} ft0, s0.e{elem}{}", pck_name(fmt), if scale_rtz { ".scale" } else { "" }),
             MainOp::Pck { prog, rtz, scale, fmt } => write!(
                 f,
@@ -1106,6 +1147,9 @@ pub struct Instance {
     pub pos: [f32; 4],
     /// the instance sent visibility feedback (`alphaf`): the pixel passes
     pub feedback: bool,
+    /// the internal registers `intl0..7` (special registers 36..43): per-instance
+    /// temporaries Imagination's compiler uses (Mesa's does not)
+    pub intl: [u32; 8],
 }
 
 impl Instance {
@@ -1119,6 +1163,7 @@ impl Instance {
             vout: Vec::new(),
             pos: [0.0; 4],
             feedback: false,
+            intl: [0; 8],
         }
     }
 }
@@ -1251,6 +1296,11 @@ const SR_Y_S: u16 = 101;
 const SR_TILE_X_P: u16 = 114;
 const SR_TILE_Y_P: u16 = 116;
 
+/// The internal register (`intl0..7`) a special register number names, if any.
+fn intl(idx: u16) -> Option<usize> {
+    (36..=43).contains(&idx).then(|| idx as usize - 36)
+}
+
 /// The pixel output register a special register number names, if any.
 fn pixout(idx: u16) -> Option<usize> {
     match idx {
@@ -1297,6 +1347,8 @@ impl Machine<'_> {
                     Some(c)
                 } else if let Some(o) = pixout(r.idx) {
                     Some(inst.out[o])
+                } else if let Some(i) = intl(r.idx) {
+                    Some(inst.intl[i])
                 } else {
                     // pixel positions are pixel centres: one sample per pixel
                     Some(match r.idx {
@@ -1322,9 +1374,10 @@ impl Machine<'_> {
     fn set_reg(&mut self, inst: &mut Instance, r: RegRef, v: u32) -> Result<(), String> {
         let i = r.idx as usize;
         let slot = match r.bank {
-            Bank::Special => match pixout(r.idx) {
-                Some(o) => Some(&mut inst.out[o]),
-                None => return Err(format!("write to special register sr{}", r.idx)),
+            Bank::Special => match (pixout(r.idx), intl(r.idx)) {
+                (Some(o), _) => Some(&mut inst.out[o]),
+                (_, Some(i)) => Some(&mut inst.intl[i]),
+                _ => return Err(format!("write to special register sr{}", r.idx)),
             },
             Bank::Temp => inst.temps.get_mut(i),
             Bank::Vtxin => inst.vtxin.get_mut(i),
@@ -1471,6 +1524,15 @@ impl Machine<'_> {
 
     fn exec_main(&mut self, g: &Group, inst: &mut Instance, lane: usize, k: u16, stats: &mut Stats, quad: &QuadValues) -> Result<(), String> {
         let mut s = self.srcs(g, inst, lane, k)?;
+        if let Some(MainOp::F16Sop { enc }) = g.p0 {
+            let w = f16sop(&enc, &s)?;
+            for (i, d) in g.dst.iter().enumerate() {
+                if let Some(d) = d {
+                    self.set_reg(inst, d.offset(k), w[i])?;
+                }
+            }
+            return Ok(());
+        }
         // a repeated unpack of a packed format reads element k of one source register
         let mut upck_elem = None;
         if let (Some(MainOp::Upck { fmt, .. }), Some(r)) = (g.p0, g.src[0]) {
@@ -1660,7 +1722,10 @@ impl Machine<'_> {
                     4 => !(a | b),
                     5 => !(a & b),
                     6 => !(a ^ b),
-                    7 => a,
+                    // BYP passes ft1 on, as without the phase: Imagination's compiler moves
+                    // an immediate with p0 (ft1 = imm), p1 BYP and p2 LSL by zero (Mesa's
+                    // compiler never emits BYP)
+                    7 => ft[1],
                     op => return Err(format!("logical op {op} not implemented")),
                 }
             }
@@ -1807,7 +1872,7 @@ impl Machine<'_> {
                     self.set_reg(inst, dst.offset(i), v)?;
                 }
             }
-            Backend::Smp { dmn, chan, nncoords, integer, proj: false, array: false, f16: false, lodm: 0, .. } => {
+            Backend::Smp { dmn, chan, nncoords, integer, proj: false, array: false, f16, lodm: 0, .. } if !(f16 && integer) => {
                 let (st, sm) = (slot(0)?, slot(2)?);
                 let (mut img, mut smp) = ([0u32; 4], [0u32; 4]);
                 for i in 0..4 {
@@ -1821,8 +1886,16 @@ impl Machine<'_> {
                 }
                 let texel = crate::tpu::sample(self.mem, img, smp, &coords, nncoords, integer, grads)?;
                 let dst = slot(4)?;
-                for i in 0..chan as u16 {
-                    self.set_reg(inst, dst.offset(i), texel[i as usize])?;
+                if f16 {
+                    // F16 results, two channels per register (the first in the low half)
+                    for i in 0..(chan as u16).div_ceil(2) {
+                        let h = |c: u16| if c < chan as u16 { f32_to_f16(f(texel[c as usize])) as u32 } else { 0 };
+                        self.set_reg(inst, dst.offset(i), h(2 * i) | h(2 * i + 1) << 16)?;
+                    }
+                } else {
+                    for i in 0..chan as u16 {
+                        self.set_reg(inst, dst.offset(i), texel[i as usize])?;
+                    }
                 }
             }
             b => return Err(format!("backend op {b:?} not implemented")),
@@ -1952,6 +2025,34 @@ impl Machine<'_> {
             Some(Ctrl::Wdf) | Some(Ctrl::Wop) | Some(Ctrl::Nop) | Some(Ctrl::Mutex { .. }) => Ok(None),
             None => Err("control group without an op".into()),
         }
+    }
+}
+
+/// What F16SOP was seen to do, by its whole encoding (from Imagination's compiler: a
+/// colour's conversion to F16 pairs, and their packing into an RGBA8 pixel output).
+pub const F16SOP_CONFIGS: &[([u8; F16SOP_BYTES], &str)] = &[
+    ([0x94, 0x99, 0x99, 0x0f, 0x07, 0x40, 0x32, 0x42, 0x00, 0x00, 0x0b, 0x99, 0x99, 0xf0], "f32_to_f16x2"),
+    ([0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0, 0xb1, 0x00, 0x00, 0x00, 0x99, 0x99, 0xf0], "f16x4_to_u8888"),
+];
+
+/// F16SOP for one instance, in the configurations `F16SOP_CONFIGS` names; returns w0, w1.
+/// - f32_to_f16x2: w0 = (s0, s1) and w1 = (s2, s3) as F16 pairs (first in the low half);
+/// - f16x4_to_u8888: w0 = the four F16 channels of s0 and s1 (low halves first) as unsigned
+///   normalised bytes, the first in the low byte.
+fn f16sop(enc: &[u8; F16SOP_BYTES], s: &[u32; 6]) -> Result<[u32; 2], String> {
+    let name = F16SOP_CONFIGS.iter().find(|c| &c.0 == enc).map(|c| c.1);
+    let half = |v: u32| f32_to_f16(f(v)) as u32;
+    let unorm8 = |h: u32| -> u32 {
+        let x = crate::tpu::f16_to_f32(h as u16);
+        if x.is_nan() { 0 } else { (x.clamp(0.0, 1.0) * 255.0).round() as u32 }
+    };
+    match name {
+        Some("f32_to_f16x2") => Ok([half(s[0]) | half(s[1]) << 16, half(s[2]) | half(s[3]) << 16]),
+        Some("f16x4_to_u8888") => {
+            let c = [s[0] & 0xffff, s[0] >> 16, s[1] & 0xffff, s[1] >> 16];
+            Ok([c.iter().enumerate().fold(0, |acc, (i, &h)| acc | unorm8(h) << (8 * i)), 0])
+        }
+        _ => Err(format!("F16SOP configuration [{}] not implemented", enc.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "))),
     }
 }
 
@@ -2306,6 +2407,81 @@ mod tests {
         let mut m = Machine { mem: &mut mem, coeffs, shareds, cache: &mut cache, trace: false, emits: Vec::new(), quad: Vec::new() };
         m.run(0x1000, insts).unwrap();
         m.emits
+    }
+
+    /// Programs of Imagination's compiler (DDK 1.19), as its GLES driver uploads them for
+    /// gles-tri (traced in the emulator): the fragment job's end of tile, its background
+    /// object (loading the cleared RGBA8 target) and the triangle's fragment shader.
+    const DDK_EOT: [u8; 46] = [
+        0xa9, 0xf2, 0x40, 0x00, 0x47, 0x91, 0x00, 0xdc, 0x04, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x80, 0x24, 0xff, 0xa9, 0xf2, 0x40, 0x00, 0x47, 0x91,
+        0x20, 0x20, 0x08, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x80, 0x40, 0xff, 0x45, 0xa0, 0x80, 0xc2, 0xa4, 0x40, 0x00, 0x40, 0x00, 0x00,
+    ];
+    const DDK_LOAD: [u8; 56] = [
+        0x26, 0x06, 0x00, 0x80, 0x41, 0xa3, 0x24, 0x30, 0x00, 0xc0, 0x80, 0x41, 0x67, 0x20, 0xf4, 0xdc, 0x08, 0x10, 0x84, 0x60, 0x80, 0x00, 0x88, 0x80,
+        0xa1, 0x00, 0x03, 0x80, 0x6a, 0xff, 0xf1, 0xff, 0x3c, 0x8a, 0x80, 0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0, 0xb1, 0x00, 0x00, 0x00, 0x99, 0x99,
+        0xf0, 0xc1, 0xa2, 0x00, 0x20, 0xff, 0xf1, 0xff,
+    ];
+    const DDK_FS: [u8; 56] = [
+        0x04, 0x80, 0x78, 0x02, 0x05, 0x00, 0x30, 0x08, 0x2c, 0x06, 0x94, 0x99, 0x99, 0x0f, 0x07, 0x40, 0x32, 0x42, 0x00, 0x00, 0x0b, 0x99, 0x99, 0xf0,
+        0xc4, 0x40, 0x02, 0x42, 0x43, 0x81, 0x40, 0xff, 0x3c, 0x8a, 0x80, 0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0, 0xb1, 0x00, 0x00, 0x00, 0x99, 0x99,
+        0xf0, 0xc0, 0xa1, 0x00, 0x20, 0xff, 0xf1, 0xff,
+    ];
+
+    #[test]
+    fn ddk_end_of_tile_moves_immediates_through_an_internal_register() {
+        // i0 = PBE state word 0 (bitwise p0 immediate, p1 BYP, p2 LSL 0), r0 = word 1, then
+        // emitpix i0, r0
+        let d = disasm(&DDK_EOT);
+        assert_eq!(d.len(), 3);
+        assert!(d[0].contains("w0=sc36") && d[2].contains("emitpix"), "{d:?}");
+        let mut insts = [Instance::new(8, 0)];
+        let emits = run_code(&DDK_EOT, &mut insts, &mut []);
+        assert_eq!(emits, vec![(0x4_dc00, 0x8_2020)]);
+        assert_eq!(insts[0].intl[0], 0x4_dc00);
+    }
+
+    #[test]
+    fn ddk_fragment_shader_converts_and_packs_with_f16sop() {
+        let d = disasm(&DDK_FS);
+        assert_eq!(d.len(), 3);
+        assert!(d[1].contains("f16sop.f32_to_f16x2") && d[2].contains("f16sop.f16x4_to_u8888"), "{d:?}");
+        // without the iterator: r2..r4 hold the interpolated colour
+        let mut inst = Instance::new(8, 0);
+        inst.temps[2..5].copy_from_slice(&[1.0f32, 0.5, 0.25].map(f32::to_bits));
+        let mut insts = [inst];
+        run_code(&DDK_FS[8..], &mut insts, &mut []);
+        // F16 pairs (B, A) in r1 and (R, G) in r0, then 0.5 * 255 and 0.25 * 255 round up
+        assert_eq!(insts[0].temps[0], 0x3800_3c00);
+        assert_eq!(insts[0].temps[1], 0x3c00_3400);
+        assert_eq!(insts[0].out[0], 0xff40_80ff);
+    }
+
+    #[test]
+    fn ddk_background_object_loads_a_texel_as_f16() {
+        // sampler state in sh0..3, the image (64x64 linear RGBA8 at 0x80_0013_7000) in sh4..7
+        let mut shareds = [0x0080_0fff, 0x0002_2400, 0, 0, 0x6000_0a64, 0x003f_00fc, 0xdc00_003f, 0x1820_0004];
+        let mut mem = Mem(HashMap::new());
+        for (i, w) in DDK_LOAD.chunks(4).enumerate() {
+            let mut b = [0xffu8; 4];
+            b[..w.len()].copy_from_slice(w);
+            mem.0.insert(0x1000 + 4 * i as u64, u32::from_le_bytes(b));
+        }
+        mem.0.insert(0x80_0013_7000 + 4 * (3 * 64 + 5), 0xff4d_331a);
+        let mut inst = Instance::new(8, 0);
+        inst.pos = [5.5, 3.5, 5.5, 3.5];
+        let mut insts = [inst];
+        let mut cache = HashMap::new();
+        let mut m = Machine { mem: &mut mem, coeffs: &mut [], shareds: &mut shareds, cache: &mut cache, trace: false, emits: Vec::new(), quad: Vec::new() };
+        m.run(0x1000, &mut insts).unwrap();
+        assert_eq!(insts[0].temps[1] & 0xffff, f32_to_f16(0x1a as f32 / 255.0) as u32);
+        assert_eq!(insts[0].out[0], 0xff4d_331a);
+    }
+
+    #[test]
+    fn an_unknown_f16sop_configuration_is_reported() {
+        let mut enc = F16SOP_CONFIGS[0].0;
+        enc[4] = 0x05;
+        assert!(f16sop(&enc, &[0; 6]).unwrap_err().contains("F16SOP configuration"));
     }
 
     #[test]

@@ -282,6 +282,24 @@ impl Gfx {
         if flags & 1 != 0 || !self.scenes.contains_key(&hwrt) {
             self.scenes.insert(hwrt, Scene::default());
         }
+        self.geom_stream(mem, hwrt, stream, false, trace)
+    }
+
+    /// A DDK 1.19 geometry job (RGXFWIF_CMDTA, 64 bytes): CMDTA3D_SHARED (frame number, the
+    /// HWRT data at 4, two PR buffers), then the geometry registers at 16, of which the VDM
+    /// control stream base is the first. The job's primitives join its HWRT data's scene,
+    /// which the fragment job with the same HWRT data renders and drops.
+    pub(crate) fn geom_ddk(&mut self, mem: &mut GpuMem, cmd: &[u32], trace: bool) -> Result<(), String> {
+        check_len(cmd, ddk::GEOM_CMD_BYTES, "geometry")?;
+        let hwrt = word(cmd, 1);
+        let stream = u64_at(cmd, ddk::GEOM_REGS) & 0xff_ffff_fffc;
+        self.geom_stream(mem, hwrt, stream, true, trace)
+    }
+
+    /// Walk the VDM control stream at `stream`, shade the vertices, and add the primitives
+    /// to the scene of `hwrt`. With `snap`, window positions are snapped to the
+    /// rasteriser's sub-pixel grid (`SUBPIXEL`).
+    fn geom_stream(&mut self, mem: &mut GpuMem, hwrt: u32, stream: u64, snap: bool, trace: bool) -> Result<(), String> {
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
         let mut ppp = Ppp::default();
         let mut vdm = VdmState::default();
@@ -389,7 +407,7 @@ impl Gfx {
                     for n in 0..instances {
                         let verts = shade_vertices(&mut job, &vdm, &mut shareds, &idx, n)?;
                         job.stats.vertices += verts.len() as u64;
-                        assemble(&verts, topology, &ppp, &mut prims, &mut job.stats, trace)?;
+                        assemble(&verts, topology, &ppp, snap, &mut prims, &mut job.stats, trace)?;
                     }
                     self.draws = self.draws.wrapping_add(1);
                 }
@@ -495,7 +513,7 @@ fn clip_poly(poly: Vec<Vec<u32>>, d: impl Fn(&[f32]) -> f32) -> Vec<Vec<u32>> {
 /// (depth clamp) z is clamped to the viewport's depth range instead. x and y need no
 /// clipping: pixels outside the render are never covered. A clipped triangle becomes a
 /// fan; flat-shaded varyings still come from the original provoking vertex.
-fn assemble(verts: &[Vertex], topology: u32, ppp: &Ppp, out: &mut Vec<Prim>, stats: &mut JobStats, trace: bool) -> Result<(), String> {
+fn assemble(verts: &[Vertex], topology: u32, ppp: &Ppp, snap: bool, out: &mut Vec<Prim>, stats: &mut JobStats, trace: bool) -> Result<(), String> {
     let tris = triangles(verts.len(), topology)?;
     // TA_OUTPUT_SEL: clip / cull planes (0..15), viewport (19) and render target (20) index
     if ppp.outsel & 0xffff != 0 || ppp.outsel & (3 << 19) != 0 {
@@ -530,7 +548,12 @@ fn assemble(verts: &[Vertex], topology: u32, ppp: &Ppp, out: &mut Vec<Prim>, sta
                 if clip_mode == 0 {
                     z = z.clamp(vp[4].min(vp[4] + vp[5]), vp[4].max(vp[4] + vp[5]));
                 }
-                [vp[0] + vp[1] * c[0] / c[3], vp[2] + vp[3] * c[1] / c[3], z, 1.0 / c[3]]
+                let (x, y) = (vp[0] + vp[1] * c[0] / c[3], vp[2] + vp[3] * c[1] / c[3]);
+                if snap {
+                    [(x * SUBPIXEL).round() / SUBPIXEL, (y * SUBPIXEL).round() / SUBPIXEL, z, 1.0 / c[3]]
+                } else {
+                    [x, y, z, 1.0 / c[3]]
+                }
             })
             .collect();
         for i in 1..poly.len() - 1 {
@@ -571,6 +594,16 @@ fn assemble(verts: &[Vertex], topology: u32, ppp: &Ppp, out: &mut Vec<Prim>, sta
     }
     Ok(())
 }
+
+/// The rasteriser's sub-pixel grid: window x and y are snapped to 1/16 pixel (to nearest)
+/// before coverage and the varyings' planes are set up. Measured on a real VisionFive 2
+/// under the DDK: gles-tri's triangle, (6.4, 6.4) (57.6, 6.4) (32, 57.6) in window
+/// coordinates, renders exactly as (6.375, 6.375) (57.625, 6.375) (32, 57.625) would, in
+/// all 1352 covered pixels and three channels; unsnapped, 352 pixels are one step off. A
+/// second scene (72x40, two overlapping triangles at odd positions) matches with 1/16 in
+/// every pixel, and differs in 432 pixels with 1/8. The mainline path does not snap: its
+/// results have not been compared with a real board.
+const SUBPIXEL: f32 = 16.0;
 
 /// A plane A*x + B*y + C through three (x, y, value) points.
 fn plane(p: [[f32; 3]; 3]) -> [f32; 3] {
@@ -687,7 +720,8 @@ struct Render {
     depth_clear: f32,
     /// depth precision: the ZLS format's integer range (0 for float depth)
     depth_scale: f32,
-    scissor_base: u64,
+    /// the scissor table (None: its register is not located in this command layout)
+    scissor_base: Option<u64>,
 }
 
 impl Render {
@@ -781,7 +815,8 @@ impl Render {
             return Err(format!("ISP object type {} (lines / points) not implemented", (ispa >> 28) & 0xf));
         }
         let scissor = if ppp.ispctl & (1 << 16) != 0 {
-            let at = self.scissor_base + 8 * (ppp.dbsc & 0xffff) as u64;
+            let base = self.scissor_base.ok_or("scissor test in a command whose scissor table is not located")?;
+            let at = base + 8 * (ppp.dbsc & 0xffff) as u64;
             let (w0, w1) = (job.read(at)?, job.read(at + 4)?);
             Some((w0 >> 16, w0 & 0xffff, w1 >> 16, w1 & 0xffff))
         } else {
@@ -1019,11 +1054,7 @@ impl Gfx {
     pub(crate) fn frag(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
         check_len(cmd, FRAG_CMD_BYTES, "fragment")?;
         let hwrt = word(cmd, 1);
-        let scene = self.scenes.remove(&hwrt).unwrap_or_default();
-        let (w, h) = ((screen & 0x7fff) + 1, ((screen >> 16) & 0x7fff) + 1);
-        if w > MAX_RENDER_SIZE || h > MAX_RENDER_SIZE {
-            return Err(format!("render of {w}x{h} exceeds {MAX_RENDER_SIZE}x{MAX_RENDER_SIZE}"));
-        }
+        let (w, h) = self.render_size(hwrt, screen)?;
         let r = |off: usize| word(cmd, (16 + off) / 4);
         let r64 = |off: usize| u64_at(cmd, 16 + off);
         let out_ctrl = r(0);
@@ -1054,14 +1085,7 @@ impl Gfx {
             _ => (f(r(36)), 0.0),
         };
         let bg = [r64(352), r64(360), r64(368)];
-        let bgnd = (bgobjvals & (1 << 9) != 0).then(|| {
-            let kick = bg[0] & 0xffff_fff0;
-            let tex_code = ((bg[0] >> 36) & 0xfff_ffff) << 4;
-            let tex_data = ((bg[1] >> 36) & 0xfff_ffff) << 4;
-            let tex_words = 4 * ((bg[2] >> 16) & 0x7f) as usize;
-            let sh = 16 * ((bg[2] >> 55) & 0x1ff) as usize;
-            (kick, tex_code, tex_data, tex_words, sh)
-        });
+        let bgnd = (bgobjvals & (1 << 9) != 0).then(|| bgnd(bg));
         let render = Render {
             origin: (0, 0),
             tiles: (w.div_ceil(TILE), h.div_ceil(TILE)),
@@ -1070,16 +1094,40 @@ impl Gfx {
             process_empty: isp_ctl & (1 << 17) != 0,
             bgnd,
             // the end-of-tile PDS code sits in the EOT static data area at PDS offset 0x80
-            eot: (0x80, pixel_data, 4 * (pixel_info & 0x1f) as usize, 16 * ((pixel_info >> 9) & 0x3f) as usize),
+            eot: (EOT_PDS_CODE, pixel_data, 4 * (pixel_info & 0x1f) as usize, 16 * ((pixel_info >> 9) & 0x3f) as usize),
             pbe,
             depth_clear,
             depth_scale,
-            scissor_base: r64(96) & 0xff_ffff_fffc,
+            scissor_base: Some(r64(96) & 0xff_ffff_fffc),
         };
+        self.render_scene(mem, hwrt, &render, trace)
+    }
+
+    /// A DDK 1.19 fragment job (RGXFWIF_CMD3D, 320 bytes): CMDTA3D_SHARED, then the 3D
+    /// registers at 16 (`ddk::FRAG_*` offsets, relative to them). The render size is the
+    /// HWRT data's (`screen`, ui32ScreenPixelMax of RGXFWIF_HWRTDATA_COMMON).
+    ///
+    /// What is decoded is what the DDK's GLES driver was seen to set, compared with the
+    /// fields' values (the clear colour in the first clear register, a 64x64 linear RGBA8
+    /// render target in the first PBE words, the background object's PDS programs).
+    /// Depth / stencil loads and stores are not located in this layout: the depth buffer
+    /// is the background depth in every tile. Depth bias is not implemented.
+    pub(crate) fn frag_ddk(&mut self, mem: &mut GpuMem, cmd: &[u32], screen: u32, trace: bool) -> Result<(), String> {
+        check_len(cmd, ddk::FRAG_CMD_BYTES, "fragment")?;
+        let hwrt = word(cmd, 1);
+        let size = self.render_size(hwrt, screen)?;
+        let render = ddk::frag_render(cmd, size)?;
+        self.render_scene(mem, hwrt, &render, trace)
+    }
+
+    /// Render the scene of `hwrt` (and drop it).
+    fn render_scene(&mut self, mem: &mut GpuMem, hwrt: u32, render: &Render, trace: bool) -> Result<(), String> {
+        let scene = self.scenes.remove(&hwrt).unwrap_or_default();
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
         let tiles = render.run(&mut job, &scene.prims)?;
         self.tiles = self.tiles.wrapping_add(tiles);
         if trace {
+            let (w, h) = render.size;
             eprintln!("[gpu frag] hwrt {hwrt:#x}: {w}x{h}, {} primitives, {tiles} tiles, {:?}", scene.prims.len(), job.stats);
         }
         Ok(())
@@ -1107,14 +1155,7 @@ impl Gfx {
         let screen = r(64);
         let pixel_info = r(44);
         let bg = [r64(72), r64(80), r64(88)];
-        let bgnd = (bgobjvals & (1 << 9) != 0).then(|| {
-            let kick = bg[0] & 0xffff_fff0;
-            let tex_code = ((bg[0] >> 36) & 0xfff_ffff) << 4;
-            let tex_data = ((bg[1] >> 36) & 0xfff_ffff) << 4;
-            let tex_words = 4 * ((bg[2] >> 16) & 0x7f) as usize;
-            let sh = 16 * ((bg[2] >> 55) & 0x1ff) as usize;
-            (kick, tex_code, tex_data, tex_words, sh)
-        });
+        let bgnd = (bgobjvals & (1 << 9) != 0).then(|| bgnd(bg));
         // Mesa packs two PBE register words per render target for transfers
         let pbe: Vec<[u64; 3]> = (0..4).map(|i| [r64(104 + 16 * i), r64(112 + 16 * i), 0]).collect();
         let render = Render {
@@ -1128,8 +1169,12 @@ impl Gfx {
             pbe,
             depth_clear: 1.0,
             depth_scale: 0.0,
-            scissor_base: 0,
+            scissor_base: None,
         };
+        self.run_transfer(mem, &render, trace)
+    }
+
+    fn run_transfer(&mut self, mem: &mut GpuMem, render: &Render, trace: bool) -> Result<(), String> {
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
         let tiles = render.run(&mut job, &[])?;
         self.tiles = self.tiles.wrapping_add(tiles);
@@ -1138,6 +1183,159 @@ impl Gfx {
         }
         Ok(())
     }
+
+    /// A DDK 1.19 transfer job (RGXFWIF_CMDTRANSFER, 160 bytes, TQ_3D): the frame number
+    /// and a word, then the transfer registers at 8 (`ddk::TQ_*` offsets): Mesa's layout
+    /// up to the ISP control, without the word after it, with the end-of-tile PDS code and
+    /// data addresses, the render mode, the screen size, the background object, and the
+    /// PBE words two per render target.
+    pub(crate) fn transfer_ddk(&mut self, mem: &mut GpuMem, cmd: &[u32], trace: bool) -> Result<(), String> {
+        check_len(cmd, ddk::TQ_CMD_BYTES, "transfer")?;
+        let render = ddk::transfer_render(cmd)?;
+        self.run_transfer(mem, &render, trace)
+    }
+}
+
+impl Gfx {
+    /// The render size from a screen-pixel-max word (x in 14:0, y in 30:16, both size - 1).
+    /// A render too large to run drops its scene.
+    fn render_size(&mut self, hwrt: u32, screen: u32) -> Result<(u32, u32), String> {
+        let (w, h) = ((screen & 0x7fff) + 1, ((screen >> 16) & 0x7fff) + 1);
+        if w > MAX_RENDER_SIZE || h > MAX_RENDER_SIZE {
+            self.scenes.remove(&hwrt);
+            return Err(format!("render of {w}x{h} exceeds {MAX_RENDER_SIZE}x{MAX_RENDER_SIZE}"));
+        }
+        Ok((w, h))
+    }
+}
+
+/// The background object's programs from the three PDS_BGND words: (kick data,
+/// texture-state code, texture-state data and its words, shared registers).
+fn bgnd(bg: [u64; 3]) -> (u64, u64, u64, usize, usize) {
+    let kick = bg[0] & 0xffff_fff0;
+    let tex_code = ((bg[0] >> 36) & 0xfff_ffff) << 4;
+    let tex_data = ((bg[1] >> 36) & 0xfff_ffff) << 4;
+    let tex_words = 4 * ((bg[2] >> 16) & 0x7f) as usize;
+    let sh = 16 * ((bg[2] >> 55) & 0x1ff) as usize;
+    (kick, tex_code, tex_data, tex_words, sh)
+}
+
+/// The end-of-tile PDS code of a fragment job: Mesa's static EOT program, and the DDK's
+/// GLES driver's, sit at this PDS heap offset.
+const EOT_PDS_CODE: u64 = 0x80;
+
+/// DDK 1.19's client command layouts (`rgx_fwif_client.h`, not in the kernel tree): sizes
+/// and register offsets from the firmware's alignment-check table, fields from the values
+/// the DDK's GLES driver writes (traced in the emulator; `docs/visionfive2.md`).
+pub mod ddk {
+    use super::{bgnd, f, u64_at, word, Render, TILE, EOT_PDS_CODE};
+
+    /// RGXFWIF_CMDTA: 64 bytes, sGeomRegs at 16 (the VDM control stream base first)
+    pub const GEOM_CMD_BYTES: usize = 64;
+    pub const GEOM_REGS: usize = 16;
+    /// RGXFWIF_CMD3D: 320 bytes, s3DRegs at 16. Offsets below are into s3DRegs.
+    pub const FRAG_CMD_BYTES: usize = 320;
+    pub const FRAG_REGS: usize = 16;
+    pub const FRAG_OUTPUT_CTRL: usize = 0;
+    /// four USC clear registers (the pixel's initial output registers)
+    pub const FRAG_CLEAR: usize = 4;
+    pub const FRAG_CLEAR_REGS: usize = 4;
+    pub const FRAG_BGOBJDEPTH: usize = 20;
+    pub const FRAG_BGOBJVALS: usize = 24;
+    pub const FRAG_ISP_AA: usize = 28;
+    pub const FRAG_ISP_CTL: usize = 32;
+    pub const FRAG_PIXEL_PDS_INFO: usize = 36;
+    pub const FRAG_PIXEL_PDS_DATA: usize = 44;
+    /// the scissor table (8-byte entries, which PPP's DBSC words index), then the depth
+    /// bias table
+    pub const FRAG_SCISSOR_BASE: usize = 56;
+    /// PBE words, three per render target
+    pub const FRAG_PBE: usize = 104;
+    pub const FRAG_PBE_TARGETS: usize = 4;
+    pub const FRAG_PDS_BGND: usize = 240;
+    /// RGXFWIF_CMDTRANSFER: 160 bytes, sTransRegs at 8. Offsets below are into sTransRegs.
+    pub const TQ_CMD_BYTES: usize = 160;
+    pub const TQ_REGS: usize = 8;
+    pub const TQ_BGOBJVALS: usize = 0;
+    pub const TQ_OUTPUT_CTRL: usize = 4;
+    pub const TQ_CLEAR: usize = 8;
+    pub const TQ_MTILE_SIZE: usize = 24;
+    pub const TQ_RENDER_ORIGIN: usize = 28;
+    pub const TQ_PIXEL_PDS_INFO: usize = 40;
+    pub const TQ_PIXEL_PDS_CODE: usize = 44;
+    pub const TQ_PIXEL_PDS_DATA: usize = 48;
+    pub const TQ_ISP_RENDER: usize = 52;
+    pub const TQ_SCREEN: usize = 60;
+    pub const TQ_PDS_BGND: usize = 64;
+    /// PBE words, two per render target
+    pub const TQ_PBE: usize = 96;
+    pub const TQ_PBE_TARGETS: usize = 3;
+
+    /// The render a fragment job asks for, at `size` (the HWRT data's).
+    pub(super) fn frag_render(cmd: &[u32], (w, h): (u32, u32)) -> Result<Render, String> {
+        let r = |off: usize| word(cmd, (FRAG_REGS + off) / 4);
+        let r64 = |off: usize| u64_at(cmd, FRAG_REGS + off);
+        if r(FRAG_OUTPUT_CTRL) & 3 == 2 {
+            return Err("8 output registers per pixel not implemented".into());
+        }
+        if r(FRAG_ISP_AA) & 3 != 0 {
+            return Err("multisampled renders not implemented".into());
+        }
+        let mut clear = [0u32; 8];
+        for (i, c) in clear.iter_mut().take(FRAG_CLEAR_REGS).enumerate() {
+            *c = r(FRAG_CLEAR + 4 * i);
+        }
+        let pixel_info = r(FRAG_PIXEL_PDS_INFO);
+        let bg = [r64(FRAG_PDS_BGND), r64(FRAG_PDS_BGND + 8), r64(FRAG_PDS_BGND + 16)];
+        let render = Render {
+            origin: (0, 0),
+            tiles: (w.div_ceil(TILE), h.div_ceil(TILE)),
+            size: (w, h),
+            clear,
+            process_empty: r(FRAG_ISP_CTL) & (1 << 17) != 0,
+            bgnd: (r(FRAG_BGOBJVALS) & (1 << 9) != 0).then(|| bgnd(bg)),
+            // the DDK's GLES driver has the same DOUTU program at PDS offset 0x80 as Mesa's
+            eot: (EOT_PDS_CODE, (r(FRAG_PIXEL_PDS_DATA) & !0xf) as u64, 4 * (pixel_info & 0x1f) as usize, 16 * ((pixel_info >> 9) & 0x3f) as usize),
+            pbe: (0..FRAG_PBE_TARGETS).map(|i| [0, 8, 16].map(|k| r64(FRAG_PBE + 24 * i + k))).collect(),
+            depth_clear: f(r(FRAG_BGOBJDEPTH)),
+            depth_scale: 0.0,
+            scissor_base: Some(r64(FRAG_SCISSOR_BASE) & 0xff_ffff_fffc),
+        };
+        Ok(render)
+    }
+
+    /// The render a transfer job asks for.
+    pub(super) fn transfer_render(cmd: &[u32]) -> Result<Render, String> {
+        let r = |off: usize| word(cmd, (TQ_REGS + off) / 4);
+        let r64 = |off: usize| u64_at(cmd, TQ_REGS + off);
+        if r(TQ_ISP_RENDER) & 3 != 3 {
+            return Err(format!("transfer render mode {} (only FAST_SCALE is implemented)", r(TQ_ISP_RENDER) & 3));
+        }
+        if r(TQ_OUTPUT_CTRL) & 3 == 2 {
+            return Err("8 output registers per pixel not implemented".into());
+        }
+        let mut clear = [0u32; 8];
+        for (i, c) in clear.iter_mut().take(4).enumerate() {
+            *c = r(TQ_CLEAR + 4 * i);
+        }
+        let (size, origin, screen, pixel_info) = (r(TQ_MTILE_SIZE), r(TQ_RENDER_ORIGIN), r(TQ_SCREEN), r(TQ_PIXEL_PDS_INFO));
+        let bg = [r64(TQ_PDS_BGND), r64(TQ_PDS_BGND + 8), r64(TQ_PDS_BGND + 16)];
+        let render = Render {
+            origin: ((origin >> 16) & 0x3ff, origin & 0x3ff),
+            tiles: ((size >> 16) & 0x3ff, size & 0x3ff),
+            size: ((screen & 0x7fff) + 1, ((screen >> 16) & 0x7fff) + 1),
+            clear,
+            process_empty: true,
+            bgnd: (r(TQ_BGOBJVALS) & (1 << 9) != 0).then(|| bgnd(bg)),
+            eot: ((r(TQ_PIXEL_PDS_CODE) & !0xf) as u64, (r(TQ_PIXEL_PDS_DATA) & !0xf) as u64, 4 * (pixel_info & 0x1f) as usize, 16 * ((pixel_info >> 9) & 0x3f) as usize),
+            pbe: (0..TQ_PBE_TARGETS).map(|i| [r64(TQ_PBE + 16 * i), r64(TQ_PBE + 16 * i + 8), 0]).collect(),
+            depth_clear: 1.0,
+            depth_scale: 0.0,
+            scissor_base: None,
+        };
+        Ok(render)
+    }
+
 }
 
 #[cfg(test)]
@@ -1210,7 +1408,7 @@ mod tests {
         let mut stats = JobStats::default();
         for (cull, kept) in [(0, 1), (1, 1), (2, 0)] {
             let mut out = Vec::new();
-            assemble(&v, 6, &ppp(cull), &mut out, &mut stats, false).unwrap();
+            assemble(&v, 6, &ppp(cull), false, &mut out, &mut stats, false).unwrap();
             assert_eq!(out.len(), kept, "cull mode {cull}");
             if kept == 1 {
                 assert!(!out[0].back);
@@ -1223,13 +1421,13 @@ mod tests {
         // one vertex behind the eye: the visible part is a quad (two triangles)
         let v = [vertex(0.0, 0.0, 0.5, 1.0), vertex(0.0, 1.0, 0.5, 1.0), vertex(1.0, 0.0, 0.5, -1.0)];
         let mut out = Vec::new();
-        assemble(&v, 6, &ppp(0), &mut out, &mut JobStats::default(), false).unwrap();
+        assemble(&v, 6, &ppp(0), false, &mut out, &mut JobStats::default(), false).unwrap();
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|p| p.v.iter().all(|v| v.win[3] > 0.0)));
         // beyond the far plane (z > w): nothing
         let v = [vertex(0.0, 0.0, 2.0, 1.0), vertex(0.0, 1.0, 2.0, 1.0), vertex(1.0, 0.0, 2.0, 1.0)];
         let mut out = Vec::new();
-        assemble(&v, 6, &ppp(0), &mut out, &mut JobStats::default(), false).unwrap();
+        assemble(&v, 6, &ppp(0), false, &mut out, &mut JobStats::default(), false).unwrap();
         assert!(out.is_empty());
     }
 
@@ -1266,7 +1464,7 @@ mod tests {
         // a counter-clockwise strip: every triangle front-facing, none culled with CULL_CW
         let v = [vertex(0.0, 0.0, 0.5, 1.0), vertex(0.0, 0.5, 0.5, 1.0), vertex(0.5, 0.0, 0.5, 1.0), vertex(0.5, 0.5, 0.5, 1.0)];
         let mut out = Vec::new();
-        assemble(&v, 9, &ppp(1), &mut out, &mut JobStats::default(), false).unwrap();
+        assemble(&v, 9, &ppp(1), false, &mut out, &mut JobStats::default(), false).unwrap();
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|p| !p.back));
         // the odd triangle keeps strip order: vertex 1 first
@@ -1278,7 +1476,7 @@ mod tests {
         let v = [vertex(0.0, 0.0, 0.5, 1.0), vertex(f32::NAN, 1.0, 0.5, 1.0), vertex(1.0, 0.0, 0.5, 1.0)];
         let mut out = Vec::new();
         let mut stats = JobStats::default();
-        assemble(&v, 6, &ppp(0), &mut out, &mut stats, false).unwrap();
+        assemble(&v, 6, &ppp(0), false, &mut out, &mut stats, false).unwrap();
         assert!(out.is_empty());
         assert_eq!(stats.degenerate, 1);
         assert!(!inside([[0.0, 0.0], [f32::INFINITY, 1.0], [1.0, 0.0]], 0.5, 0.25));
@@ -1335,6 +1533,103 @@ mod tests {
         p.apply(&w).unwrap();
         assert_eq!((p.ispctl, p.ispa, p.ppp_ctrl), (0x11, 0x22, 0x2a0));
         assert_eq!(p.viewports, vec![[32.0, 32.0, 32.0, 32.0, 0.0, 1.0]]);
+    }
+
+    /// A command from its words, the rest zero.
+    fn words(n: usize, at: &[(usize, &[u32])]) -> Vec<u32> {
+        let mut w = vec![0u32; n];
+        for (i, v) in at {
+            w[*i..*i + v.len()].copy_from_slice(v);
+        }
+        w
+    }
+
+    /// gles-tri's glClear, as the DDK's GLES driver submits it (RGXFWIF_CMD3D, traced in the
+    /// emulator): the clear colour in the first clear register, empty tiles processed, no
+    /// background object, the 64x64 linear RGBA8 target in the first PBE words.
+    fn ddk_clear_cmd(bgobjvals: u32) -> Vec<u32> {
+        words(80, &[
+            (1, &[0xc002_b600]),
+            (4, &[0x1ff8, 0xff4d_331a, 0, 0, 0, 0x3f80_0000, bgobjvals, 0, 0x8003_300f, 0x201, 0, 0xa_4280]),
+            (18, &[0x25_4000, 0x80, 0x25_c000, 0x80]),
+            (30, &[0x6880_0000, 0x0200_007c, 0x3f, 0x3f]),
+            (62, &[0x5400, 0x20, 0xa_4200, 0xa_4000, 0, 0xa_4240, 0x1_0001, 0x80_0000, 0xa_4200, 0xa_4000, 0, 0xa_4240, 0x1_0001, 0x80_0000]),
+            (79, &[1]),
+        ])
+    }
+
+    #[test]
+    fn ddk_fragment_command_decodes_to_a_render() {
+        let r = ddk::frag_render(&ddk_clear_cmd(0x100), (64, 64)).unwrap();
+        assert_eq!((r.origin, r.tiles, r.size), ((0, 0), (4, 4), (64, 64)));
+        assert_eq!(r.clear, [0xff4d_331a, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(r.process_empty && r.bgnd.is_none());
+        assert_eq!(r.depth_clear, 1.0);
+        assert_eq!(r.eot, (EOT_PDS_CODE, 0xa_4280, 4, 16));
+        assert_eq!(r.pbe[0], [0x0200_007c_6880_0000, 0x3f_0000_003f, 0]);
+        assert_eq!(r.scissor_base, Some(0x80_0025_4000));
+        // the triangle's render: the background object loads the cleared target
+        let r = ddk::frag_render(&ddk_clear_cmd(0x300), (64, 64)).unwrap();
+        assert_eq!(r.bgnd, Some((0xa_4200, 0xa_4000, 0xa_4240, 4, 16)));
+        // a short command is refused before it is read
+        let mut gfx = Gfx::default();
+        let mut ram = emu_core::FlatRam::new(0, 0x1000);
+        let mut vm = crate::vm::Vm::new(0);
+        let mut mem = GpuMem { ram: &mut ram, vm: &mut vm };
+        assert!(gfx.frag_ddk(&mut mem, &[0; 40], 0x003f_003f, false).is_err());
+    }
+
+    #[test]
+    fn ddk_transfer_command_decodes_to_a_render() {
+        // gles-tri's glReadPixels: the 64x64 target copied as U32 to a linear buffer
+        let cmd = words(40, &[
+            (2, &[0x200, 0x1ff8]),
+            (8, &[0x4_0004, 0, 0x2_3000, 0, 0x202, 0x2a_c0a0, 0x2a_c080, 3]),
+            (16, &[0, 0x3f_003f, 0x2a_c040, 0x2_1300, 0, 0x2a_c000, 0x1_0001, 0x80_0000]),
+            (26, &[0x9680_0000, 0x0200_007c, 0x3f, 0x3f]),
+        ]);
+        let r = ddk::transfer_render(&cmd).unwrap();
+        assert_eq!((r.origin, r.tiles, r.size), ((0, 0), (4, 4), (64, 64)));
+        assert_eq!(r.eot, (0x2a_c0a0, 0x2a_c080, 8, 16));
+        assert_eq!(r.bgnd, Some((0x2a_c040, 0x2_1300, 0x2a_c000, 4, 16)));
+        assert_eq!(r.pbe[0], [0x0200_007c_9680_0000, 0x3f_0000_003f, 0]);
+        // another render mode is reported
+        let mut other = cmd.clone();
+        other[15] = 1;
+        assert!(ddk::transfer_render(&other).is_err());
+    }
+
+    #[test]
+    fn ddk_ppp_block_decodes() {
+        // the DDK's PPP state for gles-tri's triangle: ISP words, the fragment PDS
+        // programs, the varyings' coefficient program, the region clip, the viewport, the W
+        // clamp, the output selects, the varying words and the PPP control
+        let w = [
+            0x007f_0cff, 0x03c4_0000, 0x002e_0f00, 0x0e00_0000, 0, 0, 0, 0xa_4340, 0xa_42c0, 0x411, 0, 0xa_4300, 0x8000_0003, 3, 0x4200_0000, 0x4200_0000,
+            0x4200_0000, 0x4200_0000, 0x3f00_0000, 0x3f00_0000, 0x33d6_bf95, 0x0701_0000, 3, 0, 0, 0x7a0, 0,
+        ];
+        let mut p = Ppp::default();
+        p.apply(&w).unwrap();
+        assert_eq!((p.ispctl, p.ispa, p.ispb), (0x03c4_0000, 0x002e_0f00, 0x0e00_0000));
+        assert_eq!((p.pds, p.varyingbase), ([0xa_4340, 0xa_42c0, 0x411, 0], 0xa_4300));
+        assert_eq!(p.region_clip, [0x8000_0003, 3]);
+        assert_eq!(p.viewports, vec![[32.0, 32.0, 32.0, 32.0, 0.5, 0.5]]);
+        assert_eq!((p.outsel, p.varying, p.ppp_ctrl), (0x0701_0000, [3, 0, 0], 0x7a0));
+    }
+
+    #[test]
+    fn snapped_window_positions_are_on_the_sixteenth_pixel_grid() {
+        // gles-tri's triangle in a 64x64 viewport: 6.4 and 57.6 snap to 6.375 and 57.625
+        let v = [vertex(-0.8, -0.8, 0.0, 1.0), vertex(0.8, -0.8, 0.0, 1.0), vertex(0.0, 0.8, 0.0, 1.0)];
+        let mut out = Vec::new();
+        let p = Ppp { viewports: vec![[32.0, 32.0, 32.0, 32.0, 0.5, 0.5]], ppp_ctrl: 1 << 10, ..Default::default() };
+        assemble(&v, 6, &p, true, &mut out, &mut JobStats::default(), false).unwrap();
+        let win: Vec<[f32; 2]> = out[0].v.iter().map(|v| [v.win[0], v.win[1]]).collect();
+        assert_eq!(win, vec![[6.375, 6.375], [57.625, 6.375], [32.0, 57.625]]);
+        // unsnapped (the mainline path) they stay where the viewport puts them
+        out.clear();
+        assemble(&v, 6, &p, false, &mut out, &mut JobStats::default(), false).unwrap();
+        assert!((out[0].v[0].win[0] - 6.4).abs() < 1e-5);
     }
 }
 

@@ -1,0 +1,18 @@
+# StarFive's closed GPU stack (Imagination DDK 1.19) renders tests/gpu/pvr-ddk/gles-tri.c:
+# a glClear and a shaded triangle, read back with glReadPixels. Its two result lines must be
+# what the program prints on a real VisionFive 2, byte for byte (FNV-1a of the 64x64 pixels and
+# six probes). docs/visionfive2.md has the card this needs: StarFive's Debian with the GPU
+# firmware in its initrd, root logged in on the serial console, and gles-tri (built on a
+# VisionFive 2, as the source says) in /root.
+#   SBC_GPU_DDK=1 sbc-emu run --board visionfive2 --sd CARD.img --script scripts/visionfive2-ddk-gles-tri.txt
+wait-serial root@starfive
+sleep 5
+serial \n
+# GDM's GNOME Shell holds the GPU; only gles-tri's jobs are wanted
+serial systemctl isolate multi-user.target; echo M_""ULTI\n
+wait-serial M_ULTI
+serial cd /root; ./gles-tri out.ppm > tri.txt 2>&1; cat tri.txt; echo R_""DONE\n
+wait-serial R_DONE
+serial grep -c -x -F -e 'CLEAR fnv=9769ddc5 (0,0)=1a334dff (32,32)=1a334dff (32,50)=1a334dff (14,10)=1a334dff (50,10)=1a334dff (63,63)=1a334dff' -e 'TRI fnv=3cbc60d3 (0,0)=1a334dff (32,32)=3c4182ff (32,50)=0f14dcff (14,10)=cc1e15ff (50,10)=19d115ff (63,63)=1a334dff' tri.txt | grep -q '^2$' && echo GLES_TRI_""OK || echo GLES_TRI_""DIFFERS\n
+wait-serial GLES_TRI_OK
+quit

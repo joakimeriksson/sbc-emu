@@ -159,6 +159,8 @@ pub mod ddk {
     /// RGXFWIF_KCCB_CMD_POW (200), RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK (113)
     pub const KCCB_CMD_POW: u32 = 0x2abc_00c8;
     pub const KCCB_CMD_COMBINED_TA_3D_KICK: u32 = 0x2abc_0071;
+    /// RGXFWIF_HWRTDATA.sHWRTDataCommonFwAddr
+    pub const HWRTDATA_COMMON: u32 = 68;
     /// RGXFWIF_CCB_CMD_TYPE_UNFENCED_UPDATE
     pub const CCB_CMD_UNFENCED_UPDATE: u32 = 0x2abc_00da;
     /// RGXFWIF_OSINIT.sRGXCompChecks: RGXFWIF_COMPCHECKS
@@ -230,9 +232,10 @@ pub struct Firmware {
     pub running: bool,
     /// the driver talking is Imagination's DDK 1.19 (`pvrsrvkm`), not mainline's `powervr`
     pub ddk: bool,
-    /// serve DDK 1.19's driver (SBC_GPU_DDK=1). Off by default: its jobs are not run yet, so a
-    /// desktop that takes the GPU through it would draw nothing; unserved, the driver gives up
-    /// at boot and the desktop draws in software, as without this support.
+    /// serve DDK 1.19's driver (SBC_GPU_DDK=1). Off by default: of its jobs only what a simple
+    /// GLES program submits is run (`gfx`, `ddk`), so a desktop that takes the GPU through it
+    /// may draw wrongly or not at all; unserved, the driver gives up at boot and the desktop
+    /// draws in software, as without this support.
     pub serve_ddk: bool,
     /// the "not served" message was printed
     told_unserved: bool,
@@ -257,7 +260,7 @@ pub struct Firmware {
     /// compute invocations run, and GPU programs abandoned on an unimplemented instruction
     pub invocations: u64,
     pub gpu_faults: u64,
-    /// DDK 1.19 job commands and read-modify-write updates skipped (not modelled)
+    /// DDK 1.19 compute jobs and read-modify-write updates skipped (not modelled)
     pub unrun_jobs: u64,
     /// the 3D pipeline: scenes between their geometry and fragment jobs
     pub gfx: crate::gfx::Gfx,
@@ -341,7 +344,7 @@ impl Firmware {
         // with SBC_GPU_DDK=1 into a run without it, its driver is already up)
         if ddk && !self.serve_ddk && !(self.ddk && self.boots > 0) {
             if !self.told_unserved {
-                eprintln!("[gpu fw] Imagination's DDK 1.19 driver: not served (its GPU jobs are not run yet; SBC_GPU_DDK=1 serves it)");
+                eprintln!("[gpu fw] Imagination's DDK 1.19 driver: not served (only some of its GPU jobs are modelled; SBC_GPU_DDK=1 serves it)");
                 self.told_unserved = true;
             }
             return;
@@ -527,9 +530,9 @@ impl Firmware {
     /// A context's client command ring has new commands (`struct rogue_fwif_kccb_cmd_kick_data`,
     /// RGXFWIF_KCCB_CMD_KICK_DATA, at `kick`): run them in order.
     ///
-    /// Under DDK 1.19 only the synchronisation commands run (fences, updates); its job
-    /// commands (geometry, fragment, compute, transfer) have their own layouts, which are not
-    /// modelled: they are counted in `unrun_jobs` and skipped.
+    /// Under DDK 1.19 the geometry, fragment and transfer jobs run from their own layouts
+    /// (`gfx::ddk`); its compute jobs and read-modify-write updates are not modelled: they
+    /// are counted in `unrun_jobs` and skipped.
     ///
     /// The walk is bounded (`MAX_RING_STEPS`); a command whose size is not a multiple of 4,
     /// larger than `MAX_CCB_CMD_SIZE` or larger than the ring, or one that would not move
@@ -583,10 +586,11 @@ impl Firmware {
                         self.wr(ram, addr, value);
                     }
                 }
-                // a job (RGX_CCB_TYPE_TASK) or a read-modify-write update for DDK 1.19
-                _ if self.ddk && (ty & CCB_TYPE_TASK != 0 || ty == DDK_CCB_CMD_RMW_UPDATE || ty == DDK_CCB_CMD_UNFENCED_RMW_UPDATE) => {
+                // DDK 1.19's compute jobs and read-modify-write updates (its TDM transfers'):
+                // not modelled
+                _ if self.ddk && (ty == CCB_CMD_CDM || ty == DDK_CCB_CMD_RMW_UPDATE || ty == DDK_CCB_CMD_UNFENCED_RMW_UPDATE || (ty & CCB_TYPE_TASK != 0 && !matches!(ty, CCB_CMD_GEOM | CCB_CMD_FRAG | CCB_CMD_FRAG_PR | CCB_CMD_TQ_3D))) => {
                     if self.unrun_jobs == 0 {
-                        eprintln!("[gpu fw] DDK 1.19 command {ty:#x}: not run (DDK jobs and RMW updates are not modelled)");
+                        eprintln!("[gpu fw] DDK 1.19 command {ty:#x}: not run (its compute jobs and RMW updates are not modelled)");
                     }
                     self.unrun_jobs = self.unrun_jobs.wrapping_add(1);
                 }
@@ -604,11 +608,15 @@ impl Firmware {
                     self.jobs = self.jobs.wrapping_add(1);
                 }
                 CCB_CMD_GEOM | CCB_CMD_FRAG | CCB_CMD_TQ_3D => {
+                    if self.ddk && self.trace {
+                        self.ddk_dump(ram, ctx, pc, ty, body, size);
+                    }
                     let words: Vec<u32> = (0..size / 4).map(|i| self.rd(ram, body.wrapping_add(4 * i))).collect();
-                    // the render size: the HWRT data's common part, screen_pixel_max
+                    // the render size: the HWRT data's common part (RGXFWIF_HWRTDATA_COMMON at
+                    // HWRTDATA +68 under DDK 1.19), screen_pixel_max
                     let screen = match (ty, words.get(1)) {
                         (CCB_CMD_FRAG, Some(&hwrt)) => {
-                            let common = self.rd(ram, hwrt.wrapping_add(164));
+                            let common = self.rd(ram, hwrt.wrapping_add(if self.ddk { ddk::HWRTDATA_COMMON } else { 164 }));
                             self.rd(ram, common.wrapping_add(4))
                         }
                         _ => 0,
@@ -616,10 +624,13 @@ impl Firmware {
                     let mut vm = crate::vm::Vm::new(pc);
                     let mut mem = crate::cdm::GpuMem { ram, vm: &mut vm };
                     let trace = self.job_trace();
-                    let r = match ty {
-                        CCB_CMD_GEOM => self.gfx.geom(&mut mem, &words, trace),
-                        CCB_CMD_FRAG => self.gfx.frag(&mut mem, &words, screen, trace),
-                        _ => self.gfx.transfer(&mut mem, &words, trace),
+                    let r = match (ty, self.ddk) {
+                        (CCB_CMD_GEOM, false) => self.gfx.geom(&mut mem, &words, trace),
+                        (CCB_CMD_FRAG, false) => self.gfx.frag(&mut mem, &words, screen, trace),
+                        (_, false) => self.gfx.transfer(&mut mem, &words, trace),
+                        (CCB_CMD_GEOM, true) => self.gfx.geom_ddk(&mut mem, &words, trace),
+                        (CCB_CMD_FRAG, true) => self.gfx.frag_ddk(&mut mem, &words, screen, trace),
+                        (_, true) => self.gfx.transfer_ddk(&mut mem, &words, trace),
                     };
                     if let Err(e) = r {
                         if trace || self.gpu_faults == 0 {
@@ -641,6 +652,58 @@ impl Firmware {
         }
         self.wr(ram, ctl.wrapping_add(CCCB_READ_OFFSET), roff);
         self.irq = true;
+    }
+
+    /// Trace: a DDK 1.19 job command, its HWRT data and context, and what SBC_GPU_DUMP names
+    /// (`va:words` in hex:decimal, comma-separated; a `p` or `u` after the count
+    /// disassembles PDS or USC code there).
+    fn ddk_dump(&self, ram: &FlatRam, ctx: u32, pc: u64, ty: u32, body: u32, size: u32) {
+        let words: Vec<u32> = (0..size / 4).map(|i| self.rd(ram, body.wrapping_add(4 * i))).collect();
+        dump_words(&format!("ddk cmd {ty:#x} body"), &words);
+        if ty == CCB_CMD_GEOM || ty == CCB_CMD_FRAG {
+            let hwrt = words.get(1).copied().unwrap_or(0);
+            let w: Vec<u32> = (0..64).map(|i| self.rd(ram, hwrt.wrapping_add(4 * i))).collect();
+            dump_words(&format!("hwrt {hwrt:#x}"), &w);
+            let common = w[ddk::HWRTDATA_COMMON as usize / 4];
+            let w: Vec<u32> = (0..22).map(|i| self.rd(ram, common.wrapping_add(4 * i))).collect();
+            dump_words(&format!("hwrt common {common:#x}"), &w);
+        }
+        let w: Vec<u32> = (0..48).map(|i| self.rd(ram, ctx.wrapping_add(4 * i))).collect();
+        dump_words(&format!("ctx {ctx:#x}"), &w);
+        let mut vm = crate::vm::Vm::new(pc);
+        let dump_va = |vm: &mut crate::vm::Vm, ram: &FlatRam, label: &str, va: u64, n: u64| {
+            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, va + 4 * i).unwrap_or(0xdead_beef)).collect();
+            dump_words(&format!("{label} va {va:#x}"), &w);
+        };
+        if let Ok(v) = std::env::var("SBC_GPU_DUMP") {
+            for item in v.split(',') {
+                let mut it = item.split(':');
+                if let (Some(a), Some(n)) = (it.next(), it.next()) {
+                    let (pds, usc) = (n.ends_with('p'), n.ends_with('u'));
+                    if let (Ok(a), Ok(n)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), n.trim_end_matches(['p', 'u']).parse::<u64>()) {
+                        if usc {
+                            let b: Vec<u8> = (0..n).flat_map(|i| vm.read32(ram, a + 4 * i).unwrap_or(0).to_le_bytes()).collect();
+                            eprintln!("[gpu dump] usc {a:#x}:");
+                            for l in crate::usc::disassemble(&b).lines() {
+                                eprintln!("[gpu dump]   {l}");
+                            }
+                        } else if pds {
+                            let w: Vec<u32> = (0..n).map(|i| vm.read32(ram, a + 4 * i).unwrap_or(0)).collect();
+                            eprintln!("[gpu dump] pds {a:#x}:");
+                            for l in crate::pds::disassemble(&w).lines() {
+                                eprintln!("[gpu dump]   {l}");
+                            }
+                        } else {
+                            dump_va(&mut vm, ram, "dump", a, n);
+                        }
+                    }
+                }
+            }
+        }
+        if let (CCB_CMD_GEOM, [_, _, _, _, lo, hi, ..]) = (ty, words.as_slice()) {
+            let stream = (*lo as u64 | (*hi as u64) << 32) & 0xff_ffff_fffc;
+            dump_va(&mut vm, ram, "vdm stream", stream, 64);
+        }
     }
 
     /// The UFOs (RGXFWIF_UFO: a firmware address and a value) of a DDK 1.19 fence or update
@@ -678,6 +741,15 @@ impl Firmware {
     /// Whether an interrupt to the host is due (and clear the request).
     pub fn take_interrupt(&mut self) -> bool {
         std::mem::take(&mut self.irq)
+    }
+}
+
+/// Trace: words as hex, eight per line.
+fn dump_words(label: &str, w: &[u32]) {
+    eprintln!("[gpu dump] {label} ({} words)", w.len());
+    for (i, c) in w.chunks(8).enumerate() {
+        let s: Vec<String> = c.iter().map(|v| format!("{v:08x}")).collect();
+        eprintln!("[gpu dump]   +{:03x}: {}", 32 * i, s.join(" "));
     }
 }
 
@@ -960,14 +1032,14 @@ mod tests {
     }
 
     #[test]
-    fn ddk_rmw_updates_and_jobs_are_counted_as_not_run() {
+    fn ddk_rmw_updates_and_compute_jobs_are_counted_as_not_run() {
         let (mut fw, mut ram) = ddk_setup();
         fw.boot(&mut ram, 0x1000);
         let (ctx, ctl, ccb) = (FW_BASE + 0x200, FW_BASE + 0x300, FW_BASE + 0x1100);
         fw.wr(&mut ram, ctx + CTX_CCBCTL, ctl);
         fw.wr(&mut ram, ctx + CTX_CCB, ccb);
         let mut off = 0;
-        for ty in [DDK_CCB_CMD_RMW_UPDATE, CCB_CMD_GEOM, DDK_CCB_CMD_UNFENCED_RMW_UPDATE] {
+        for ty in [DDK_CCB_CMD_RMW_UPDATE, CCB_CMD_CDM, DDK_CCB_CMD_UNFENCED_RMW_UPDATE] {
             fw.wr(&mut ram, ccb + off, ty);
             fw.wr(&mut ram, ccb + off + 4, 8);
             fw.wr(&mut ram, ccb + off + 16, FW_BASE + 0xb00);
@@ -983,6 +1055,27 @@ mod tests {
         assert_eq!(fw.rd(&ram, ctl + CCCB_READ_OFFSET), off);
         assert_eq!(fw.unrun_jobs, 3);
         assert_eq!(fw.rd(&ram, FW_BASE + 0xb00), 0);
+    }
+
+    #[test]
+    fn ddk_graphics_jobs_run_with_their_own_layouts() {
+        // a geometry job of the wrong size is a GPU fault, not a skipped command: it went to
+        // the DDK geometry decoder (RGXFWIF_CMDTA, 64 bytes)
+        let (mut fw, mut ram) = ddk_setup();
+        fw.boot(&mut ram, 0x1000);
+        let (ctx, ctl, ccb) = (FW_BASE + 0x200, FW_BASE + 0x300, FW_BASE + 0x1100);
+        fw.wr(&mut ram, ctx + CTX_CCBCTL, ctl);
+        fw.wr(&mut ram, ctx + CTX_CCB, ccb);
+        fw.wr(&mut ram, ccb, CCB_CMD_GEOM);
+        fw.wr(&mut ram, ccb + 4, 8);
+        fw.wr(&mut ram, FW_BASE + 0x100, KCCB_CMD_KICK);
+        fw.wr(&mut ram, FW_BASE + 0x108, ctx);
+        fw.wr(&mut ram, FW_BASE + 0x10c, 24);
+        fw.wr(&mut ram, FW_BASE + 0x110, 0x3ff);
+        fw.wr(&mut ram, FW_BASE + CCB_WRITE_OFFSET, 1);
+        fw.doorbell(&mut ram);
+        assert_eq!((fw.jobs, fw.unrun_jobs, fw.gpu_faults), (1, 0, 1));
+        assert_eq!(fw.rd(&ram, ctl + CCCB_READ_OFFSET), 24);
     }
 
     #[test]

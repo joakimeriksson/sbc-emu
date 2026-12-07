@@ -13,7 +13,8 @@
 //!
 //! Compute jobs run: `cdm` walks the compute data master's control stream and runs each
 //! kernel's tasks, `pds` interprets the data-sequencer programs that load the shader's
-//! inputs, and `usc` decodes and executes the shader programs themselves.
+//! inputs, and `usc` decodes and executes the shader programs themselves. Geometry, fragment
+//! and transfer jobs run in `gfx`, from mainline's command layouts or (`gfx::ddk`) the DDK's.
 pub mod cdm;
 pub mod firmware;
 pub mod fw;
