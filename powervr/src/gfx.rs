@@ -84,7 +84,7 @@ pub struct Scene {
 /// State kept between kicks: scenes waiting for their fragment job.
 #[derive(Default)]
 pub struct Gfx {
-    scenes: HashMap<u32, Scene>,
+    pub(crate) scenes: HashMap<u32, Scene>,
     pub draws: u64,
     pub prims: u64,
     pub tiles: u64,
@@ -1136,6 +1136,11 @@ impl Gfx {
         self.render_scene(mem, hwrt, &scene, &render, trace)
     }
 
+    /// A DDK abort: the scene of `hwrt` is discarded, not rendered.
+    pub(crate) fn abort(&mut self, hwrt: u32) {
+        self.scenes.remove(&hwrt);
+    }
+
     /// Render `scene`, the one taken from `hwrt`.
     fn render_scene(&mut self, mem: &mut GpuMem, hwrt: u32, scene: &Scene, render: &Render, trace: bool) -> Result<(), String> {
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
@@ -1190,6 +1195,11 @@ impl Gfx {
     }
 
     fn run_transfer(&mut self, mem: &mut GpuMem, render: &Render, trace: bool) -> Result<(), String> {
+        // the region comes straight from the command: keep it within what a render may be
+        let ((ox, oy), (tx, ty), (w, h)) = (render.origin, render.tiles, render.size);
+        if w > MAX_RENDER_SIZE || h > MAX_RENDER_SIZE || (ox + tx) * TILE > MAX_RENDER_SIZE || (oy + ty) * TILE > MAX_RENDER_SIZE {
+            return Err(format!("transfer of {tx}x{ty} tiles from tile ({ox}, {oy}) on {w}x{h} exceeds {MAX_RENDER_SIZE}x{MAX_RENDER_SIZE}"));
+        }
         let mut job = Job { mem, pds: Pds::default(), cache: HashMap::new(), trace, stats: JobStats::default() };
         let tiles = render.run(&mut job, &[])?;
         self.tiles = self.tiles.wrapping_add(tiles);
@@ -1524,6 +1534,9 @@ mod tests {
         assert!(g.transfer(&mut mem, &[], false).is_err());
         // an oversized render
         assert!(g.frag(&mut mem, &[0; 120], 0x7fff_7fff, false).is_err());
+        // a transfer of 1023x1023 tiles (FAST_SCALE, the rest zero) is refused before it runs
+        let tq = words(TRANSFER_CMD_BYTES / 4, &[((8 + 24) / 4, &[0x03ff_03ff]), ((8 + 56) / 4, &[3])]);
+        assert!(g.transfer(&mut mem, &tq, false).unwrap_err().contains("exceeds"));
     }
 
     #[test]

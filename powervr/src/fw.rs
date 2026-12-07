@@ -96,6 +96,9 @@ pub const CCB_CMD_FENCE_PR: u32 = 0x2abc_00d7;
 /// UNFENCED_RMW_UPDATE, 219), which its TDM transfers queue: not modelled
 const DDK_CCB_CMD_RMW_UPDATE: u32 = 0x2abc_00d6;
 const DDK_CCB_CMD_UNFENCED_RMW_UPDATE: u32 = 0x2abc_00db;
+/// RGXFWIF_CCB_CMD_TYPE_ABORT: a 3D command (CMDTA3D_SHARED first) that discards its HWRT
+/// data's scene instead of rendering it
+const DDK_CCB_CMD_ABORT: u32 = 0x2abc_80d3;
 pub const CCB_CMD_UNFENCED_UPDATE: u32 = 0x2abc_00dc;
 
 /// Where the two drivers' structures differ: offsets the firmware uses and command numbers.
@@ -588,6 +591,11 @@ impl Firmware {
                         self.wr(ram, addr, value);
                     }
                 }
+                // a scene the DDK discards: its geometry must not join the next render
+                DDK_CCB_CMD_ABORT if self.ddk => {
+                    let hwrt = self.rd(ram, body.wrapping_add(4));
+                    self.gfx.abort(hwrt);
+                }
                 // DDK 1.19's compute jobs, read-modify-write updates (its TDM transfers') and
                 // other task commands: not modelled
                 _ if self.ddk && (ty == CCB_CMD_CDM || ty == DDK_CCB_CMD_RMW_UPDATE || ty == DDK_CCB_CMD_UNFENCED_RMW_UPDATE || (ty & CCB_TYPE_TASK != 0 && !matches!(ty, CCB_CMD_GEOM | CCB_CMD_FRAG | CCB_CMD_FRAG_PR | CCB_CMD_TQ_3D))) => {
@@ -1043,7 +1051,8 @@ mod tests {
         fw.wr(&mut ram, ctx + CTX_CCBCTL, ctl);
         fw.wr(&mut ram, ctx + CTX_CCB, ccb);
         let mut off = 0;
-        for ty in [DDK_CCB_CMD_RMW_UPDATE, CCB_CMD_CDM, DDK_CCB_CMD_UNFENCED_RMW_UPDATE] {
+        // ... and task commands other than the graphics jobs: TQ_TDM, TQ_2D, NULL
+        for ty in [DDK_CCB_CMD_RMW_UPDATE, CCB_CMD_CDM, DDK_CCB_CMD_UNFENCED_RMW_UPDATE, 0x2abc_80ce, 0x2abc_80d0, 0x2abc_80d2] {
             fw.wr(&mut ram, ccb + off, ty);
             fw.wr(&mut ram, ccb + off + 4, 8);
             fw.wr(&mut ram, ccb + off + 16, FW_BASE + 0xb00);
@@ -1057,8 +1066,33 @@ mod tests {
         fw.wr(&mut ram, FW_BASE + CCB_WRITE_OFFSET, 1);
         fw.doorbell(&mut ram);
         assert_eq!(fw.rd(&ram, ctl + CCCB_READ_OFFSET), off);
-        assert_eq!(fw.unrun_jobs, 3);
+        assert_eq!(fw.unrun_jobs, 6);
+        assert_eq!(fw.jobs, 0);
         assert_eq!(fw.rd(&ram, FW_BASE + 0xb00), 0);
+    }
+
+    #[test]
+    fn a_ddk_abort_drops_its_scene() {
+        let (mut fw, mut ram) = ddk_setup();
+        fw.boot(&mut ram, 0x1000);
+        let (ctx, ctl, ccb) = (FW_BASE + 0x200, FW_BASE + 0x300, FW_BASE + 0x1100);
+        fw.wr(&mut ram, ctx + CTX_CCBCTL, ctl);
+        fw.wr(&mut ram, ctx + CTX_CCB, ccb);
+        let hwrt = 0xc002_b600;
+        fw.gfx.scenes.insert(hwrt, crate::gfx::Scene::default());
+        fw.gfx.scenes.insert(hwrt + 0x100, crate::gfx::Scene::default());
+        fw.wr(&mut ram, ccb, DDK_CCB_CMD_ABORT);
+        fw.wr(&mut ram, ccb + 4, 8);
+        fw.wr(&mut ram, ccb + 20, hwrt);
+        fw.wr(&mut ram, FW_BASE + 0x100, KCCB_CMD_KICK);
+        fw.wr(&mut ram, FW_BASE + 0x108, ctx);
+        fw.wr(&mut ram, FW_BASE + 0x10c, 24);
+        fw.wr(&mut ram, FW_BASE + 0x110, 0x3ff);
+        fw.wr(&mut ram, FW_BASE + CCB_WRITE_OFFSET, 1);
+        fw.doorbell(&mut ram);
+        assert_eq!(fw.rd(&ram, ctl + CCCB_READ_OFFSET), 24);
+        assert!(!fw.gfx.scenes.contains_key(&hwrt) && fw.gfx.scenes.contains_key(&(hwrt + 0x100)));
+        assert_eq!((fw.unrun_jobs, fw.gpu_faults), (0, 0));
     }
 
     #[test]

@@ -1529,10 +1529,11 @@ impl Machine<'_> {
             if g.p1.is_some() || g.pck.is_some() || g.tst.is_some() || g.mov.is_some() || g.backend.is_some() {
                 return Err("f16sop grouped with other ops not implemented".into());
             }
-            let w = f16sop(&enc, &s)?;
-            for (i, d) in g.dst.iter().enumerate() {
-                if let Some(d) = d {
-                    self.set_reg(inst, d.offset(k), w[i])?;
+            // only the results the configuration produces are written (w1 only by one with two)
+            let (w0, w1) = f16sop(&enc, &s)?;
+            for (d, w) in g.dst.iter().zip([Some(w0), w1]) {
+                if let (Some(d), Some(w)) = (d, w) {
+                    self.set_reg(inst, d.offset(k), w)?;
                 }
             }
             return Ok(());
@@ -2039,11 +2040,12 @@ pub const F16SOP_CONFIGS: &[([u8; F16SOP_BYTES], &str)] = &[
     ([0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0, 0xb1, 0x00, 0x00, 0x00, 0x99, 0x99, 0xf0], "f16x4_to_u8888"),
 ];
 
-/// F16SOP for one instance, in the configurations `F16SOP_CONFIGS` names; returns w0, w1.
+/// F16SOP for one instance, in the configurations `F16SOP_CONFIGS` names; returns w0, and
+/// w1 for a configuration that has a second result.
 /// - f32_to_f16x2: w0 = (s0, s1) and w1 = (s2, s3) as F16 pairs (first in the low half);
 /// - f16x4_to_u8888: w0 = the four F16 channels of s0 and s1 (low halves first) as unsigned
 ///   normalised bytes, the first in the low byte.
-fn f16sop(enc: &[u8; F16SOP_BYTES], s: &[u32; 6]) -> Result<[u32; 2], String> {
+fn f16sop(enc: &[u8; F16SOP_BYTES], s: &[u32; 6]) -> Result<(u32, Option<u32>), String> {
     let name = F16SOP_CONFIGS.iter().find(|c| &c.0 == enc).map(|c| c.1);
     let half = |v: u32| f32_to_f16(f(v)) as u32;
     let unorm8 = |h: u32| -> u32 {
@@ -2051,10 +2053,10 @@ fn f16sop(enc: &[u8; F16SOP_BYTES], s: &[u32; 6]) -> Result<[u32; 2], String> {
         if x.is_nan() { 0 } else { (x.clamp(0.0, 1.0) * 255.0).round() as u32 }
     };
     match name {
-        Some("f32_to_f16x2") => Ok([half(s[0]) | half(s[1]) << 16, half(s[2]) | half(s[3]) << 16]),
+        Some("f32_to_f16x2") => Ok((half(s[0]) | half(s[1]) << 16, Some(half(s[2]) | half(s[3]) << 16))),
         Some("f16x4_to_u8888") => {
             let c = [s[0] & 0xffff, s[0] >> 16, s[1] & 0xffff, s[1] >> 16];
-            Ok([c.iter().enumerate().fold(0, |acc, (i, &h)| acc | unorm8(h) << (8 * i)), 0])
+            Ok((c.iter().enumerate().fold(0, |acc, (i, &h)| acc | unorm8(h) << (8 * i)), None))
         }
         _ => Err(format!("F16SOP configuration [{}] not implemented", enc.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "))),
     }
