@@ -41,11 +41,14 @@ struct Pe {
     sre: u64,
     running: Vec<(usize, u8)>,
     cached: std::cell::Cell<Option<Option<usize>>>,
+    /// its SGIs/PPIs that are enabled, Group 1, asserted and not active, one bit per INTID (as
+    /// `Gic::ready` for the SPIs)
+    ready: u32,
 }
 impl Default for Pe {
     fn default() -> Self {
         Self { private: [Line::default(); 32], pmr: 0, cpu_ctlr: 0, group1: false, waker: 6, sre: 7,
-            running: Vec::new(), cached: std::cell::Cell::new(None) }
+            running: Vec::new(), cached: std::cell::Cell::new(None), ready: 0 }
     }
 }
 
@@ -56,8 +59,9 @@ pub struct Gic {
     route: Vec<u64>,
     pes: Vec<Pe>,
     affinities: Vec<u64>,
-    /// SPIs that are enabled, Group 1, asserted and not active (any PE may take them)
-    ready: std::cell::RefCell<Option<Vec<u16>>>,
+    /// SPIs that are enabled, Group 1, asserted and not active (any PE may take them), one
+    /// bit per INTID, kept up to date as the lines change (`update_ready`)
+    ready: [u64; 512 / 64],
     /// the PE whose ICC registers system-register accesses reach
     pub cur: usize,
     pub acknowledges: u64,
@@ -83,14 +87,43 @@ impl Gic {
         let n = affinities.len();
         assert!((1..=8).contains(&n));
         Self { ctlr: 0x40, shared: vec![Line::default(); intids], route: vec![0; intids], pes: (0..n).map(|_| Pe::default()).collect(), affinities: affinities.to_vec(),
-            ready: std::cell::RefCell::new(None), cur: 0, acknowledges: 0 }
+            ready: [0; 512 / 64], cur: 0, acknowledges: 0 }
     }
     pub fn cpus(&self) -> usize { self.pes.len() }
     /// Something shared changed: every PE's answer may differ.
-    fn changed(&self) { self.ready.replace(None); for p in &self.pes { p.cached.set(None); } }
+    #[inline]
+    fn changed(&self) { for p in &self.pes { p.cached.set(None); } }
+    /// SPI `id` changed: its place in `ready`, and every PE's answer.
+    #[inline]
+    fn shared_changed(&mut self, id: usize) { self.update_ready(id); self.changed(); }
+    /// A line any PE may take when its priority allows.
+    #[inline]
+    fn takeable(l: &Line) -> bool { l.enabled && l.group && !l.active && l.asserted() }
+    /// SPI `id`'s place in `ready` (nothing for an INTID out of range or below 32).
+    #[inline]
+    fn update_ready(&mut self, id: usize) {
+        if !(32..self.shared.len()).contains(&id) { return; }
+        let bit = 1u64 << (id % 64);
+        if Self::takeable(&self.shared[id]) { self.ready[id / 64] |= bit; } else { self.ready[id / 64] &= !bit; }
+    }
+    /// PE `pe`'s private line `id`'s place in its `ready` (an SPI's: `update_ready`).
+    #[inline]
+    fn update_private(&mut self, pe: usize, id: usize) {
+        if id >= 32 { return self.update_ready(id); }
+        let p = &mut self.pes[pe];
+        if Self::takeable(&p.private[id]) { p.ready |= 1 << id; } else { p.ready &= !(1 << id); }
+    }
+    /// Rebuild every `ready` from the lines (after a restore).
+    fn rebuild_ready(&mut self) {
+        self.ready = [0; 512 / 64];
+        for id in 32..self.shared.len() { self.update_ready(id); }
+        for pe in 0..self.pes.len() { for id in 0..32 { self.update_private(pe, id); } }
+        self.changed();
+    }
     fn line(&self, pe: usize, id: usize) -> &Line { if id < 32 { &self.pes[pe].private[id] } else { &self.shared[id] } }
     fn line_mut(&mut self, pe: usize, id: usize) -> &mut Line { if id < 32 { &mut self.pes[pe].private[id] } else { &mut self.shared[id] } }
 
+    #[inline]
     fn drive(line: &mut Line, high: bool) -> bool {
         let changed = line.level != high;
         if line.edge && high && !line.level { line.pending = true; }
@@ -98,21 +131,25 @@ impl Gic {
         changed
     }
     /// Drive an SPI input (or, for INTIDs below 32, PE 0's PPI).
+    #[inline]
     pub fn set_line(&mut self, id: usize, high: bool) {
         if id < 32 { return self.set_ppi(0, id, high); }
-        if Self::drive(&mut self.shared[id], high) { self.changed(); }
+        if Self::drive(&mut self.shared[id], high) { self.shared_changed(id); }
     }
     /// Drive PE `pe`'s private peripheral interrupt `id` (16..32).
+    #[inline]
     pub fn set_ppi(&mut self, pe: usize, id: usize, high: bool) {
         if pe >= self.pes.len() { return; }
-        if Self::drive(&mut self.pes[pe].private[id], high) { self.pes[pe].cached.set(None); }
+        if Self::drive(&mut self.pes[pe].private[id], high) { self.update_private(pe, id); self.pes[pe].cached.set(None); }
     }
 
     /// Whether SPI `id` may be delivered to PE `pe`.
+    #[inline]
     fn routed(&self, id: usize, pe: usize) -> bool {
         let r = self.route[id];
         r & (1 << 31) != 0 || r & 0xff_00ff_ffff == self.affinities[pe]
     }
+    #[inline]
     fn highest(&self, pe: usize) -> Option<usize> {
         let p = &self.pes[pe];
         if let Some(result) = p.cached.get() { return result; }
@@ -124,16 +161,29 @@ impl Gic {
         let p = &self.pes[pe];
         if self.ctlr & 3 == 0 || !p.group1 || p.waker & 2 != 0 { return None; }
         let running = p.running.last().map_or(256, |(_, pr)| *pr as u16);
-        let ok = |l: &Line| l.enabled && l.group && !l.active && l.asserted() && l.priority < p.pmr && (l.priority as u16) < running;
-        let private = (0..32).filter(|&i| ok(&p.private[i]));
-        let mut ready = self.ready.borrow_mut();
-        let ready = ready.get_or_insert_with(|| (32..self.shared.len()).filter(|&i| { let l = &self.shared[i]; l.enabled && l.group && !l.active && l.asserted() }).map(|i| i as u16).collect());
-        let shared = ready.iter().map(|&i| i as usize).filter(|&i| ok(&self.shared[i]) && self.routed(i, pe));
-        private.chain(shared).min_by_key(|&i| (self.line(pe, i).priority, i))
+        // the lowest (priority, INTID) of the takeable lines whose priority is above the mask
+        // and the running priority (and, an SPI, routed to this PE)
+        let limit = (p.pmr as u16).min(running);
+        let mut best: Option<(u8, usize)> = None;
+        let mut consider = |priority: u8, i: usize| {
+            if (priority as u16) < limit && best.is_none_or(|b| (priority, i) < b) { best = Some((priority, i)); }
+        };
+        let mut b = p.ready;
+        while b != 0 { let i = b.trailing_zeros() as usize; b &= b - 1; consider(p.private[i].priority, i); }
+        for (w, &bits) in self.ready.iter().enumerate() {
+            let mut b = bits;
+            while b != 0 {
+                let i = w * 64 + b.trailing_zeros() as usize; b &= b - 1;
+                if self.routed(i, pe) { consider(self.shared[i].priority, i); }
+            }
+        }
+        best.map(|(_, i)| i)
     }
     /// The IRQ output to PE `pe`.
+    #[inline]
     pub fn irq_out(&self, pe: usize) -> bool { pe < self.pes.len() && self.highest(pe).is_some() }
     /// The IRQ output to the current PE.
+    #[inline]
     pub fn irq(&self) -> bool { self.irq_out(self.cur) }
 
     pub fn sys_read(&mut self, reg: u32) -> Option<u64> {
@@ -146,7 +196,7 @@ impl Gic {
                     l.pending = false; l.active = true;
                     self.pes[c].running.push((i, pr));
                     self.acknowledges += 1;
-                    if i < 32 { self.pes[c].cached.set(None); } else { self.changed(); }
+                    if i < 32 { self.update_private(c, i); self.pes[c].cached.set(None); } else { self.shared_changed(i); }
                     i as u64
                 }
                 None => 1023,
@@ -187,6 +237,8 @@ impl Gic {
             r if r == key(3,0,12,12,3) || (key(3,0,12,8,4)..=key(3,0,12,8,7)).contains(&r) || (key(3,0,12,9,1)..=key(3,0,12,9,3)).contains(&r) => {},
             _ => return false,
         }
+        // an EOI or a deactivation may make the line takeable again
+        if matches!(reg, EOIR | DIR) && ((v & 0xff_ffff) as usize) < self.shared.len() { self.update_private(c, (v & 0xff_ffff) as usize); }
         true
     }
     /// ICC_SGI1R_EL1 from the current PE: INTID in 27:24; IRM (bit 40) targets every PE but the
@@ -200,7 +252,7 @@ impl Gic {
             let aff0 = a & 0xff;
             let hit = if v & (1 << 40) != 0 { pe != self.cur }
                 else { a & !0xff == cluster && (v >> 44) & 15 == aff0 / 16 && v & (1 << (aff0 % 16)) != 0 };
-            if hit { self.pes[pe].private[id].pending = true; }
+            if hit { self.pes[pe].private[id].pending = true; self.update_private(pe, id); }
         }
     }
 
@@ -219,6 +271,15 @@ impl Gic {
             0x400..=0x5ff if (off-0x400) as usize + 4 <= self.shared.len() => { let i = (off-0x400) as usize; (0..4).fold(0, |v,n| v | ((self.line(pe, i+n).priority as u32) << (n*8))) }
             0xc00..=0xc7f if ((off-0xc00)/4*16) as usize + 16 <= self.shared.len() => { let i = ((off-0xc00)/4*16) as usize; (0..16).fold(0, |v,n| v | (u32::from(self.line(pe, i+n).edge) << (n*2+1))) }
             _ => 0,
+        }
+    }
+    /// The INTIDs a distributor register at `off` (in `bank_read`/`bank_write`'s banks) covers.
+    fn bank_lines(off: u64) -> std::ops::Range<usize> {
+        match off {
+            0x80..=0xbf | 0x100..=0x3ff => { let base = ((off - (off & !0x7f)) / 4 * 32) as usize; base..base + 32 }
+            0x400..=0x5ff => { let i = (off - 0x400) as usize; i..i + 4 }
+            0xc00..=0xc7f => { let i = ((off - 0xc00) / 4 * 16) as usize; i..i + 16 }
+            _ => 0..0,
         }
     }
     fn bank_write(&mut self, pe: usize, off: u64, v: u32) {
@@ -261,7 +322,7 @@ impl Gic {
             0 => self.ctlr = (v & 0x37) | 0x40,
             0x6000..=0x6fff => { let i=((off-0x6000)/8) as usize; let shift=(off&4)*8; if i<self.shared.len() {self.route[i]=(self.route[i]&!(0xffff_ffff<<shift))|((v as u64)<<shift);} }
             o if Self::private_offset(o) => {},
-            _ => self.bank_write(0, off,v),
+            _ => { self.bank_write(0, off,v); for id in Self::bank_lines(off) { self.update_ready(id); } }
         }
     }
     /// `off` from the start of the redistributor region: PE `off / FRAME`.
@@ -280,14 +341,15 @@ impl Gic {
         if pe >= self.pes.len() { return; }
         self.pes[pe].cached.set(None); // the redistributor holds only its PE's interrupts
         match off { 0x14=>self.pes[pe].waker=if v&2!=0 {6}else{0},
-            o if o >= 0x10000 && Self::private_offset(o - 0x10000) => self.bank_write(pe, o-0x10000,v), _=>{} }
+            o if o >= 0x10000 && Self::private_offset(o - 0x10000) => { self.bank_write(pe, o-0x10000,v); for id in Self::bank_lines(o - 0x10000) { self.update_private(pe, id); } }
+            _=>{} }
     }
 }
 
 emu_core::snap_struct!(Line { group, enabled, pending, level, active, edge, priority });
-emu_core::snap_struct!(Pe { private, pmr, cpu_ctlr, group1, waker, sre, running } skip { cached });
+emu_core::snap_struct!(Pe { private, pmr, cpu_ctlr, group1, waker, sre, running } skip { cached, ready });
 emu_core::snap_struct!(Gic { ctlr, cur, acknowledges } fixed { shared, pes, route } skip { ready, affinities } after |s| {
-    s.changed();
+    s.rebuild_ready();
     if s.cur >= s.pes.len() { return Err(emu_core::snap::SnapError(format!("GIC: PE {} of {}", s.cur, s.pes.len()))); }
     Ok(())
 });
@@ -318,5 +380,84 @@ mod topology_test {
         assert!(!gic.irq_out(0));
         assert!(!gic.irq_out(1));
         assert!(gic.irq_out(2));
+    }
+}
+
+#[cfg(test)]
+mod ready_test {
+    use super::*;
+    use emu_core::snap::{Snap, R, W};
+
+    /// The highest pending interrupt of PE `pe` the slow way, from every line (what
+    /// `find_highest` answered before it kept the takeable lines in `ready`).
+    fn reference(g: &Gic, pe: usize) -> Option<usize> {
+        let p = &g.pes[pe];
+        if g.ctlr & 3 == 0 || !p.group1 || p.waker & 2 != 0 { return None; }
+        let running = p.running.last().map_or(256, |(_, pr)| *pr as u16);
+        let ok = |l: &Line| l.enabled && l.group && !l.active && l.asserted() && l.priority < p.pmr && (l.priority as u16) < running;
+        (0..32).filter(|&i| ok(&p.private[i]))
+            .chain((32..g.shared.len()).filter(|&i| ok(&g.shared[i]) && g.routed(i, pe)))
+            .min_by_key(|&i| (g.line(pe, i).priority, i))
+    }
+    fn check(g: &Gic, what: &str) {
+        for id in 32..g.shared.len() {
+            assert_eq!(g.ready[id / 64] >> (id % 64) & 1 != 0, Gic::takeable(&g.shared[id]), "{what}: SPI {id} in ready");
+        }
+        for (pe, p) in g.pes.iter().enumerate() {
+            for id in 0..32 { assert_eq!(p.ready >> id & 1 != 0, Gic::takeable(&p.private[id]), "{what}: PE {pe} INTID {id} in ready"); }
+            assert_eq!(g.highest(pe), reference(g, pe), "{what}: PE {pe}");
+            assert_eq!(g.irq_out(pe), reference(g, pe).is_some(), "{what}: PE {pe}'s IRQ");
+        }
+    }
+
+    /// Random distributor, redistributor, CPU-interface and line traffic: the kept `ready` sets
+    /// and the cached answers always agree with a scan of every line, and a restored GIC
+    /// rebuilds them.
+    #[test]
+    fn kept_ready_sets_match_a_full_scan() {
+        let mut g = Gic::with_cpus(4);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        g.dist_write(0, 0x12);
+        for pe in 0..4 {
+            g.redist_write(pe as u64 * FRAME + 0x14, 0);
+            g.cur = pe;
+            g.sys_write(PMR, 0xf0);
+            g.sys_write(GROUP1, 1);
+        }
+        // a few SPIs and PPIs/SGIs to play with, Group 1
+        for bank in 1..4 { g.dist_write(0x80 + 4 * bank, u32::MAX); }
+        for pe in 0..4 { g.redist_write(pe as u64 * FRAME + 0x10080, u32::MAX); }
+        check(&g, "set up");
+        for step in 0..20_000 {
+            let pe = rnd(4) as usize;
+            let spi = 32 + rnd(96) as usize;
+            match rnd(14) {
+                0 | 1 | 2 => g.set_line(spi, rnd(2) == 0),
+                3 | 4 => g.set_ppi(pe, 16 + rnd(16) as usize, rnd(2) == 0),
+                5 => g.dist_write(if rnd(2) == 0 { 0x100 } else { 0x180 } + 4 * (spi / 32) as u64, 1 << (spi % 32)),
+                6 => g.dist_write(0x400 + (spi & !3) as u64, (rnd(1 << 32) as u32) & 0xf0f0_f0f0),
+                7 => g.dist_write(0x6000 + 8 * spi as u64, if rnd(3) == 0 { 1 << 31 } else { (rnd(4) as u32) << 8 }),
+                8 => g.dist_write(0xc00 + 4 * (spi / 16) as u64, rnd(1 << 32) as u32),
+                9 => g.redist_write(pe as u64 * FRAME + 0x10000 + if rnd(2) == 0 { 0x100 } else { 0x180 }, 1 << rnd(32)),
+                10 => { g.cur = pe; g.sys_read(IAR); }
+                11 => { g.cur = pe; let r = g.pes[pe].running.last().map(|&(i, _)| i).unwrap_or(spi); g.sys_write(EOIR, r as u64); }
+                12 => { g.cur = pe; g.sys_write(SGI1R, (1 << 40) | (rnd(16) << 24)); }
+                _ => { g.cur = pe; g.sys_write(PMR, rnd(256)); }
+            }
+            check(&g, &format!("step {step}"));
+            if step % 2000 == 0 {
+                let mut w = W::default();
+                g.save(&mut w);
+                let mut back = Gic::with_cpus(4);
+                back.load(&mut R::new(&w.0)).unwrap();
+                check(&back, &format!("restored at step {step}"));
+                for pe in 0..4 { assert_eq!(back.highest(pe), g.highest(pe)); }
+                let mut again = W::default();
+                back.save(&mut again);
+                assert_eq!(again.0, w.0, "the same snapshot");
+            }
+        }
+        assert!(g.acknowledges > 100, "the traffic took interrupts: {}", g.acknowledges);
     }
 }
