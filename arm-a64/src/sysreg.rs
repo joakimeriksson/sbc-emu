@@ -43,6 +43,7 @@ pub struct Timer {
 }
 impl Timer {
     /// Level of the timer's interrupt output at counter value `now`.
+    #[inline]
     pub fn firing(&self, now: u64) -> bool {
         self.ctl & 1 != 0 && self.ctl & 2 == 0 && now >= self.cval
     }
@@ -175,18 +176,27 @@ pub const COUNTER_TEST_LOOP: [u32; 12] = [
 ];
 
 /// Counter ticks at `ns` nanoseconds for frequency `frq` (exact; 54 MHz avoids 128-bit math).
+#[inline]
 pub fn count_at(ns: u64, frq: u64) -> u64 {
-    if frq == 54_000_000 { ns / 500 * 27 + ns % 500 * 27 / 500 } else { (ns as u128 * frq as u128 / 1_000_000_000) as u64 }
+    // the common frequencies without a 128-bit division (the same value: ns = q * 500 + r, so
+    // ns * 27 / 500 = q * 27 + r * 27 / 500, and likewise 24 MHz is 3 / 125 of a ns)
+    match frq {
+        54_000_000 => ns / 500 * 27 + ns % 500 * 27 / 500,
+        24_000_000 => ns / 125 * 3 + ns % 125 * 3 / 125,
+        _ => (ns as u128 * frq as u128 / 1_000_000_000) as u64,
+    }
 }
 
 impl Cpu {
     /// Virtual time now, in ns.
+    #[inline]
     pub fn now_ns(&self) -> u64 {
         if let Some((t0, off)) = self.wall_clock { return (t0.elapsed().as_nanos() as i64 + off).max(0) as u64; }
         self.sys.time_base_ns + (self.instret - self.sys.time_base_instret)
     }
 
     /// Bring `sys.cnt` up to the current virtual time.
+    #[inline]
     pub fn refresh_counter(&mut self) { self.sys.cnt = count_at(self.now_ns(), self.sys.cntfrq); }
 
     /// The guest reads or writes a counter or timer register: the counter as of now, or as of
