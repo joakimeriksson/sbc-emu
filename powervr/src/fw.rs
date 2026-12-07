@@ -264,7 +264,7 @@ pub struct Firmware {
     pub invocations: u64,
     pub gpu_faults: u64,
     /// DDK 1.19 commands skipped (not modelled): compute jobs, read-modify-write updates and
-    /// task commands other than geometry, fragment, partial render and TQ_3D
+    /// task commands other than geometry, fragment, partial render, TQ_3D and abort
     pub unrun_jobs: u64,
     /// the 3D pipeline: scenes between their geometry and fragment jobs
     pub gfx: crate::gfx::Gfx,
@@ -535,9 +535,9 @@ impl Firmware {
     /// RGXFWIF_KCCB_CMD_KICK_DATA, at `kick`): run them in order.
     ///
     /// Under DDK 1.19 the geometry, fragment and transfer jobs run from their own layouts
-    /// (`gfx::ddk`); its compute jobs, read-modify-write updates and other task commands
-    /// (2D and TDM transfers, null and timestamp commands, ...) are not modelled: they are
-    /// counted in `unrun_jobs` and skipped.
+    /// (`gfx::ddk`), and an abort drops its HWRT data's scene; its compute jobs,
+    /// read-modify-write updates and other task commands (2D and TDM transfers, null and
+    /// timestamp commands, ...) are not modelled: they are counted in `unrun_jobs` and skipped.
     ///
     /// The walk is bounded (`MAX_RING_STEPS`); a command whose size is not a multiple of 4,
     /// larger than `MAX_CCB_CMD_SIZE` or larger than the ring, or one that would not move
@@ -592,7 +592,7 @@ impl Firmware {
                     }
                 }
                 // a scene the DDK discards: its geometry must not join the next render
-                DDK_CCB_CMD_ABORT if self.ddk => {
+                DDK_CCB_CMD_ABORT if self.ddk && size >= 8 => {
                     let hwrt = self.rd(ram, body.wrapping_add(4));
                     self.gfx.abort(hwrt);
                 }
