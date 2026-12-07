@@ -4,7 +4,8 @@
 //! device tree given directly (`--kernel Image --dtb bcm2712-rpi-5-b.dtb [--initrd FILE]`).
 //! The RP1 behind `pcie2`: its Ethernet on sbc-net's virtual network (`--net nat|local|none`,
 //! `--hostfwd`) or a lock-step kernel's port `eth0` (`--net lockstep`, docs/lockstep.md), its
-//! USB hosts with the emulated keyboard and tablet, its GPIO lines (the script's
+//! USB hosts with the emulated keyboard and tablet (and a USB stick with `--usb-drive IMAGE`:
+//! copy-on-write, the image file is never written), its GPIO lines (the script's
 //! `gpio GPIOn 1|0|float`).
 //!
 //! `--board asimov-head` is the same machine as the Asimov 1 humanoid's head computer
@@ -125,7 +126,7 @@ const HEAD: &str = "asimov-head";
 
 fn execute(args: &[String], head: bool) -> Result<(), String> {
     let tag = if head { HEAD } else { "pi5" };
-    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd"];
+    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd", "--usb-drive"];
     if head {
         // (--camera takes no value)
         let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
@@ -167,6 +168,10 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
     let seed = arg(args, "--seed").map(|v| v.parse::<u64>().map_err(|_| "--seed N")).transpose()?;
     // the run's own options (--net lockstep needs a lock-step kernel) before any file is opened
     let config = RunConfig::from_args(tag, args)?;
+    // --usb-drive IMAGE: a USB stick (copy-on-write: writes stay in memory, each boot starts
+    // from the image), opened here so that a missing file stops the run before it starts
+    let usb_drive = arg(args, "--usb-drive");
+    if let Some(path) = usb_drive { crate::disk::CowFile::open(path).map_err(|e| format!("{path}: {e}"))?; }
     let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
     let kernel = arg(args, "--kernel").map(read).transpose()?;
     let dtb = arg(args, "--dtb").map(read).transpose()?;
@@ -217,6 +222,9 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                 m.attach_camera(emu_core::usb::Camera::new());
             }
         }
+        if let Some(path) = usb_drive {
+            m.attach_usb_drive(Box::new(crate::disk::CowFile::open(path).map_err(|e| format!("{path}: {e}"))?));
+        }
         match net {
             "none" => {}
             // the RP1's port is a lock-step kernel's eth0 (docs/lockstep.md)
@@ -230,6 +238,7 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                 (true, false) => "keyboard, PCM2900C audio codec",
                 (true, true) => "USB camera, PCM2900C audio codec",
             };
+            let usb = if usb_drive.is_some() { format!("{usb}, a stick") } else { usb.to_string() };
             eprintln!(
                 "[{tag}] {} (BCM2712, revision {:x}): {smp} Cortex-A76 core(s) ({}, {}), {} MiB RAM, GIC-400, generic timer at 54 MHz, \
                  debug UART (PL011, ttyAMA10), mailbox, SD card on the SDHCI{}, RNG200, thermal sensor, watchdog; \

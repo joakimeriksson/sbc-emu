@@ -165,6 +165,10 @@ fn pi5_checks_the_rp1s_network_options_before_opening_images() {
     // the options pass and the kernel is opened
     let output = run(&["run", "--board", "pi5", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--net", "none"]);
     assert!(String::from_utf8(output.stderr).unwrap().contains("sbc-board-test-kernel"));
+    // --usb-drive: the image is opened before the kernel is read
+    let output = run(&["run", "--board", "pi5", "--kernel", k, "--usb-drive", "/nonexistent/sbc-board-test-stick.img"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("[pi5] /nonexistent/sbc-board-test-stick.img"));
 }
 
 #[test]
@@ -176,4 +180,19 @@ fn net_lockstep_needs_a_lockstep_kernel() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
     }
+}
+
+#[test]
+fn a_usb_drive_goes_with_net_lockstep_on_the_pi5_boards() {
+    // a head booted from a stick on the lock-step wire: --usb-drive is not in the way of
+    // --net lockstep (the stick is opened, then the run asks for its kernel)
+    let stick = std::env::temp_dir().join(format!("sbc-board-test-stick-{}.img", std::process::id()));
+    std::fs::write(&stick, vec![0u8; 512 * 64]).unwrap();
+    for board in ["pi5", "asimov-head"] {
+        let output = run(&["run", "--board", board, "--kernel", "/dev/null", "--usb-drive", stick.to_str().unwrap(), "--net", "lockstep"]);
+        assert_eq!(output.status.code(), Some(1), "{board}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--net lockstep gives the Ethernet port to a lock-step kernel"), "{board}: {stderr}");
+    }
+    std::fs::remove_file(&stick).unwrap();
 }

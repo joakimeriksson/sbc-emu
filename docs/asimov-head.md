@@ -39,7 +39,8 @@ different build (`6.18.50+rpt-rpi-2712`), so these modules are for the fixture's
 on Raspberry Pi OS from the card the image's own udev, modules and `alsa-utils` do the same.
 
 Options: the `pi5` board's (an SD card or direct boot, `--threads single|multi`, `--net`,
-`--hostfwd`, `--ram-mb`), and
+`--hostfwd`, `--ram-mb`, a USB stick with `--usb-drive IMAGE` on the first USB host's second
+USB 2.0 port, next to the keyboard or the camera), and
 
 - `--audio-in FILE.wav`: what the codec's line input hears, a 16-bit PCM WAV file (mono or
   stereo, any rate: it is resampled to the recording's rate), from its start each time the
@@ -172,4 +173,5 @@ BAR1 seen by the HAT, the tone's silence as a device deadline, the button, snaps
 - The camera's real interface (open question 7). If it is CSI-2, it needs the RP1's MIPI
   receiver and the ISP: out of scope.
 - The RP1's I2C, SPI and PWM (still from 8b) and Wi-Fi (8c); Menlo's own image has not been
-  tried.
+  tried. A Pi 5 OS image on a USB stick boots too (`--usb-drive`, the `pi5` board's option; see
+  [raspberry-pi-5.md](raspberry-pi-5.md), "An OS image on a USB stick").
