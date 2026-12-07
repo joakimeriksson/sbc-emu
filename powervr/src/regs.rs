@@ -16,3 +16,8 @@ pub const BIFPM_STATUS_MMU: u64 = 0x1350;
 pub const BIF_STATUS_MMU: u64 = 0x1358;
 pub const SLC_STATUS1: u64 = 0x3870;
 pub const SLC_IDLE: u64 = 0x3898;
+/// MULTICORE_GPU: this core's ID and capabilities (bits 6:3 fragment, geometry, compute,
+/// primary); MULTICORE_SYSTEM: the number of cores. DDK 1.19 reads both on cores with
+/// GPU_MULTICORE_SUPPORT, which the BXE-4-32 has.
+pub const MULTICORE_GPU: u64 = 0xf300;
+pub const MULTICORE_SYSTEM: u64 = 0xf308;

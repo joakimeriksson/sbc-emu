@@ -1339,7 +1339,8 @@ pub(crate) fn refused(spoil: impl FnOnce(&mut Machine)) -> String {
 /// See `docs/snapshots.md`.
 impl Machine {
     /// Of the layout: raise it when what is saved changes.
-    const VERSION: u32 = 1;
+    /// 2: the GPU firmware serves DDK 1.19 too (its driver, page table geometry, config subheap)
+    const VERSION: u32 = 2;
 
     fn disks(&self) -> [Option<&dyn emu_core::disk::Disk>; 3] {
         [

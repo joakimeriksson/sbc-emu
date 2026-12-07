@@ -19,6 +19,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
   Pi 5 (RK3588 GMAC), the Raspberry Pi 5 and the Asimov 1 head (RP1 macb). The Raspberry Pi 5
   now stops at a lock-step kernel's horizon and reports its next wake-up, as the RK3588 boards
   do, so it is a full lock-step node (on one host thread). Its snapshot layout is unchanged.
+- VisionFive 2 / Orange Pi RV GPU: with `SBC_GPU_DDK=1`, the emulated firmware also serves
+  Imagination's closed driver, DDK 1.19 (`pvrsrvkm` in StarFive's 6.6 kernel, with the real
+  `rgx.fw.36.50.54.182`): it boots, passes the compatibility and alignment checks, and
+  power-manages the GPU; `/dev/dri/renderD128` appears. Its fences and updates are served; its
+  jobs are not run yet, so it is off by default (a desktop on it would draw nothing).
+  The GPU reports one core (`MULTICORE_SYSTEM`). The JH7110 snapshot layout is version 2.
 - Raspberry Pi 5 Model B (`--board pi5`, step a): a BCM2712 machine (`bcm2712/`) that boots
   Raspberry Pi OS Lite from the SD card as the Pi 5's firmware does (`config.txt`'s `[pi5]`
   sections, `kernel_2712.img`, `initramfs_2712`, the image's own `bcm2712-rpi-5-b.dtb` with

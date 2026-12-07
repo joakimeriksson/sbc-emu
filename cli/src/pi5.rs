@@ -82,6 +82,21 @@ impl SerialBoard for Machine {
     fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
         self.take_wire_sent().into_iter().map(|(t, f)| ("eth0", t, f)).collect()
     }
+    /// `--board asimov-head` under lock-step: the button comes in as the signal `button`, the
+    /// LED and the buzzer go out as `led`, `buzzer` and `buzzer_hz`.
+    fn lockstep_signals_in(&self) -> Vec<crate::lockstep::Signal> {
+        if self.soc.hat.is_some() { vec![crate::lockstep::BUTTON] } else { Vec::new() }
+    }
+    fn lockstep_signals_out(&self) -> Vec<crate::lockstep::Signal> {
+        if self.soc.hat.is_some() { crate::lockstep::HEAD_OUT.to_vec() } else { Vec::new() }
+    }
+    fn signal_in(&mut self, _t: u64, name: &str, value: &[f64]) -> Result<(), String> {
+        match (name, value) {
+            ("button", [v]) if self.soc.hat.is_some() => SerialBoard::press_button(self, *v != 0.0),
+            ("button", _) if self.soc.hat.is_some() => Err(format!("signal button: expected one value (1 pressed, 0 released), got {}", value.len())),
+            _ => Err(format!("this board takes no signal {name}")),
+        }
+    }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
     fn next_wake(&mut self) -> Option<u64> { Machine::next_wake(self) }
 }

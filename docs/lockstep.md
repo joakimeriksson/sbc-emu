@@ -68,6 +68,9 @@ The node connects (its standard input and output are its console); the kernel sp
    Every board has the `console` port; the Asimov MCB adds its six CAN buses and its IMU; a
    board whose Ethernet is given to the kernel (`--net lockstep`, below) adds
    `{"name":"eth0","kind":"eth"}`. Ports come in this order: CAN buses, Ethernet, console.
+   The Asimov 1 head (`--board asimov-head`) declares its HAT: `button` in (`["pressed"]`,
+   1 pressed, 0 released) and `led` (`["on"]`), `buzzer` (`["level"]`, the line) and
+   `buzzer_hz` (`["hz"]`, the tone the guest plays on it, 0 when it stops) out.
 2. Kernel → node: `{"type":"step","t":T,"in":[...]}`. The node runs the machine to `T` (the
    cores take turns on one thread; idle time is skipped to the next deadline or input), delivers
    each input when the guest's clock reaches its `t` (the machine stops there: `set_horizon`),
@@ -89,7 +92,8 @@ Events, each with `t`:
 | `frame` | in, out | CAN: `port, kind:"can", can_id, ext, rtr, fd, brs, data` (hex; false booleans left out; `can_id` is the arbitration ID, 11-bit or 29-bit with `ext`: on the protocol stream `id` is a request's id and events never carry one). In: the board's controller takes it (`can_send`) or it is dropped and counted |
 | `frame` | in, out | Ethernet: `port, kind:"eth", data` (hex of the whole L2 frame: destination, source, EtherType, payload; no preamble, no FCS; at least the 14-byte header). Out: stamped when the MAC sent it. In: the MAC takes it at its `t` (`eth_send`), or, with its receiver off or its queue full, it is dropped and counted |
 | `serial` | in, out | `port, data` (hex). Out: the console's bytes as the guest wrote them. In on `console`: typed into the console as a `--script` `serial` step would |
-| `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`) |
+| `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`); `button`: the head's button pressed (1) or released (0) |
+| `signal` | out | `name, value` (a number): a declared output changed, stamped when the board saw it. The head's `led`, `buzzer` (a level while no tone sounds) and `buzzer_hz` |
 | `log` | out | `line`: one console line (without the line end), as `--events` has them |
 
 The console goes out twice: as `serial` events on the `console` port (its raw bytes, for a node wired to that port) and as `log` events (the same output split into lines, for readers of `events.ndjson`). They overlap by design; count one or the other, not both.
@@ -141,7 +145,8 @@ motion control board and opens a TCP connection to it while the board's stand-st
 
 Anything that needs the host clock (or a person) to drive the guest, since a run would no
 longer repeat: `--gdb`, `--gdb-wait`, `--vnc`, `--timeout` (the kernel ends a run), `--fast-time`,
-`--threads multi`, the `wait-idle` script command, the older `--cosim`, and standard input being
+`--threads multi`, `--camera-source` (a camera's frames arrive at wall-clock moments; `--camera`,
+the test pattern, stays), the `wait-idle` script command, the older `--cosim`, and standard input being
 a terminal (typed input lands at a wall-clock moment: run with `< /dev/null`). Console input
 comes from `--script`, which runs on the guest's clock and stays, or from the kernel as `serial`
 on `console`. `--events FILE` works alongside.

@@ -98,6 +98,9 @@ impl SerialBoard for Machine {
         let fw = &self.soc.gpu.fw;
         if fw.boots > 0 {
             eprintln!("[{tag}] GPU (PowerVR BXE-4-32): firmware booted {} times, {} kernel commands, {}", fw.boots, fw.commands, if fw.running { "running" } else { "powered off" });
+            if fw.ddk {
+                eprintln!("[{tag}] GPU: talking to Imagination's DDK 1.19 driver; {} of its jobs and RMW updates not run (not modelled)", fw.unrun_jobs);
+            }
         }
         if !self.soc.stubs.is_empty() {
             let pages: Vec<String> = self.soc.stubs.keys().map(|p| format!("{p:#x}")).collect();

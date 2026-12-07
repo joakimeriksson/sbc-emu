@@ -115,6 +115,11 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn lockstep_signals_in(&self) -> Vec<lockstep::Signal> {
         if self.imu_bus().is_some() { vec![lockstep::IMU] } else { Vec::new() }
     }
+    /// The signals it gives out (`signal` events when they change): none here; the Asimov 1
+    /// head's LED and buzzer (`take_gpio_events`, `GpioEvent::signal`).
+    fn lockstep_signals_out(&self) -> Vec<lockstep::Signal> {
+        Vec::new()
+    }
     /// A signal's value from a lock-step kernel at `t` (machine ns), in its declared layout.
     fn signal_in(&mut self, t: u64, name: &str, value: &[f64]) -> Result<(), String> {
         match (name, value) {
@@ -150,6 +155,16 @@ pub(crate) enum GpioChange {
     Level(bool),
     /// the line toggles at this many Hz (0: it stopped)
     Tone(u32),
+}
+
+impl GpioEvent {
+    /// As a lock-step signal: a level by the line's name (`led` 1), a tone as `NAME_hz`.
+    pub(crate) fn signal(&self) -> (String, f64) {
+        match self.change {
+            GpioChange::Level(l) => (self.name.to_owned(), l as u8 as f64),
+            GpioChange::Tone(hz) => (format!("{}_hz", self.name), hz as f64),
+        }
+    }
 }
 
 impl std::fmt::Display for GpioEvent {
@@ -471,7 +486,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
     };
     // a node of a lock-step kernel (or a recording of one): the kernel owns the clock
     let mut lockstep = if lockstep_mode || config.lockstep.record.is_some() {
-        Some(Lockstep::start(&config.lockstep, &m.lockstep_ports(), &m.lockstep_signals_in(), m.now())?)
+        Some(Lockstep::start(&config.lockstep, &m.lockstep_ports(), &m.lockstep_signals_in(), &m.lockstep_signals_out(), m.now())?)
     } else {
         None
     };
@@ -845,6 +860,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             gpio_log.push('\n');
             if let Some(e) = events.as_mut() {
                 e.gpio(&ev).map_err(|e| format!("--events: {e}"))?;
+            }
+            // the lines the board declared as signals out (the head's LED and buzzer)
+            if let Some(ls) = lockstep.as_mut() {
+                let (name, value) = ev.signal();
+                if m.lockstep_signals_out().iter().any(|s| s.name == name) { ls.signal(ev.t, &name, value); }
             }
         }
         let bytes = m.host().take_serial_output();
