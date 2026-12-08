@@ -12,6 +12,16 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- VisionFive 2 / Orange Pi RV GPU under Imagination's DDK 1.19 (`SBC_GPU_DDK=1`): its
+  geometry, fragment and transfer jobs run. The emulated firmware decodes the DDK's client
+  commands (RGXFWIF_CMDTA, CMD3D, CMDTRANSFER; layouts in docs/visionfive2.md) into the GPU
+  model's render state, and the USC model gains what Imagination's compiler emits: the
+  internal registers, the bitwise BYP op, F16 sample results and two configurations of the
+  undocumented F16SOP. Under the DDK, window positions snap to 1/16 pixel, as measured on the
+  real board. `tests/gpu/pvr-ddk/gles-tri.c` (a clear and a shaded triangle, read back) prints
+  exactly what it prints on a real VisionFive 2 (`scripts/visionfive2-ddk-gles-tri.txt`).
+  Compute jobs and read-modify-write updates are still skipped, so the driver stays opt-in.
+  `SBC_GPU_TRACE=1` dumps the DDK's commands; `SBC_GPU_DUMP` dumps or disassembles GPU memory.
 - Lock-step Ethernet (`--net lockstep`, docs/lockstep.md): a board's Ethernet port becomes the
   port `eth0` (kind `eth`) of an Agent Simulation Protocol co-simulation kernel (`--lockstep`):
   the frames the guest sends go out as `frame` events stamped when the MAC sent them, frames in

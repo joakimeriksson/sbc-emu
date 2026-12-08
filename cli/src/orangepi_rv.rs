@@ -99,7 +99,7 @@ impl SerialBoard for Machine {
         if fw.boots > 0 {
             eprintln!("[{tag}] GPU (PowerVR BXE-4-32): firmware booted {} times, {} kernel commands, {}", fw.boots, fw.commands, if fw.running { "running" } else { "powered off" });
             if fw.ddk {
-                eprintln!("[{tag}] GPU: talking to Imagination's DDK 1.19 driver; {} of its jobs and RMW updates not run (not modelled)", fw.unrun_jobs);
+                eprintln!("[{tag}] GPU: talking to Imagination's DDK 1.19 driver; {} jobs run, {} GPU faults; {} other commands (compute, RMW updates, ...) not run (not modelled)", fw.jobs, fw.gpu_faults, fw.unrun_jobs);
             }
         }
         if !self.soc.stubs.is_empty() {
