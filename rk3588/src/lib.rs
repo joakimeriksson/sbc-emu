@@ -451,7 +451,12 @@ impl Machine {
     pub fn attach_nvme(&mut self, disk: Box<dyn emu_core::disk::Disk + Send>) { self.soc.pcie.attach_nvme(nvme::Nvme::new(Some(disk))); }
     pub fn serial_input(&mut self,b:u8)->bool {self.soc.dirty=true;self.soc.uart.input(b)}
 
-    fn ns_of_count(c: u64) -> u64 { ((c as u128*1_000_000_000).div_ceil(CNTFRQ as u128)).min(u64::MAX as u128) as u64 }
+    fn ns_of_count(c: u64) -> u64 {
+        // c * 10^9 / 24 MHz rounded up, without a 128-bit division: c = q * 3 + r, so it is
+        // q * 125 + ceil(r * 125 / 3); past u64::MAX ns it saturates, as before
+        const _: () = assert!(CNTFRQ == 24_000_000);
+        (c / 3).checked_mul(125).and_then(|v| v.checked_add((c % 3 * 125).div_ceil(3))).unwrap_or(u64::MAX)
+    }
     /// Move core `k`'s clock to `t` if it is behind (a sleeping core's time follows the machine).
     fn catch_up(&mut self, k: usize, t: u64) {
         let c=&mut self.cpus[k];
@@ -756,6 +761,20 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The counter's arithmetic without 128-bit division gives what the 128-bit one did, edges
+    /// and saturation included.
+    #[test]
+    fn counter_arithmetic_matches_the_128_bit_division() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut values = vec![0, 1, 2, 3, 124, 125, 126, u64::MAX, u64::MAX - 1, u64::MAX / 125 * 3, u64::MAX / 3 * 3, u64::MAX / 125 * 3 + 2];
+        for _ in 0..100_000 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; values.push(x >> (x % 64)); }
+        for v in values {
+            let ns = ((v as u128 * 1_000_000_000).div_ceil(CNTFRQ as u128)).min(u64::MAX as u128) as u64;
+            assert_eq!(Machine::ns_of_count(v), ns, "ns_of_count({v})");
+            assert_eq!(arm_a64::sysreg::count_at(v, CNTFRQ), (v as u128 * CNTFRQ as u128 / 1_000_000_000) as u64, "count_at({v})");
+        }
+    }
 
     /// The two cores' counter slots, then the count of reads behind the other core's
     /// (`arm_a64::sysreg::COUNTER_TEST_LOOP`)

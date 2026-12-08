@@ -235,6 +235,10 @@ pub struct Mcp2518fd {
     pub tx_count: u64,
     pub rx_count: u64,
     pub crc_errors: u64,
+    /// The INT pin (`int_active`), kept up to date: it only changes when a command ends (chip
+    /// select inactive), a frame arrives or the chip resets, and a board looks at it after
+    /// every device access. Not saved: rebuilt on restore.
+    int_pin: bool,
 }
 
 impl Default for Mcp2518fd {
@@ -263,8 +267,10 @@ impl Default for Mcp2518fd {
             tx_count: 0,
             rx_count: 0,
             crc_errors: 0,
+            int_pin: false,
         };
         c.reset();
+        c.refresh_int();
         c
     }
 }
@@ -272,7 +278,7 @@ impl Default for Mcp2518fd {
 emu_core::snap_struct!(Mcp2518fd {
     osc, iocon, crc, ecccon, eccstat, mode, int_latched, tef, overflowed, tbc, tbc_at, last_ts, now_ns,
     frame, read_crc, sent, sent_at, tx_count, rx_count, crc_errors,
-} fixed { sfr, ram, fifos });
+} fixed { sfr, ram, fifos } skip { int_pin } after |c| { c.refresh_int(); Ok(()) });
 
 impl Mcp2518fd {
     /// The RESET instruction (and power-on): registers to their reset values, Configuration mode.
@@ -305,8 +311,18 @@ impl Mcp2518fd {
 
     /// The INT pin is driven low: an enabled interrupt is pending.
     pub fn int_active(&self) -> bool {
+        self.int_pin
+    }
+
+    /// The INT pin from the registers and FIFOs (what `int_active` caches).
+    fn int_from_state(&self) -> bool {
         let int = self.read_reg(INT);
         int & (int >> 16) & 0xffff != 0
+    }
+
+    /// Recompute the INT pin: after anything that may change a flag or an enable.
+    fn refresh_int(&mut self) {
+        self.int_pin = self.int_from_state();
     }
 
     /// Virtual time, for the time base and timestamps.
@@ -619,7 +635,10 @@ impl Mcp2518fd {
     pub fn receive(&mut self, frame: &CanFrame) -> bool {
         if !matches!(self.mode, MODE_MIXED | MODE_CAN2_0 | MODE_LISTENONLY | MODE_EXT_LOOPBACK) { return false }
         if frame.fd && self.mode == MODE_CAN2_0 { return false }
-        self.store(frame)
+        let taken = self.store(frame);
+        // a full FIFO overflows (RXOVIF) even when the frame is not taken
+        self.refresh_int();
+        taken
     }
 
     /// Into the receive FIFO of the first enabled filter that matches.
@@ -749,7 +768,10 @@ impl crate::spi::SpiDevice for Mcp2518fd {
         Some(self)
     }
     fn select(&mut self, active: bool) {
-        if !active { self.finish() }
+        if !active {
+            self.finish();
+            self.refresh_int();
+        }
         self.frame.clear();
     }
 
@@ -998,6 +1020,93 @@ mod tests {
         c.fifos[2].count = 32;
         c.transmit(2);
         assert!(c.sent.is_empty(), "the TX FIFO starts past the RAM");
+    }
+
+    /// The INT pin is kept, not computed when the board looks: after every SPI command, frame
+    /// and reset it must be what the registers and FIFOs say, change exactly when an enabled
+    /// flag comes or goes, and not move on reads.
+    #[test]
+    fn the_kept_int_pin_follows_the_registers_and_fifos() {
+        fn check(c: &Mcp2518fd, want: bool, what: &str) {
+            assert_eq!(c.int_active(), c.int_from_state(), "{what}: the kept pin is stale");
+            assert_eq!(c.int_active(), want, "{what}");
+        }
+        let mut c = Mcp2518fd::default();
+        check(&c, false, "after reset");
+        write(&mut c, INT, 1 << 19);
+        write(&mut c, CON, (MODE_CAN2_0 as u32) << 24);
+        check(&c, true, "MODIF, enabled");
+        write_bytes(&mut c, INT, &[!(INT_MODIF as u8), 0xff]);
+        check(&c, false, "MODIF cleared");
+        let mut c = started(MODE_CAN2_0);
+        check(&c, false, "started");
+        // reads (plain and CRC-checked) of the flags leave the pin alone
+        for _ in 0..3 { read(&mut c, INT); read(&mut c, RXIF); xfer(&mut c, &[0xb0, INT as u8, 4, 0, 0, 0, 0, 0, 0]); }
+        check(&c, false, "reads");
+        assert!(c.receive(&CanFrame::new(0x10, false, &[1])));
+        check(&c, true, "a frame in the RX FIFO (RXIF, enabled)");
+        read(&mut c, FIFO_BASE + 0xc + 8);
+        check(&c, true, "reading the user address does not take the frame");
+        // the RX FIFO's not-empty enable off: the frame is still there, the pin goes inactive
+        write(&mut c, FIFO_BASE + 0xc, 15 << 24 | FIFO_RXTSEN | 1 << 3);
+        check(&c, false, "RX not-empty interrupt disabled");
+        write(&mut c, FIFO_BASE + 0xc, 15 << 24 | FIFO_RXTSEN | 1 << 3 | 1);
+        check(&c, true, "enabled again");
+        write_safe(&mut c, FIFO_BASE + 0xc + 1, 1);
+        check(&c, false, "UINC took the frame");
+        let f = CanFrame::new(0x123, false, &[0xde, 0xad]);
+        send(&mut c, &f, 0);
+        check(&c, true, "TEFIF after a send");
+        write_safe(&mut c, TEFCON + 1, 1);
+        check(&c, false, "the TEF object taken");
+        // overflow: RXOVIF stays after the FIFO is emptied, until its flag is cleared
+        for k in 0..16 { assert!(c.receive(&CanFrame::new(k, false, &[]))) }
+        assert!(!c.receive(&CanFrame::new(99, false, &[])));
+        for _ in 0..16 { write_safe(&mut c, FIFO_BASE + 0xc + 1, 1) }
+        check(&c, true, "RXOVIF after the FIFO is empty again");
+        write_safe(&mut c, FIFO_BASE + 0xc + 4, !(STA_RXOVIF as u8));
+        check(&c, false, "RXOVIF cleared");
+        // a write with a bad CRC raises SPICRCIF (`started` enables it, as the driver does)
+        let mut out = cmd(0xa, 0x1f0).to_vec();
+        out.extend([4, 9, 9, 9, 9, 0, 0]);
+        xfer(&mut c, &out);
+        assert_ne!(read(&mut c, INT) >> 16 & INT_SPICRCIF, 0);
+        check(&c, true, "SPICRCIF");
+        // a chip that is not listening takes nothing and the pin stays
+        let mut c = Mcp2518fd::default();
+        assert!(!c.receive(&CanFrame::new(1, false, &[])));
+        check(&c, false, "configuration mode");
+        // RESET puts the pin back to the reset state
+        let mut c = started(MODE_CAN2_0);
+        assert!(c.receive(&CanFrame::new(0x10, false, &[1])));
+        check(&c, true, "a frame");
+        xfer(&mut c, &[0, 0]);
+        check(&c, false, "RESET");
+    }
+
+    /// A restored chip's pin comes from the restored state (it is not in the snapshot, whose
+    /// format the kept pin does not change).
+    #[test]
+    fn a_restored_chip_rebuilds_its_int_pin() {
+        use emu_core::snap::{Snap, R, W};
+        let mut c = started(MODE_CAN2_0);
+        assert!(c.receive(&CanFrame::new(0x10, false, &[1])));
+        assert!(c.int_active());
+        let mut w = W::default();
+        c.save(&mut w);
+        let mut fresh = Mcp2518fd::default();
+        assert!(!fresh.int_active());
+        fresh.load(&mut R::new(&w.0)).unwrap();
+        assert!(fresh.int_active(), "rebuilt on restore");
+        let mut again = W::default();
+        fresh.save(&mut again);
+        assert_eq!(again.0, w.0, "the same snapshot");
+        // and the other way: an idle chip restored over a busy one
+        let idle = started(MODE_CAN2_0);
+        let mut w = W::default();
+        idle.save(&mut w);
+        c.load(&mut R::new(&w.0)).unwrap();
+        assert!(!c.int_active());
     }
 
     #[test]
