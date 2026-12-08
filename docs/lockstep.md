@@ -110,6 +110,22 @@ completed, `--max-insns`), the node answers the step running then and every late
 `wake: null` and nothing in `out`, until the kernel's stop; inputs that still come are dropped
 and counted. A kernel steps a node with `wake: null` only when an input is due for it.
 
+## The fast path
+
+When the kernel's `hello` offers `"fast": {"layouts": [1], "transports": ["shm"]}` (agent-sim-protocol's
+Rust kernel, `tools/cosim-rs`, does unless run with `--json-only`), the node asks for it in its hello
+`done`. From the step after the kernel's confirmation, `step` and `done` travel as fixed-layout
+little-endian records through a shared-memory ring file the kernel made in its run directory, and
+the node waits by spinning a few µs and then blocking on a doorbell byte over its socket
+(`tools/cosim/FAST_PATH.md` there is the definition). CAN and Ethernet frames go as records,
+everything else (console, logs, signals out) as JSON inside a record, so the kernel logs exactly the
+JSON a JSON run would: runs are byte-identical either way, and a `--lockstep-record` made on the
+fast path is the JSON one (it replays identical). `SBC_LOCKSTEP_FAST=0` keeps a node to JSON; a
+replay never uses it. Unix hosts only (the ring is `mmap`ed).
+
+In a 50 s Asimov walk (head, motion board, MuJoCo) it took the run from 224 s to 215 s: the rounds
+are cheap now, and the time left is the boards' own work and the waiting for the slower one.
+
 ## Ethernet (`--net lockstep`)
 
 `--net lockstep` gives a board's Ethernet port to the kernel as the port `eth0` (kind `eth`),

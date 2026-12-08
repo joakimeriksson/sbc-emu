@@ -30,6 +30,7 @@ mod jetson_orin_nano;
 mod events;
 mod json;
 mod lockstep;
+mod lockstep_fast;
 mod serial_board;
 mod script;
 

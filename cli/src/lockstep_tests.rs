@@ -342,3 +342,201 @@ fn gpio_events_become_signals() {
     assert_eq!(ev("buzzer", GpioChange::Tone(2800)).signal(), ("buzzer_hz".into(), 2800.0));
     assert_eq!(ev("buzzer", GpioChange::Tone(0)).signal(), ("buzzer_hz".into(), 0.0));
 }
+
+#[test]
+fn a_running_guest_past_the_step_end_asks_for_the_next_slice() {
+    // A step overshoots its end by a few ns while a core runs; the guest's wake is then its own
+    // clock, just past the boundary. That asks for the next slice, not a round a few ns long.
+    let (addr, k) = kernel(vec![
+        r#"{"type":"step","t":1000000,"in":[]}"#.into(),
+        r#"{"type":"step","t":2000000,"in":[]}"#.into(),
+        r#"{"type":"stop","t":2000000,"reason":"completed"}"#.into(),
+    ]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, Some(0)).unwrap(), Next::Run);
+    assert_eq!(ls.exchange(1_000_003, Some(1_000_003)).unwrap(), Next::Run);
+    // idle with a timer inside the next slice: that deadline stands
+    assert_eq!(ls.exchange(2_000_002, Some(2_400_000)).unwrap(), Next::Stop("completed".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[1].starts_with(r#"{"type":"done","t":1000000,"wake":2000000,"#), "{}", seen[1]);
+    assert!(seen[2].starts_with(r#"{"type":"done","t":2000000,"wake":2400000,"#), "{}", seen[2]);
+}
+
+// ---- the fast path (FAST_PATH.md)
+
+fn le_rec(out: &mut Vec<u8>, kind: u16, n: u16, body: &[u8]) {
+    let len = 8 + body.len();
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(body);
+    out.resize(out.len() + ((len + 7) & !7) - len, 0);
+}
+
+#[test]
+fn fast_path_records_decode_and_encode() {
+    use crate::lockstep_fast::*;
+    // a step to 2 ms with a CAN frame on port 1, the imu signal and console bytes
+    let mut step = Vec::new();
+    le_rec(&mut step, STEP, 3, &2_000_000u64.to_le_bytes());
+    let mut fr = Vec::new();
+    fr.extend_from_slice(&1_500_000u64.to_le_bytes());
+    fr.extend_from_slice(&1u16.to_le_bytes());
+    fr.extend_from_slice(&[1, 0]); // ext, can
+    fr.extend_from_slice(&0x17u32.to_le_bytes());
+    fr.extend_from_slice(&2u32.to_le_bytes());
+    fr.extend_from_slice(&[0xaa, 0xbb]);
+    le_rec(&mut step, FRAME, 0, &fr);
+    let mut sg = Vec::new();
+    sg.extend_from_slice(&1_000_000u64.to_le_bytes());
+    sg.extend_from_slice(&0u16.to_le_bytes());
+    sg.extend_from_slice(&0u16.to_le_bytes());
+    sg.extend_from_slice(&2u32.to_le_bytes());
+    sg.extend_from_slice(&0.5f64.to_le_bytes());
+    sg.extend_from_slice(&9.81f64.to_le_bytes());
+    le_rec(&mut step, SIGNAL, 0, &sg);
+    let mut se = Vec::new();
+    se.extend_from_slice(&1_200_000u64.to_le_bytes());
+    se.extend_from_slice(&u64::MAX.to_le_bytes());
+    se.extend_from_slice(&0u16.to_le_bytes());
+    se.extend_from_slice(&0u16.to_le_bytes());
+    se.extend_from_slice(&3u32.to_le_bytes());
+    se.extend_from_slice(b"ls\r");
+    le_rec(&mut step, SERIAL, 0, &se);
+    let ports = vec![CONSOLE.to_owned(), "can_a".to_owned()];
+    let m = decode(&step, &ports, &["imu".to_owned()]).unwrap();
+    assert_eq!(m, Msg::Step { t: 2_000_000, inputs: vec![
+        (1_500_000, Input::Frame { port: "can_a".into(), frame: CanFrame { id: 0x17, extended: true, rtr: false, fd: false, brs: false, data: vec![0xaa, 0xbb] } }),
+        (1_000_000, Input::Signal { name: "imu".into(), value: vec![0.5, 9.81] }),
+        (1_200_000, Input::Serial { port: CONSOLE.into(), data: b"ls\r".to_vec() }),
+    ] });
+    // stop
+    let mut stop = Vec::new();
+    let mut b = 3_000_000u64.to_le_bytes().to_vec();
+    b.extend_from_slice(br#""completed""#);
+    le_rec(&mut stop, STOP, 0, &b);
+    assert_eq!(decode(&stop, &ports, &[]).unwrap(), Msg::Stop { t: 3_000_000, reason: "completed".into() });
+    // a done: header + t + wake, a CAN frame record, a JSON record
+    let f = CanFrame::new(0x18, false, &[1, 2, 3]);
+    let log = r#"{"type":"log","t":2000000,"line":"x"}"#;
+    let mut out = Vec::new();
+    encode_done(&mut out, 2_000_000, None, &[Out::Can { t: 1_900_000, port: "can_a", frame: &f }, Out::Json(log)], &ports);
+    assert_eq!(&out[..8], &[24, 0, 0, 0, DONE as u8, 0, 2, 0]);
+    assert_eq!(u64::from_le_bytes(out[8..16].try_into().unwrap()), 2_000_000);
+    assert_eq!(u64::from_le_bytes(out[16..24].try_into().unwrap()), u64::MAX);
+    // the frame record: 8 + 8 + 2 + 2 + 4 + 4 + 3 = 31 bytes, padded to 32
+    assert_eq!(&out[24..32], &[31, 0, 0, 0, FRAME as u8, 0, 0, 0]);
+    assert_eq!(&out[40..42], &1u16.to_le_bytes());
+    assert_eq!(&out[42..44], &[0, 0]);
+    assert_eq!(&out[44..48], &0x18u32.to_le_bytes());
+    assert_eq!(&out[52..55], &[1, 2, 3]);
+    assert_eq!(&out[56..64], &[(8 + log.len()) as u8, 0, 0, 0, JSON as u8, 0, 0, 0]);
+    assert_eq!(&out[64..64 + log.len()], log.as_bytes());
+    assert_eq!(out.len() % 8, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fast_path_handshake_then_records_over_the_ring() {
+    use crate::lockstep_fast::*;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+    const RB: usize = 4096;
+    let path = temp("ring");
+    let mut file = vec![0u8; 256 + 2 * RB];
+    file[..8].copy_from_slice(MAGIC);
+    file[8..12].copy_from_slice(&LAYOUT.to_le_bytes());
+    file[12..16].copy_from_slice(&(RB as u32).to_le_bytes());
+    std::fs::write(&path, &file).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("tcp:{}", l.local_addr().unwrap());
+    let ring_path = path.clone();
+    let k = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut w = s;
+        let mut line = String::new();
+        writeln!(w, r#"{{"type":"hello","proto":1,"id":1,"name":"mcb","seed":0,"args":{{}},"slice_ns":1000000,"t":0,"nodes":[],"fast":{{"layouts":[1],"transports":["shm"]}}}}"#).unwrap();
+        r.read_line(&mut line).unwrap();
+        let hello_done = line.clone();
+        writeln!(w, r#"{{"type":"step","t":1000000,"in":[],"fast":{{"layout":1,"shm":"{ring_path}","ports":["can_a","console"],"signals_in":[],"signals_out":[]}}}}"#).unwrap();
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        let first_done = line.clone();
+        // the next step by the ring: map the file the simple way (a second mapping of the same file)
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&ring_path).unwrap();
+        let map = unsafe { libc_mmap(&f) };
+        let mut step = Vec::new();
+        le_rec(&mut step, STEP, 0, &2_000_000u64.to_le_bytes());
+        unsafe { std::ptr::copy_nonoverlapping(step.as_ptr(), map.add(256), step.len()) };
+        let head_kn = unsafe { &*(map.add(64) as *const AtomicU64) };
+        let head_nk = unsafe { &*(map.add(128) as *const AtomicU64) };
+        let sleeping = |i: usize| unsafe { &*(map.add(192 + 4 * i) as *const AtomicU32) };
+        head_kn.store(step.len() as u64, SeqCst);
+        if sleeping(1).swap(0, SeqCst) == 1 { w.write_all(&[0]).unwrap(); }
+        // the done comes back by the ring (wait for it: spin, then the doorbell)
+        let n = loop {
+            let n = head_nk.load(SeqCst);
+            if n != 0 { break n as usize; }
+            sleeping(0).store(1, SeqCst);
+            let n = head_nk.load(SeqCst);
+            if n != 0 { sleeping(0).store(0, SeqCst); break n as usize; }
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).unwrap();
+        };
+        let done = unsafe { std::slice::from_raw_parts(map.add(256 + RB), n) }.to_vec();
+        head_nk.store(0, SeqCst);
+        // stop by the ring
+        let mut stop = Vec::new();
+        let mut b = 2_000_000u64.to_le_bytes().to_vec();
+        b.extend_from_slice(br#""completed""#);
+        le_rec(&mut stop, STOP, 0, &b);
+        unsafe { std::ptr::copy_nonoverlapping(stop.as_ptr(), map.add(256), stop.len()) };
+        head_kn.store(stop.len() as u64, SeqCst);
+        if sleeping(1).swap(0, SeqCst) == 1 { w.write_all(&[0]).unwrap(); }
+        (hello_done, first_done, done)
+    });
+    let rec = temp("fastrec");
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), record: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
+    // the first step's done is JSON; the step after it comes by the ring
+    ls.frame("can_a", 1_500_000, &CanFrame::new(0x17, false, &[0xaa]));
+    assert_eq!(ls.exchange(1_000_000, None).unwrap(), Next::Run);
+    ls.frame("can_a", 1_700_000, &CanFrame::new(0x18, true, &[1, 2]));
+    assert_eq!(ls.exchange(2_000_000, Some(3_500_000)).unwrap(), Next::Stop("completed".into()));
+    let (hello_done, first_done, done) = k.join().unwrap();
+    assert!(hello_done.trim_end().ends_with(r#""deterministic":true,"fast":{"layout":1,"transport":"shm"}}"#), "{hello_done}");
+    assert!(first_done.starts_with(r#"{"type":"done","t":1000000,"wake":2000000,"out":[{"type":"frame","t":1000000,"port":"can_a","kind":"can","can_id":23,"data":"aa"}]}"#), "{first_done}");
+    assert_eq!(&done[..8], &[24, 0, 0, 0, DONE as u8, 0, 1, 0]);
+    assert_eq!(u64::from_le_bytes(done[8..16].try_into().unwrap()), 2_000_000);
+    assert_eq!(u64::from_le_bytes(done[16..24].try_into().unwrap()), 3_500_000);
+    // the frame record: 8 + t 8 + port 2 + flags 1 + kind 1 + id 4 + len 4 + data 2 = 30 bytes
+    assert_eq!(&done[24..32], &[30, 0, 0, 0, FRAME as u8, 0, 0, 0]);
+    assert_eq!(u64::from_le_bytes(done[32..40].try_into().unwrap()), 1_700_000);
+    assert_eq!(&done[40..44], &[0, 0, 1, 0], "port 0 (can_a), ext, CAN");
+    assert_eq!(&done[44..48], &0x18u32.to_le_bytes());
+    assert_eq!(&done[52..54], &[1, 2]);
+    // the node's recording is the JSON run's (no `fast` in its hello done) and replays identical
+    ls.report("t");
+    drop(ls);
+    let text = std::fs::read_to_string(&rec).unwrap();
+    assert!(!text.lines().nth(1).unwrap().contains(r#""fast""#), "{text}");
+    assert!(text.contains(r#"{"type":"done","t":2000000,"wake":3500000,"out":[{"type":"frame","t":1700000,"port":"can_a","kind":"can","can_id":24,"ext":true,"data":"0102"}]}"#), "{text}");
+    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(r.exchange(0, None).unwrap(), Next::Run);
+    r.frame("can_a", 1_500_000, &CanFrame::new(0x17, false, &[0xaa]));
+    assert_eq!(r.exchange(1_000_000, None).unwrap(), Next::Run);
+    r.frame("can_a", 1_700_000, &CanFrame::new(0x18, true, &[1, 2]));
+    assert_eq!(r.exchange(2_000_000, Some(3_500_000)).unwrap(), Next::Stop("completed".into()));
+    assert_eq!(r.diverged, None);
+    let _ = std::fs::remove_file(&rec);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+unsafe fn libc_mmap(f: &std::fs::File) -> *mut u8 {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" { fn mmap(a: *mut std::ffi::c_void, l: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut std::ffi::c_void; }
+    let len = f.metadata().unwrap().len() as usize;
+    unsafe { mmap(std::ptr::null_mut(), len, 3, 1, f.as_raw_fd(), 0) as *mut u8 }
+}

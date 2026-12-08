@@ -113,8 +113,14 @@ pub(crate) struct Lockstep {
     boundary: u64,
     /// the `done` for `boundary` has been sent (the hello's, at first)
     answered: bool,
-    /// this step's outputs: (stamp, JSON)
-    out: Vec<(u64, String)>,
+    /// this step's outputs: (stamp, what)
+    out: Vec<(u64, OutEv)>,
+    /// the fast path (`FAST_PATH.md`): the kernel offered it and the node asked for it
+    want_fast: bool,
+    /// the ring the kernel's first step confirmed, in use from the next step on
+    pending_fast: Option<crate::lockstep_fast::Ring>,
+    fast: Option<crate::lockstep_fast::Ring>,
+    fast_buf: Vec<u8>,
     /// inputs not yet delivered, in time order: (kernel ns, input)
     inbox: VecDeque<(u64, Input)>,
     /// the console line being written
@@ -156,12 +162,30 @@ impl Lockstep {
         }
         let mut ls = Self {
             peer, record, slice, off: t as i128 - now as i128, t_prev: t, boundary: t, answered: false,
-            out: Vec::new(), inbox: VecDeque::new(), line: Vec::new(),
+            out: Vec::new(), want_fast: false, pending_fast: None, fast: None, fast_buf: Vec::new(), inbox: VecDeque::new(), line: Vec::new(),
             steps: 0, delivered: 0, dropped: 0, late: 0, frames_out: 0, diverged: None, stopped: None,
         };
+        // the fast path: when the kernel offers layout 1 over shared memory and we talk over a
+        // socket (SBC_LOCKSTEP_FAST=0 keeps to JSON)
+        let offered = hello.get("fast").is_some_and(|f| {
+            let has = |k: &str, v: &dyn Fn(&Json) -> bool| f.get(k).and_then(Json::array).is_some_and(|a| a.iter().any(|x| v(x)));
+            has("layouts", &|x| x.u64() == Some(crate::lockstep_fast::LAYOUT as u64)) && has("transports", &|x| x.str() == Some("shm"))
+        });
+        ls.want_fast = cfg!(unix) && offered && matches!(ls.peer, Peer::Stream { .. }) && std::env::var("SBC_LOCKSTEP_FAST").map_or(true, |v| v != "0");
         // the guest has only just started: it is busy
         let done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out);
-        ls.send_done(&done)?;
+        if ls.want_fast {
+            // a recording keeps the done without `fast`, as the kernel's session.ndjson does: a
+            // replay (which never asks for the fast path) then answers the same
+            if let Some(r) = ls.record.as_mut() {
+                writeln!(r, "{done}").map_err(|e| format!("--lockstep-record: {e}"))?;
+            }
+            let wire = format!(r#"{},"fast":{{"layout":1,"transport":"shm"}}}}"#, &done[..done.len() - 1]);
+            let Peer::Stream { writer, .. } = &mut ls.peer else { unreachable!("the fast path runs over a socket") };
+            writer.write_all(wire.as_bytes()).and_then(|_| writer.write_all(b"\n")).and_then(|_| writer.flush()).map_err(|e| format!("lockstep: the kernel went away ({e})"))?;
+        } else {
+            ls.send_done(&done)?;
+        }
         ls.answered = true;
         Ok(ls)
     }
@@ -189,21 +213,21 @@ impl Lockstep {
     pub(crate) fn frame(&mut self, port: &str, t: u64, f: &CanFrame) {
         let t = self.stamp(t);
         self.frames_out += 1;
-        self.out.push((t, frame_event(port, t, f)));
+        self.out.push((t, OutEv::Can(port.to_owned(), f.clone())));
     }
 
     /// An Ethernet frame the board's MAC sent at machine time `t` (whole, without FCS).
     pub(crate) fn eth_frame(&mut self, port: &str, t: u64, data: &[u8]) {
         let t = self.stamp(t);
         self.frames_out += 1;
-        self.out.push((t, eth_event(port, t, data)));
+        self.out.push((t, OutEv::Eth(port.to_owned(), data.to_vec())));
     }
 
     /// A signal the board gives out changed at machine time `t` (one of the hello's
     /// `signals.out`, a single number).
     pub(crate) fn signal(&mut self, t: u64, name: &str, value: f64) {
         let t = self.stamp(t);
-        self.out.push((t, format!(r#"{{"type":"signal","t":{t},"name":{},"value":{value}}}"#, quote(name))));
+        self.out.push((t, OutEv::Text(format!(r#"{{"type":"signal","t":{t},"name":{},"value":{value}}}"#, quote(name)))));
     }
 
     /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
@@ -213,7 +237,7 @@ impl Lockstep {
             return;
         }
         let t = self.stamp(now);
-        self.out.push((t, format!(r#"{{"type":"serial","t":{t},"port":"{CONSOLE}","data":"{}"}}"#, hex(bytes))));
+        self.out.push((t, OutEv::Text(format!(r#"{{"type":"serial","t":{t},"port":"{CONSOLE}","data":"{}"}}"#, hex(bytes)))));
         for &b in bytes {
             if b == b'\n' {
                 let line = std::mem::take(&mut self.line);
@@ -226,13 +250,13 @@ impl Lockstep {
 
     fn log(&mut self, t: u64, line: &[u8]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        self.out.push((t, format!(r#"{{"type":"log","t":{t},"line":{}}}"#, quote(&String::from_utf8_lossy(line)))));
+        self.out.push((t, OutEv::Text(format!(r#"{{"type":"log","t":{t},"line":{}}}"#, quote(&String::from_utf8_lossy(line))))));
     }
 
     /// A `--script` step completed at machine time `now`.
     pub(crate) fn script(&mut self, now: u64, step: &str) {
         let t = self.stamp(now);
-        self.out.push((t, format!(r#"{{"type":"script","t":{t},"step":{}}}"#, quote(step))));
+        self.out.push((t, OutEv::Text(format!(r#"{{"type":"script","t":{t},"step":{}}}"#, quote(step)))));
     }
 
     /// The machine is made afresh (a guest reset, the script's `reset`); `now` is the old
@@ -243,7 +267,7 @@ impl Lockstep {
         if !line.is_empty() {
             self.log(t, &line);
         }
-        self.out.push((t, format!(r#"{{"type":"reset","t":{t},"cause":{}}}"#, quote(cause))));
+        self.out.push((t, OutEv::Text(format!(r#"{{"type":"reset","t":{t},"cause":{}}}"#, quote(cause)))));
         self.off = t as i128;
     }
 
@@ -261,16 +285,17 @@ impl Lockstep {
     /// At (or past) the step's end, machine time `now`: answer the step with what the guest did
     /// and take the next. `wake`: machine time the guest next needs to run (its next timer
     /// deadline), `None` if the board cannot tell; a guest that needs to run before the end of
-    /// the step just run asks for the next slice. Returns `Next::Run` while there is a step to
-    /// run (also when `now` is still short of it).
+    /// the step just run asks for the next slice. So does one that needs to run at once: a
+    /// running guest's `wake` is its clock, which a step overshoots by a few ns, and that must
+    /// not ask for a round a few ns long. Returns `Next::Run` while there is a step to run
+    /// (also when `now` is still short of it).
     pub(crate) fn exchange(&mut self, now: u64, wake: Option<u64>) -> Result<Next, String> {
         let now = self.kernel(now);
         while now >= self.boundary {
             if !self.answered {
                 let t = self.boundary;
-                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t.saturating_add(self.slice));
-                let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, self.take_out());
-                self.send_done(&done)?;
+                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > now).unwrap_or(t.saturating_add(self.slice));
+                self.answer(t, Some(wake))?;
                 self.answered = true;
             }
             match self.next_message()? {
@@ -285,14 +310,70 @@ impl Lockstep {
     /// as a `done`'s `out`: a node's events never go back in time. A frame is stamped when the
     /// controller sent it, console bytes when the run loop collected them, so the two
     /// interleave out of order as collected.
-    fn take_out(&mut self) -> String {
+    fn take_out(&mut self) -> Vec<(u64, OutEv)> {
         let mut out = std::mem::take(&mut self.out);
         out.sort_by_key(|o| o.0);
-        out.into_iter().map(|o| o.1).collect::<Vec<_>>().join(",")
+        out
+    }
+
+    /// Answer the step that ends at `t` with what the guest did: a JSON `done`, or on the fast
+    /// path its record (and the JSON to a recording).
+    fn answer(&mut self, t: u64, wake: Option<u64>) -> Result<(), String> {
+        let out = self.take_out();
+        let json = |out: &[(u64, OutEv)]| {
+            let w = wake.map_or("null".to_owned(), |w| w.to_string());
+            format!(r#"{{"type":"done","t":{t},"wake":{w},"out":[{}]}}"#, out.iter().map(|(t, e)| e.json(*t)).collect::<Vec<_>>().join(","))
+        };
+        let Some(ring) = self.fast.as_mut() else {
+            self.send_done(&json(&out))?;
+            // the kernel confirmed the fast path in this step: its next step comes by the ring
+            if let Some(r) = self.pending_fast.take() {
+                self.fast = Some(r);
+            }
+            return Ok(());
+        };
+        use crate::lockstep_fast::Out;
+        let outs: Vec<Out> = out.iter().map(|(t, e)| match e {
+            OutEv::Can(port, frame) => Out::Can { t: *t, port, frame },
+            OutEv::Eth(port, data) => Out::Eth { t: *t, port, data },
+            OutEv::Text(s) => Out::Json(s),
+        }).collect();
+        crate::lockstep_fast::encode_done(&mut self.fast_buf, t, wake, &outs, ring.ports());
+        let Peer::Stream { writer, .. } = &mut self.peer else { unreachable!("the fast path runs over a socket") };
+        ring.send(&self.fast_buf, writer.as_mut())?;
+        if let Some(r) = self.record.as_mut() {
+            writeln!(r, "{}", json(&out)).map_err(|e| format!("--lockstep-record: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Read the kernel's next message: a step (its inputs into the inbox) or a stop.
     fn next_message(&mut self) -> Result<Next, String> {
+        if let Some(ring) = self.fast.as_mut() {
+            let Peer::Stream { reader, .. } = &mut self.peer else { unreachable!("the fast path runs over a socket") };
+            match ring.recv(reader.as_mut())? {
+                crate::lockstep_fast::Msg::Step { t, inputs } => {
+                    if let Some(r) = self.record.as_mut() {
+                        let ins: Vec<String> = inputs.iter().map(|(t, i)| input_json(*t, i)).collect();
+                        writeln!(r, r#"{{"type":"step","t":{t},"in":[{}]}}"#, ins.join(",")).map_err(|e| format!("--lockstep-record: {e}"))?;
+                    }
+                    return self.begin_step(t, inputs);
+                }
+                crate::lockstep_fast::Msg::Stop { t, reason } => {
+                    if let Some(r) = self.record.as_mut() {
+                        writeln!(r, r#"{{"type":"stop","t":{t},"reason":{}}}"#, quote(&reason)).map_err(|e| format!("--lockstep-record: {e}"))?;
+                    }
+                    return Ok(self.stop_with(reason));
+                }
+                crate::lockstep_fast::Msg::Json(text) => {
+                    let msg = Json::parse(&text).map_err(|e| format!("lockstep: {e}: {}", short(&text)))?;
+                    if let Some(r) = self.record.as_mut() {
+                        writeln!(r, "{text}").map_err(|e| format!("--lockstep-record: {e}"))?;
+                    }
+                    return self.message(msg, &text);
+                }
+            }
+        }
         let (msg, text) = match receive(&mut self.peer) {
             Ok(m) => m,
             // a recording that ends without a stop (the kernel was killed): the run ends there
@@ -302,15 +383,43 @@ impl Lockstep {
         if let Some(r) = self.record.as_mut() {
             writeln!(r, "{text}").map_err(|e| format!("--lockstep-record: {e}"))?;
         }
+        self.message(msg, &text)
+    }
+
+    /// A message from the kernel in JSON.
+    fn message(&mut self, msg: Json, text: &str) -> Result<Next, String> {
         match msg.get("type").and_then(Json::str) {
             Some("step") => {
-                let t = msg.get("t").and_then(Json::u64).ok_or_else(|| format!("lockstep: a step without t: {}", short(&text)))?;
+                let t = msg.get("t").and_then(Json::u64).ok_or_else(|| format!("lockstep: a step without t: {}", short(text)))?;
+                let mut inputs = Vec::new();
+                for j in msg.get("in").and_then(Json::array).unwrap_or(&[]) {
+                    inputs.push(parse_input(j).ok_or_else(|| format!("lockstep: cannot read input {}", short(&j.text())))?);
+                }
+                // the kernel's confirmation of the fast path (FAST_PATH.md §1.3): used from the next step
+                if let Some(f) = msg.get("fast").filter(|_| self.want_fast && self.fast.is_none()) {
+                    let list = |k: &str| f.get(k).and_then(Json::array).unwrap_or(&[]).iter().filter_map(|x| x.str().map(str::to_owned)).collect::<Vec<_>>();
+                    if f.get("layout").and_then(Json::u64) != Some(crate::lockstep_fast::LAYOUT as u64) {
+                        return Err(format!("lockstep: the kernel confirmed a fast path this node did not ask for: {}", short(text)));
+                    }
+                    let path = f.get("shm").and_then(Json::str).ok_or("lockstep: a fast-path confirmation without shm")?;
+                    self.pending_fast = Some(crate::lockstep_fast::Ring::open(path, list("ports"), list("signals_in"))?);
+                }
+                self.begin_step(t, inputs)
+            }
+            Some("stop") => Ok(self.stop_with(msg.get("reason").and_then(Json::str).unwrap_or("").to_owned())),
+            _ => Err(format!("lockstep: expected step or stop from the kernel, got {}", short(text))),
+        }
+    }
+
+    /// A step to `t` with its inputs (kernel time, in the kernel's order): into the inbox.
+    fn begin_step(&mut self, t: u64, given: Vec<(u64, Input)>) -> Result<Next, String> {
+        {
+            {
                 if t < self.boundary {
                     return Err(format!("lockstep: a step to t={t} ns, before where the node stands ({} ns)", self.boundary));
                 }
                 let mut inputs = Vec::new();
-                for (k, j) in msg.get("in").and_then(Json::array).unwrap_or(&[]).iter().enumerate() {
-                    let (at, input) = parse_input(j).ok_or_else(|| format!("lockstep: cannot read input {}", short(&j.text())))?;
+                for (k, (at, input)) in given.into_iter().enumerate() {
                     // an input stamped before this step (v1: at T_prev at the latest) is delivered at once
                     if at < self.boundary {
                         self.late += 1;
@@ -328,8 +437,6 @@ impl Lockstep {
                 self.steps += 1;
                 Ok(Next::Run)
             }
-            Some("stop") => Ok(self.stop_with(msg.get("reason").and_then(Json::str).unwrap_or("").to_owned())),
-            _ => Err(format!("lockstep: expected step or stop from the kernel, got {}", short(&text))),
         }
     }
 
@@ -380,8 +487,7 @@ impl Lockstep {
                 let t = self.boundary;
                 self.dropped += self.inbox.len() as u64;
                 self.inbox.clear();
-                let done = format!(r#"{{"type":"done","t":{t},"wake":null,"out":[{}]}}"#, self.take_out());
-                self.send_done(&done)?;
+                self.answer(t, None)?;
                 self.answered = true;
             }
             if let Next::Stop(_) = self.next_message()? {
@@ -597,7 +703,7 @@ pub(crate) fn eth_event(port: &str, t: u64, data: &[u8]) -> String {
 }
 
 /// One of a step's inputs: its time and what it is.
-fn parse_input(j: &Json) -> Option<(u64, Input)> {
+pub(crate) fn parse_input(j: &Json) -> Option<(u64, Input)> {
     let t = j.get("t")?.u64()?;
     let input = match j.get("type")?.str()? {
         "frame" if j.get("kind").and_then(Json::str) == Some("eth") => {
@@ -653,3 +759,30 @@ pub(crate) fn refused(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 #[path = "lockstep_tests.rs"]
 mod tests;
+
+/// An output of the step running now, kept as what it is until the `done` is written.
+enum OutEv {
+    Text(String),
+    Can(String, CanFrame),
+    Eth(String, Vec<u8>),
+}
+
+impl OutEv {
+    fn json(&self, t: u64) -> String {
+        match self {
+            OutEv::Text(s) => s.clone(),
+            OutEv::Can(port, f) => frame_event(port, t, f),
+            OutEv::Eth(port, d) => eth_event(port, t, d),
+        }
+    }
+}
+
+/// An input as the kernel's JSON would carry it (for a recording made on the fast path).
+fn input_json(t: u64, i: &Input) -> String {
+    match i {
+        Input::Frame { port, frame } => frame_event(port, t, frame),
+        Input::Eth { port, data } => eth_event(port, t, data),
+        Input::Serial { port, data } => format!(r#"{{"type":"serial","t":{t},"port":{},"data":"{}"}}"#, quote(port), hex(data)),
+        Input::Signal { name, value } => format!(r#"{{"type":"signal","t":{t},"name":{},"value":[{}]}}"#, quote(name), value.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(",")),
+    }
+}
