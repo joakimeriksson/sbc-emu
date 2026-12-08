@@ -496,7 +496,8 @@ fn fast_path_handshake_then_records_over_the_ring() {
         if sleeping(1).swap(0, SeqCst) == 1 { w.write_all(&[0]).unwrap(); }
         (hello_done, first_done, done)
     });
-    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    let rec = temp("fastrec");
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), record: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
     assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
     // the first step's done is JSON; the step after it comes by the ring
     ls.frame("can_a", 1_500_000, &CanFrame::new(0x17, false, &[0xaa]));
@@ -515,6 +516,20 @@ fn fast_path_handshake_then_records_over_the_ring() {
     assert_eq!(&done[40..44], &[0, 0, 1, 0], "port 0 (can_a), ext, CAN");
     assert_eq!(&done[44..48], &0x18u32.to_le_bytes());
     assert_eq!(&done[52..54], &[1, 2]);
+    // the node's recording is the JSON run's (no `fast` in its hello done) and replays identical
+    ls.report("t");
+    drop(ls);
+    let text = std::fs::read_to_string(&rec).unwrap();
+    assert!(!text.lines().nth(1).unwrap().contains(r#""fast""#), "{text}");
+    assert!(text.contains(r#"{"type":"done","t":2000000,"wake":3500000,"out":[{"type":"frame","t":1700000,"port":"can_a","kind":"can","can_id":24,"ext":true,"data":"0102"}]}"#), "{text}");
+    let mut r = Lockstep::start(&Options { replay: Some(rec.clone()), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(r.exchange(0, None).unwrap(), Next::Run);
+    r.frame("can_a", 1_500_000, &CanFrame::new(0x17, false, &[0xaa]));
+    assert_eq!(r.exchange(1_000_000, None).unwrap(), Next::Run);
+    r.frame("can_a", 1_700_000, &CanFrame::new(0x18, true, &[1, 2]));
+    assert_eq!(r.exchange(2_000_000, Some(3_500_000)).unwrap(), Next::Stop("completed".into()));
+    assert_eq!(r.diverged, None);
+    let _ = std::fs::remove_file(&rec);
     let _ = std::fs::remove_file(&path);
 }
 

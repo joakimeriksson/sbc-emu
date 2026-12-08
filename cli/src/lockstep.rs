@@ -173,12 +173,19 @@ impl Lockstep {
         });
         ls.want_fast = cfg!(unix) && offered && matches!(ls.peer, Peer::Stream { .. }) && std::env::var("SBC_LOCKSTEP_FAST").map_or(true, |v| v != "0");
         // the guest has only just started: it is busy
-        let mut done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out);
+        let done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out);
         if ls.want_fast {
-            done.pop();
-            done.push_str(r#","fast":{"layout":1,"transport":"shm"}}"#);
+            // a recording keeps the done without `fast`, as the kernel's session.ndjson does: a
+            // replay (which never asks for the fast path) then answers the same
+            if let Some(r) = ls.record.as_mut() {
+                writeln!(r, "{done}").map_err(|e| format!("--lockstep-record: {e}"))?;
+            }
+            let wire = format!(r#"{},"fast":{{"layout":1,"transport":"shm"}}}}"#, &done[..done.len() - 1]);
+            let Peer::Stream { writer, .. } = &mut ls.peer else { unreachable!("the fast path runs over a socket") };
+            writer.write_all(wire.as_bytes()).and_then(|_| writer.write_all(b"\n")).and_then(|_| writer.flush()).map_err(|e| format!("lockstep: the kernel went away ({e})"))?;
+        } else {
+            ls.send_done(&done)?;
         }
-        ls.send_done(&done)?;
         ls.answered = true;
         Ok(ls)
     }
