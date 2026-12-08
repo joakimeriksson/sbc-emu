@@ -261,14 +261,16 @@ impl Lockstep {
     /// At (or past) the step's end, machine time `now`: answer the step with what the guest did
     /// and take the next. `wake`: machine time the guest next needs to run (its next timer
     /// deadline), `None` if the board cannot tell; a guest that needs to run before the end of
-    /// the step just run asks for the next slice. Returns `Next::Run` while there is a step to
-    /// run (also when `now` is still short of it).
+    /// the step just run asks for the next slice. So does one that needs to run at once: a
+    /// running guest's `wake` is its clock, which a step overshoots by a few ns, and that must
+    /// not ask for a round a few ns long. Returns `Next::Run` while there is a step to run
+    /// (also when `now` is still short of it).
     pub(crate) fn exchange(&mut self, now: u64, wake: Option<u64>) -> Result<Next, String> {
         let now = self.kernel(now);
         while now >= self.boundary {
             if !self.answered {
                 let t = self.boundary;
-                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > t).unwrap_or(t.saturating_add(self.slice));
+                let wake = wake.map(|w| self.kernel(w)).filter(|&w| w > now).unwrap_or(t.saturating_add(self.slice));
                 let done = format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[{}]}}"#, self.take_out());
                 self.send_done(&done)?;
                 self.answered = true;

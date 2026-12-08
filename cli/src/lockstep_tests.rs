@@ -342,3 +342,22 @@ fn gpio_events_become_signals() {
     assert_eq!(ev("buzzer", GpioChange::Tone(2800)).signal(), ("buzzer_hz".into(), 2800.0));
     assert_eq!(ev("buzzer", GpioChange::Tone(0)).signal(), ("buzzer_hz".into(), 0.0));
 }
+
+#[test]
+fn a_running_guest_past_the_step_end_asks_for_the_next_slice() {
+    // A step overshoots its end by a few ns while a core runs; the guest's wake is then its own
+    // clock, just past the boundary. That asks for the next slice, not a round a few ns long.
+    let (addr, k) = kernel(vec![
+        r#"{"type":"step","t":1000000,"in":[]}"#.into(),
+        r#"{"type":"step","t":2000000,"in":[]}"#.into(),
+        r#"{"type":"stop","t":2000000,"reason":"completed"}"#.into(),
+    ]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, Some(0)).unwrap(), Next::Run);
+    assert_eq!(ls.exchange(1_000_003, Some(1_000_003)).unwrap(), Next::Run);
+    // idle with a timer inside the next slice: that deadline stands
+    assert_eq!(ls.exchange(2_000_002, Some(2_400_000)).unwrap(), Next::Stop("completed".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[1].starts_with(r#"{"type":"done","t":1000000,"wake":2000000,"#), "{}", seen[1]);
+    assert!(seen[2].starts_with(r#"{"type":"done","t":2000000,"wake":2400000,"#), "{}", seen[2]);
+}
