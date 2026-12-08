@@ -296,8 +296,10 @@ impl Bus for Soc {
     bus_access!(read16,write16,u16,2);
     bus_access!(read32,write32,u32,4);
     bus_access!(read64,write64,u64,8);
-    fn read_sysreg(&mut self,k:u32)->Option<u64> {self.dirty=true; self.gic.sys_read(k)}
-    fn write_sysreg(&mut self,k:u32,v:u64)->bool {self.dirty=true; self.gic.sys_write(k,v)}
+    // The cores offer every system register here first; only the GIC's own (ICC_*) make the
+    // machine look at its interrupt lines again. DAIF, the counter and the rest are the core's.
+    fn read_sysreg(&mut self,k:u32)->Option<u64> {let v=self.gic.sys_read(k); if v.is_some() {self.dirty=true;} v}
+    fn write_sysreg(&mut self,k:u32,v:u64)->bool {let h=self.gic.sys_write(k,v); if h {self.dirty=true;} h}
 }
 
 /// What a core is doing between steps.
