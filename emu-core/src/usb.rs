@@ -552,19 +552,52 @@ impl crate::snap::Snap for Devices {
         kbd.save(w); tablet.save(w);
         crate::snap::save_fitted(w, storage);
         // one flag for the devices this format leaves out (refused on load)
-        w.bool(camera.is_some() || net.is_some() || serial.is_some() || audio.is_some());
+        // one byte: bit 0, the devices this format leaves out (refused on load); bit 1, a sound
+        // card, whose state follows (a byte that was a bool: older snapshots read the same)
+        w.u8((camera.is_some() || net.is_some() || serial.is_some()) as u8 | (audio.is_some() as u8) << 1);
+        if let Some(a) = audio { a.save(w); }
     }
     fn load(&mut self, r: &mut crate::snap::R) -> Result<(), crate::snap::SnapError> {
         let Self { kbd, tablet, storage, camera, net, serial, audio } = self;
         kbd.load(r)?; tablet.load(r)?;
         crate::snap::load_fitted(r, storage, "a USB stick (--usb-drive)")?;
-        if r.bool()? || camera.is_some() || net.is_some() || serial.is_some() || audio.is_some() {
-            return Err(crate::snap::SnapError("the USB camera, Ethernet adapter, serial port and sound card are not in this snapshot format".into()));
+        let flags = r.u8()?;
+        if flags & 1 != 0 || camera.is_some() || net.is_some() || serial.is_some() {
+            return Err(crate::snap::SnapError("the USB camera, Ethernet adapter and serial port are not in this snapshot format".into()));
         }
+        if (flags & 2 != 0) != audio.is_some() {
+            return Err(crate::snap::SnapError(format!("the snapshot is of a machine {} a USB sound card (this one: {})", if flags & 2 != 0 { "with" } else { "without" }, if audio.is_some() { "with" } else { "without" })));
+        }
+        if let Some(a) = audio { a.load(r)?; }
         Ok(())
     }
 }
 
+
+/// A sound card's state: its streaming settings, controls and where its streams are. The chip
+/// is the machine's (checked); what the host has not yet taken (`take_output`) and the
+/// microphone's source (`set_input`, given again to the restored machine) are not saved.
+impl crate::snap::Snap for Audio {
+    fn save(&self, w: &mut crate::snap::W) {
+        let Self { st, chip, alt, rates, spk_mute, spk_vol, mic_mute, mic_vol, set, out: _, out_last, out_phase, keep_output: _, input: _, in_pos, in_acc, played, recorded } = self;
+        save_std(w, st);
+        w.u8(*chip as u8);
+        alt.save(w); rates.save(w); spk_mute.save(w); spk_vol.save(w); mic_mute.save(w); mic_vol.save(w);
+        let (k, a, b) = match set { None => (0, 0, 0), Some(AudioControl::Rate(e)) => (1, *e, 0), Some(AudioControl::Mute(u)) => (2, *u, 0), Some(AudioControl::Volume(u, c)) => (3, *u, *c) };
+        w.u8(k); w.u8(a); w.u8(b);
+        out_last.save(w); out_phase.save(w); in_pos.save(w); in_acc.save(w); played.save(w); recorded.save(w);
+    }
+    fn load(&mut self, r: &mut crate::snap::R) -> Result<(), crate::snap::SnapError> {
+        let Self { st, chip, alt, rates, spk_mute, spk_vol, mic_mute, mic_vol, set, out: _, out_last, out_phase, keep_output: _, input: _, in_pos, in_acc, played, recorded } = self;
+        *st = load_std(r)?;
+        if r.u8()? != *chip as u8 { return Err(crate::snap::SnapError("the snapshot's USB sound card is another chip".into())); }
+        alt.load(r)?; rates.load(r)?; spk_mute.load(r)?; spk_vol.load(r)?; mic_mute.load(r)?; mic_vol.load(r)?;
+        let (k, a, b) = (r.u8()?, r.u8()?, r.u8()?);
+        *set = match k { 0 => None, 1 => Some(AudioControl::Rate(a)), 2 => Some(AudioControl::Mute(a)), 3 => Some(AudioControl::Volume(a, b)), _ => return Err(crate::snap::SnapError(format!("a sound card's control {k}"))) };
+        out_last.load(r)?; out_phase.load(r)?; in_pos.load(r)?; in_acc.load(r)?; played.load(r)?; recorded.load(r)?;
+        Ok(())
+    }
+}
 
 fn save_std(w: &mut crate::snap::W, s: &Std) {
     w.u8(s.address); w.bool(s.pending_address.is_some()); w.u8(s.pending_address.unwrap_or(0));

@@ -12,6 +12,16 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Lock-step snapshots (docs/lockstep.md "Snapshots"): between steps, a kernel's `snapshot`
+  message saves the machine where the node stands, and `--restore "$COSIM_RESTORE"` brings it
+  back in a kernel's restored run. The Asimov 1 head (`--board asimov-head`) now has snapshots:
+  its HAT and its PCM2900C are in the layout `pi5-machine-v4`. The RK3588 boards' layout 8 and
+  the Pi 5's v4 keep each core's last counter read, so a restored guest reads the counter as it
+  would have. Runs from one snapshot repeat byte for byte. With the JIT on, a restored run is
+  not nanosecond-exact against the run that saved: its compiled code starts cold, and stamps
+  differ by a few ns.
+- The Raspberry Pi 5's CMA pool size is written in two cells, as the firmware does. Linux no
+  longer reports "invalid reg property size in 'linux,cma'".
 - VisionFive 2 / Orange Pi RV GPU under Imagination's DDK 1.19 (`SBC_GPU_DDK=1`): its
   geometry, fragment and transfer jobs run. The emulated firmware decodes the DDK's client
   commands (RGXFWIF_CMDTA, CMD3D, CMDTRANSFER; layouts in docs/visionfive2.md) into the GPU

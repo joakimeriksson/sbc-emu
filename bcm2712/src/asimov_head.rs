@@ -141,6 +141,33 @@ impl Hat {
     pub fn take_events(&mut self) -> Vec<HatEvent> { std::mem::take(&mut self.events) }
 }
 
+emu_core::snap_struct!(ToneDetector { rises, last_edge, hz, reported });
+
+/// The levels last seen, the buzzer's tone and the events not yet taken.
+impl emu_core::snap::Snap for Hat {
+    fn save(&self, w: &mut emu_core::snap::W) {
+        let Self { level, seen, buzzer, events } = self;
+        level.save(w); seen.save(w); buzzer.save(w);
+        w.u32(events.len() as u32);
+        for e in events {
+            w.u64(e.t); w.u8(e.pin as u8);
+            match e.change { Change::Level(l) => { w.u8(0); w.u32(l as u32) } Change::Tone(hz) => { w.u8(1); w.u32(hz) } }
+        }
+    }
+    fn load(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
+        let Self { level, seen, buzzer, events } = self;
+        level.load(r)?; seen.load(r)?; buzzer.load(r)?;
+        events.clear();
+        for _ in 0..r.u32()? {
+            let (t, pin) = (r.u64()?, r.u8()? as usize);
+            let name = PINS.iter().find(|p| p.0 == pin).map(|p| p.1).ok_or_else(|| emu_core::snap::SnapError(format!("a HAT event on GPIO{pin}")))?;
+            let change = match (r.u8()?, r.u32()?) { (0, l) => Change::Level(l != 0), (_, hz) => Change::Tone(hz) };
+            events.push(HatEvent { t, pin, name, change });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

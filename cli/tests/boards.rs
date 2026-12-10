@@ -110,10 +110,12 @@ fn asimov_head_has_the_codec_options_and_the_pi5_does_not() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("[asimov-head] /nonexistent/sbc-board-test.wav"), "{stderr}");
-    // its sound card is not in the snapshot format: refused before anything is opened
+    // snapshots, but not with the USB camera (not in the format): refused before anything is opened
     for opt in ["--restore", "--snapshot"] {
+        let stderr = String::from_utf8(run(&["run", "--board", "asimov-head", "--kernel", k, "--camera", opt, "x.snap"]).stderr).unwrap();
+        assert!(stderr.contains("not with --camera") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
         let stderr = String::from_utf8(run(&["run", "--board", "asimov-head", "--kernel", k, opt, "x.snap"]).stderr).unwrap();
-        assert!(stderr.contains("snapshots of this board are not implemented") && !stderr.contains("sbc-board-test-kernel"), "{stderr}");
+        assert!(stderr.contains("sbc-board-test-kernel"), "{stderr}");
     }
     // the pi5's own options pass (both thread modes, a card) and the kernel is opened
     let stderr = String::from_utf8(run(&["run", "--board", "asimov-head", "--kernel", k, "--dtb", "/nonexistent/sbc-board-test-dtb", "--threads", "multi", "--net", "none"]).stderr).unwrap();
