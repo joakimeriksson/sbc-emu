@@ -156,14 +156,22 @@ GET_INTERFACE stalling for an interface the chip does not have), `bcm2712/src/as
 (the LED's and the button's events, the button's pull-up, a buzzer toggled at 2.8 kHz as one tone
 event and silence after 50 ms, a jittery toggle reported at most every 50 ms),
 `bcm2712/src/machine.rs` (`the_asimov_head_hat_on_the_rp1s_gpio`: GPIO writes through the RP1's
-BAR1 seen by the HAT, the tone's silence as a device deadline, the button, snapshots refused),
+BAR1 seen by the HAT, the tone's silence as a device deadline, the button, a snapshot round trip and the plain
+`pi5` refusing it),
 `cli/src/events.rs` (the `gpio` events), `cli/src/wav.rs` (stereo files), `cli/tests/boards.rs`
 (the board's options).
 
+## Snapshots
+
+`--snapshot`, `--restore`, a script's `save` and a lock-step kernel's `snapshot` (docs/lockstep.md)
+keep the HAT (the lines' last levels, the buzzer's tone, events not yet taken) and the PCM2900C
+(streaming settings, controls, where its streams are) since the snapshot layout
+`pi5-machine-v4`. What the host has not yet taken from the speaker (`--audio-out` is written
+by the run that played it) and the `--audio-in` file (given again to the restored run) are not
+in it. Not with `--camera` (the USB camera is not in the format).
+
 ## Not done
 
-- Snapshots (`--snapshot`, `--restore`, a script's `save`): the USB sound card is not in the
-  snapshot format. They are refused with that reason; the `pi5` board's snapshots are unchanged.
 - The PCM2900C's HID buttons (the head board does not seem to wire them), its 8-bit formats are
   modelled but untested in a guest; the codec's analog side (the NS4110B amplifier, the
   GTA2718B microphones) is what `--audio-in` and `--audio-out` stand for.

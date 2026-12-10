@@ -540,3 +540,30 @@ unsafe fn libc_mmap(f: &std::fs::File) -> *mut u8 {
     let len = f.metadata().unwrap().len() as usize;
     unsafe { mmap(std::ptr::null_mut(), len, 3, 1, f.as_raw_fd(), 0) as *mut u8 }
 }
+
+/// A `snapshot` between steps: `exchange` hands its path to the run loop, which saves and
+/// answers with `snapshot_saved` (a done at the step's end with `saved`, or `error`); then the
+/// next message comes as before. A snapshot at another time than where the node stands is an error.
+#[test]
+fn a_snapshot_between_steps_is_handed_to_the_run_loop_and_answered() {
+    let (addr, k) = kernel(vec![
+        r#"{"type":"step","t":1000000,"in":[]}"#.into(),
+        r#"{"type":"snapshot","t":1000000,"path":"/tmp/x/mcb.snap"}"#.into(),
+        r#"{"type":"snapshot","t":1000000,"path":"/tmp/x/mcb.snap"}"#.into(),
+        r#"{"type":"step","t":2000000,"in":[]}"#.into(),
+        r#"{"type":"snapshot","t":5,"path":"/tmp/x/mcb.snap"}"#.into(),
+    ]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, Some(0)).unwrap(), Next::Run);
+    assert_eq!(ls.exchange(1_000_000, Some(1_500_000)).unwrap(), Next::Snapshot("/tmp/x/mcb.snap".into()));
+    ls.snapshot_saved(Ok("/tmp/x/mcb.snap")).unwrap();
+    assert_eq!(ls.exchange(1_000_000, Some(1_500_000)).unwrap(), Next::Snapshot("/tmp/x/mcb.snap".into()));
+    ls.snapshot_saved(Err("the script has 2 steps to go".into())).unwrap();
+    assert_eq!(ls.exchange(1_000_000, Some(1_500_000)).unwrap(), Next::Run);
+    assert!(ls.exchange(2_000_000, None).unwrap_err().contains("stands at 2000000"));
+    drop(ls);
+    let seen = k.join().unwrap();
+    assert_eq!(seen[1], r#"{"type":"done","t":1000000,"wake":1500000,"out":[]}"#);
+    assert_eq!(seen[2], r#"{"type":"done","t":1000000,"saved":"/tmp/x/mcb.snap"}"#);
+    assert_eq!(seen[3], r#"{"type":"done","t":1000000,"error":"the script has 2 steps to go"}"#);
+}

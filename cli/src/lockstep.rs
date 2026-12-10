@@ -99,6 +99,9 @@ pub(crate) enum Next {
     Run,
     /// `stop` (or the end of a recording): the run is over
     Stop(String),
+    /// `snapshot`: save the machine to this file now (between steps, at the step's end), then
+    /// answer with `snapshot_saved`
+    Snapshot(String),
 }
 
 pub(crate) struct Lockstep {
@@ -407,7 +410,15 @@ impl Lockstep {
                 self.begin_step(t, inputs)
             }
             Some("stop") => Ok(self.stop_with(msg.get("reason").and_then(Json::str).unwrap_or("").to_owned())),
-            _ => Err(format!("lockstep: expected step or stop from the kernel, got {}", short(text))),
+            Some("snapshot") => {
+                let t = msg.get("t").and_then(Json::u64);
+                if t != Some(self.boundary) {
+                    return Err(format!("lockstep: a snapshot at t={t:?} ns, but the node stands at {} ns", self.boundary));
+                }
+                let path = msg.get("path").and_then(Json::str).ok_or_else(|| format!("lockstep: a snapshot without path: {}", short(text)))?;
+                Ok(Next::Snapshot(path.to_owned()))
+            }
+            _ => Err(format!("lockstep: expected step, stop or snapshot from the kernel, got {}", short(text))),
         }
     }
 
@@ -438,6 +449,20 @@ impl Lockstep {
                 Ok(Next::Run)
             }
         }
+    }
+
+    /// The answer to a `snapshot`: a `done` at the step's end with the file saved, or the reason
+    /// there is none (`error`). Always a JSON line, also on the fast path (a kernel takes a line
+    /// where it waits for a record).
+    pub(crate) fn snapshot_saved(&mut self, saved: Result<&str, String>) -> Result<(), String> {
+        // what the guest is still to be given cannot be in the machine's file
+        let saved = saved.and_then(|p| if self.inbox.is_empty() { Ok(p) } else { Err(format!("{} inputs not yet delivered", self.inbox.len())) });
+        let t = self.boundary;
+        let done = match saved {
+            Ok(p) => format!(r#"{{"type":"done","t":{t},"saved":{}}}"#, quote(p)),
+            Err(e) => format!(r#"{{"type":"done","t":{t},"error":{}}}"#, quote(&e)),
+        };
+        self.send_done(&done)
     }
 
     fn stop_with(&mut self, reason: String) -> Next {
@@ -490,8 +515,10 @@ impl Lockstep {
                 self.answer(t, None)?;
                 self.answered = true;
             }
-            if let Next::Stop(_) = self.next_message()? {
-                return Ok(());
+            match self.next_message()? {
+                Next::Stop(_) => return Ok(()),
+                Next::Snapshot(_) => self.snapshot_saved(Err("the guest is done".into()))?,
+                Next::Run => {}
             }
         }
     }

@@ -171,6 +171,15 @@ pub fn prepare(stock: &[u8], b: &BootInfo) -> Result<(Vec<u8>, Vec<&'static str>
         Some(eth) => eth.set("local-mac-address", MAC.to_vec()),
         None => missing.push(RP1_ETH),
     }
+    // the CMA pool's size: the stock tree gives it in one cell under a node of two size cells
+    // (Linux: "invalid reg property size in 'linux,cma' - firmware out-of-date?"); the firmware
+    // writes it in two
+    if let Some(cma) = find_mut(&mut root, CMA) {
+        let one = cma.prop("size").and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes);
+        if let Some(size) = one {
+            cma.set_cells("size", &[0, size]);
+        }
+    }
     // --smp: the cores past the count are not there
     if let Some(cpus) = find_mut(&mut root, "/cpus") {
         cpus.children.retain(|c| {
@@ -180,6 +189,9 @@ pub fn prepare(stock: &[u8], b: &BootInfo) -> Result<(Vec<u8>, Vec<&'static str>
     }
     Ok((root.to_blob(), missing))
 }
+
+/// The CMA pool (`reserved-memory`, two address and two size cells).
+const CMA: &str = "/reserved-memory/linux,cma";
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -220,6 +232,9 @@ pub(crate) mod tests {
         f.end();
         f.begin("memory@0"); f.str("device_type", "memory"); f.cells("reg", &[0, 0, 0, 0x2800_0000]); f.end();
         f.begin("chosen"); f.str("bootargs", "reboot=w coherent_pool=1M 8250.nr_uarts=1"); f.str("stdout-path", "serial10:115200n8"); f.end();
+        f.begin("reserved-memory"); f.cells("#address-cells", &[2]); f.cells("#size-cells", &[2]);
+        f.begin("linux,cma"); f.str("compatible", "shared-dma-pool"); f.cells("size", &[0x400_0000]); f.end();
+        f.end();
         f.end();
         f.finish()
     }
@@ -236,6 +251,7 @@ pub(crate) mod tests {
         assert_eq!(prop_str(chosen, "bootargs").as_deref(), Some("reboot=w coherent_pool=1M 8250.nr_uarts=1 console=ttyAMA10,115200 root=/dev/mmcblk0p2"));
         assert_eq!(chosen.prop("linux,initrd-end").unwrap(), &[0, 0, 0, 0, 0x05, 0, 0, 0][..]);
         assert_eq!(prop_str(chosen, "stdout-path").as_deref(), Some("serial10:115200n8"));
+        assert_eq!(find(&t, "/reserved-memory/linux,cma").unwrap().prop("size").unwrap(), &[0, 0, 0, 0, 0x04, 0, 0, 0][..], "the CMA size in two cells");
         assert_eq!(find(&t, "/system").unwrap().prop("linux,revision").unwrap(), &[0, 0xc0, 0x41, 0x70][..]);
         // the console stays, what is not modelled goes off (with what hangs below it)
         assert!(enabled(find(&t, "/soc@107c000000/serial@7d001000").unwrap()));

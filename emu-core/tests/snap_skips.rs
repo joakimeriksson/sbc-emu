@@ -8,6 +8,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("allwinner-h3", "Machine", "breakpoints debug_jit jit trace_exceptions trace_from"), // the debugger's; the JIT; debugging output
     ("allwinner-h3", "Soc", "code_watch log_stub_pages"),   // of compiled code; debugging output
     ("arm-a32", "Cpu", "model tlb ram ram_base ram_len ram_phys utlb io jit jit_bus jit_trap chain_until jit_off interp_run jit_disp jit_front el1 el0_exit mt watch"), // the machine's set-up, caches (dropped), what lives during a step, the debugger's
+    ("emu-core", "Audio", "input keep_output out"),         // the host's: the microphone's source (given to the restored run), the speaker's output not yet taken
     ("emu-core", "SdCard", "trace"),                        // debugging output
     ("mali400", "Mali400", "logged trace"),                 // debugging output
     ("peripherals", "Gic", "affinities ready"),             // fixed board topology; the takeable SPIs, rebuilt from the lines by `after`

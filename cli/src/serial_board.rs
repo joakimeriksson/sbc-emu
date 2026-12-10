@@ -785,7 +785,25 @@ pub(crate) fn run_with_io<B: SerialBoard>(
             // (or the script's sleep's end)
             let busy = !pending.is_empty() || script.front().is_some_and(|l| !l.starts_with("wait-") && sleep_until.is_none());
             let wake = if busy { Some(m.now()) } else { [m.next_wake(), sleep_until].into_iter().flatten().min() };
-            match ls.exchange(m.now(), wake) {
+            let mut next = ls.exchange(m.now(), wake);
+            // the kernel's snapshot: the machine as it stands at the step's end, then the next message
+            while let Ok(lockstep::Next::Snapshot(path)) = &next {
+                // what the run loop holds is not in the machine's file: the script's place, input
+                // the guest has not taken yet
+                let saved = if !script.is_empty() {
+                    Err(format!("the script has {} steps to go (they are not in a snapshot)", script.len()))
+                } else if !pending.is_empty() {
+                    Err(format!("the guest has not taken {} bytes of console input", pending.len()))
+                } else {
+                    save(&m, tag, path, 0)
+                };
+                if let Err(e) = &saved {
+                    eprintln!("\r[{tag}] no snapshot: {e}\r");
+                }
+                next = ls.snapshot_saved(saved.as_ref().map(|()| path.as_str()).map_err(Clone::clone)).and_then(|()| ls.exchange(m.now(), wake));
+            }
+            match next {
+                Ok(lockstep::Next::Snapshot(_)) => unreachable!("taken above"),
                 Ok(lockstep::Next::Run) => {}
                 Ok(lockstep::Next::Stop(reason)) => {
                     if let Some(step) = script.front() {
