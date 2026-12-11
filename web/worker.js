@@ -1,5 +1,5 @@
 // Runs the emulator off the main thread.
-// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'orangepi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
+// In:  {type:'start', os:'raspios'|'raspios-snap'|'gpu-demo'|'busybox'|'hello'|'tinker-armbian'|'tinker-busybox'|'orangepi-one'|'orangepi-rv'|'visionfive2'|'orangepi5'|'jetson-nano'|'jetson-nano-gpu'|'jetson-orin-nano'|'jetson-orin-nano-gpu'|'esp32s31', ramMb},
 //      {type:'start', os:'sd-file', file, ramMb} (a Raspberry Pi SD image the visitor chose: .img, .img.xz, .img.gz),
 //      {type:'start', os:'pi3-busybox'|'pi3-raspios'|'pi3-sd-file', model, file, ramMb} (a Raspberry Pi 3: model 0 3B+,
 //      1 3B, 2 3A+, 3 Zero 2 W; ramMb 0 = the model's),
@@ -287,14 +287,19 @@ async function start(os, ramMb, jit, file, model = 0) {
     loop();
     return;
   }
-  if (os === 'orangepi-rv') {
+  if (os === 'orangepi-rv' || os === 'visionfive2') {
     // Orange Pi RV (StarFive JH7110, four 64-bit RISC-V U74s): OpenSBI and Alpine's mainline
     // kernel with the stock device tree and a BusyBox initramfs (scripts/orangepi-rv-fixture.sh:
-    // web/initramfs.cpio.gz), shell on the serial console; the kernel arrives gzip'd
+    // web/initramfs.cpio.gz), shell on the serial console; the kernel arrives gzip'd. The
+    // VisionFive 2 (the same SoC) boots the same files with its own device tree
+    // (scripts/visionfive2-fixture.sh)
+    const vf2 = os === 'visionfive2';
     postMessage({ type: 'status', text: 'loading OpenSBI, the Alpine kernel, device tree and initramfs…' });
-    const [fw, kernel, dtb, initrd] = await Promise.all([['fw_dynamic.bin', false], ['Image.gz', true], ['jh7110-orangepi-rv.dtb', false], ['initramfs.cpio.gz', false]]
-      .map(([f, gz]) => fetchBytes(`assets/orangepi-rv/${f}`, gz)));
-    if (ex.sbc_boot_opirv(ramMb, copyIn(fw), fw.length, copyIn(kernel), kernel.length, copyIn(dtb), dtb.length, copyIn(initrd), initrd.length, 0, 0) !== 0) throw new Error('boot setup failed');
+    const files = [['orangepi-rv/fw_dynamic.bin', false], ['orangepi-rv/Image.gz', true],
+      [vf2 ? 'visionfive2/jh7110-starfive-visionfive-2-v1.3b.dtb' : 'orangepi-rv/jh7110-orangepi-rv.dtb', false], ['orangepi-rv/initramfs.cpio.gz', false]];
+    const [fw, kernel, dtb, initrd] = await Promise.all(files.map(([f, gz]) => fetchBytes(`assets/${f}`, gz)));
+    const boot = vf2 ? ex.sbc_boot_vf2 : ex.sbc_boot_opirv;
+    if (boot(ramMb, copyIn(fw), fw.length, copyIn(kernel), kernel.length, copyIn(dtb), dtb.length, copyIn(initrd), initrd.length, 0, 0) !== 0) throw new Error('boot setup failed');
     if (jit) ex.sbc_jit(1);
     frameEvery = 100;
     postMessage({ type: 'status', text: 'booting…' });

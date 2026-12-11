@@ -39,6 +39,12 @@ if [ -f cache/orangepi-rv/web/initramfs.cpio.gz ]; then
   cp cache/orangepi-rv/web/initramfs.cpio.gz web/assets/orangepi-rv/
   gzip -9n -c cache/orangepi-rv/Image > web/assets/orangepi-rv/Image.gz
 fi
+# the VisionFive 2's demo: the Orange Pi RV's OpenSBI, kernel and initramfs (above) with the
+# board's own device tree (scripts/visionfive2-fixture.sh) for web/board.html?b=visionfive2
+if [ -f cache/visionfive2/jh7110-starfive-visionfive-2-v1.3b.dtb ]; then
+  mkdir -p web/assets/visionfive2
+  cp cache/visionfive2/jh7110-starfive-visionfive-2-v1.3b.dtb web/assets/visionfive2/
+fi
 # the Orange Pi 5's demo (scripts/orangepi5-fixture.sh) for web/board.html?b=orangepi5
 if [ -f cache/orangepi5/Image.gz ]; then
   mkdir -p web/assets/orangepi5

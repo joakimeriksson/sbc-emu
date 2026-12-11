@@ -4,7 +4,7 @@
 # checksummed downloads, and the Raspberry Pi 3's quick demo from the same kernel and BusyBox; the Orange Pi One's Alpine kernel and initramfs
 # (scripts/orangepi-one-fixture.sh), the Tinker Board's Debian kernel and BusyBox initramfs
 # (scripts/tinker-board-fixture.sh), the Orange Pi RV's OpenSBI, Alpine kernel and initramfs
-# (scripts/orangepi-rv-fixture.sh) and the Orange Pi 5's Debian kernel and initramfs
+# (scripts/orangepi-rv-fixture.sh) with the VisionFive 2's device tree (scripts/visionfive2-fixture.sh), and the Orange Pi 5's Debian kernel and initramfs
 # (scripts/orangepi5-fixture.sh), the Jetson Nano's Debian kernel, device tree and initramfs
 # (scripts/jetson-nano-debian-fixture.sh) and its GPU demos with Mesa
 # (scripts/jetson-nano-gpu-demo-fixture.sh), and the ESP32-S31's mask ROM (Espressif's esp-rom-elfs) and
@@ -76,8 +76,10 @@ ln -sf ../Image "$DL/rpi3/Image"
 # the Orange Pi One and the Tinker Board (wasm-build.sh stages them into web/assets)
 sh scripts/orangepi-one-fixture.sh cache/orangepi-one
 sh scripts/tinker-board-fixture.sh cache/tinker-board
-# the Orange Pi RV (wasm-build.sh stages it into web/assets/orangepi-rv)
-sh scripts/orangepi-rv-fixture.sh cache/orangepi-rv
+# the Orange Pi RV and the VisionFive 2 (wasm-build.sh stages them into web/assets/orangepi-rv and
+# web/assets/visionfive2): the VisionFive 2's fixture builds the Orange Pi RV's in cache/orangepi-rv
+# and adds the board's device tree
+sh scripts/visionfive2-fixture.sh cache/visionfive2
 # the Orange Pi 5 (wasm-build.sh stages it into web/assets/orangepi5)
 sh scripts/orangepi5-fixture.sh cache/orangepi5
 # the Jetson Nano (wasm-build.sh stages it into web/assets/jetson-nano)
@@ -93,7 +95,7 @@ node tools/wasm-smoke-rpi3.mjs 300 "$DL/rpi3"
 SBC_GPU=cache/jetson-nano/gpu-demo/gpu-demo.cpio.xz node tools/wasm-smoke-nano.mjs unpack
 
 rm -rf "$OUT"
-mkdir -p "$OUT/wasm" "$OUT/assets/rpi3" "$OUT/assets/orangepi-one" "$OUT/assets/tinker" "$OUT/assets/orangepi-rv" "$OUT/assets/orangepi5" "$OUT/assets/jetson-nano" "$OUT/assets/esp32s31"
+mkdir -p "$OUT/wasm" "$OUT/assets/rpi3" "$OUT/assets/orangepi-one" "$OUT/assets/tinker" "$OUT/assets/orangepi-rv" "$OUT/assets/visionfive2" "$OUT/assets/orangepi5" "$OUT/assets/jetson-nano" "$OUT/assets/esp32s31"
 cp web/boards.html "$OUT/index.html"
 cp web/hello.html web/board.html web/gpu.html web/pi4.html web/rpi3.html web/sources.html web/worker.js web/film-thumbnail.jpg "$OUT/"
 cp web/wasm/sbc-emu.wasm "$OUT/wasm/"
@@ -109,6 +111,7 @@ json.dump({"parts": parts, "bytes": sum(os.path.getsize(os.path.join(d, p)) for 
 cp web/assets/orangepi-one/zImage web/assets/orangepi-one/sun8i-h3-orangepi-one.dtb web/assets/orangepi-one/initramfs.cpio.gz "$OUT/assets/orangepi-one/"
 cp web/assets/tinker/zImage web/assets/tinker/rk3288-tinker-s.dtb web/assets/tinker/initramfs.cpio.gz "$OUT/assets/tinker/"
 cp web/assets/orangepi-rv/fw_dynamic.bin web/assets/orangepi-rv/Image.gz web/assets/orangepi-rv/jh7110-orangepi-rv.dtb web/assets/orangepi-rv/initramfs.cpio.gz "$OUT/assets/orangepi-rv/"
+cp web/assets/visionfive2/jh7110-starfive-visionfive-2-v1.3b.dtb "$OUT/assets/visionfive2/"
 cp web/assets/orangepi5/Image.gz web/assets/orangepi5/initramfs.cpio.gz "$OUT/assets/orangepi5/"
 cp web/assets/jetson-nano/Image.gz web/assets/jetson-nano/tegra210-p3450-0000.dtb web/assets/jetson-nano/initramfs.cpio.gz web/assets/jetson-nano/gpu-demo.cpio.xz "$OUT/assets/jetson-nano/"
 cp "$DL/esp32s31_rev0_rom.elf" "$DL/s31_full_flash.bin.gz" "$OUT/assets/esp32s31/"
