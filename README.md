@@ -43,7 +43,7 @@ emulated Jetson Nano's GPU, and the music was played by MilkyTracker on the emul
 | Asimov 1 motion control board | Radxa CM5 + 6× MCP2518FD + LSM6DSV | The humanoid's motor board: the CM5 with six CAN FD controllers on SPI (GPIO selects and interrupts) and an IMU on I2C7. Linux's `mcp251xfd` brings up all six buses; frames in from the script, out to `--can-log`, or as a node of a lock-step co-simulation kernel (`--lockstep`, [lockstep.md](docs/lockstep.md)) with a physics world that also feeds the IMU. | [asimov-mcb.md](docs/asimov-mcb.md) |
 | Orange Pi One | Allwinner H3, 4× Cortex-A7 | Armbian to its login prompt; HDMI, USB, Ethernet; the Mali-400 GPU. Also in the browser. | [orangepi-one.md](docs/orangepi-one.md) |
 | Orange Pi RV | StarFive JH7110, 4× SiFive U74 (RISC-V) | the board's own boot chain from its SPI flash or SD card to Alpine, Xunlong's kernel or Canonical's Ubuntu 24.04.5, unmodified; Wi-Fi, NVMe; the PowerVR GPU with Vulkan. Also in the browser. | [orangepi-rv.md](docs/orangepi-rv.md) |
-| StarFive VisionFive 2 v1.3B | StarFive JH7110, 4× SiFive U74 (RISC-V) | the Orange Pi RV's machine wired as this board: mainline Alpine, directly or through U-Boot from the SD card; both Ethernet ports, microSD, USB 3.0, NVMe. Experimental. | [visionfive2.md](docs/visionfive2.md) |
+| StarFive VisionFive 2 v1.3B | StarFive JH7110, 4× SiFive U74 (RISC-V) | the Orange Pi RV's machine wired as this board: mainline Alpine, directly or through U-Boot from the SD card, and StarFive's Debian from a real board's card to its GNOME login screen; both Ethernet ports, microSD, USB 3.0, NVMe, HDMI with audio; the PowerVR GPU with Mesa's Vulkan and, opt-in, StarFive's closed driver. Experimental. Also in the browser. | [visionfive2.md](docs/visionfive2.md) |
 | ASUS Tinker Board S | Rockchip RK3288, 4× Cortex-A12 | Armbian from SD or eMMC to a login on HDMI; the Mali-T760 GPU with Panfrost. Also in the browser. | [tinkerboard.md](docs/tinkerboard.md) |
 | NVIDIA Jetson Nano | Tegra X1, 4× Cortex-A57 | Debian 13 from the microSD card with Debian's own kernel; Ethernet, USB, HDMI; the Maxwell GPU through nouveau and Mesa (OpenGL ES 3.2). Also in the browser. | [jetson-nano.md](docs/jetson-nano.md) |
 | NVIDIA Jetson Orin Nano 4GB | Tegra234, 6× Cortex-A78AE | Direct Linux boot to an Alpine shell, with a separate UART A byte link, USB (a drive, a webcam), the onboard Ethernet (RTL8111 on PCIe) and Wi-Fi; NVIDIA's nvgpu drives the GA10B GPU: CUDA kernels, EGL/GLES 2 and 3, and the copy engine. | [jetson-orin-nano.md](docs/jetson-orin-nano.md) |
@@ -91,7 +91,7 @@ builds sbc-emu from source.
 | Linux on AArch64 or x86-64 | JIT for every board |
 | macOS on Intel | interpreter only, about ten times slower; untested (not in CI) |
 | Windows | not supported |
-| A web browser | all seven boards, with JITs to WebAssembly |
+| A web browser | the boards marked "Also in the browser" above, with JITs to WebAssembly |
 
 To build the browser site locally (it needs `rustup target add wasm32-unknown-unknown` once,
 Node and `xz`):

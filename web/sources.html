@@ -93,6 +93,11 @@
     <li>Licence: GNU GPL version 2. Source: <a href="https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.1.5.tar.xz">linux-7.1.5.tar.xz</a> from kernel.org, with Alpine's configuration and patches in <a href="https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/community/linux-stable">aports, 3.24-stable</a>.</li>
   </ul>
 
+  <h2>VisionFive 2: device tree</h2>
+  <ul>
+    <li>The VisionFive 2's page boots the Orange Pi RV's OpenSBI, kernel and initramfs (above and below), with the board's own device tree: <code>jh7110-starfive-visionfive-2-v1.3b.dtb</code> from the same <code>linux-stable-7.1.5-r0</code> package, unmodified (<code>scripts/visionfive2-fixture.sh</code>). Licence and source as for the kernel above.</li>
+  </ul>
+
   <h2>Orange Pi RV: initramfs</h2>
   <ul>
     <li><strong>Alpine Linux 3.24.4 minirootfs</strong> for riscv64 (BusyBox, musl, apk-tools and their dependencies), unmodified, with the kernel's Ethernet and USB HID modules and a short <code>/init</code> written for sbc-emu (<code>scripts/orangepi-rv-fixture.sh</code>).</li>
