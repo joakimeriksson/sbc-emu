@@ -600,6 +600,8 @@ pub struct Machine {
     pub multi: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mt: Option<crate::mt::Mt>,
+    /// a paused timing model (`timing_command("off")`): each core's, kept warm until it is on again
+    pub timing_parked: Vec<Option<Box<arm_a64::timing::Core>>>,
 }
 
 /// Counter ticks to the first virtual ns at which the 19.2 MHz counter reaches them.
@@ -644,7 +646,7 @@ impl Machine {
             unknown: Vec::new(), dirty: true,
         };
         let mut m = Machine { model, cpus: Vec::new(), state: vec![CoreState::Off; ncpu], soc, now: 0, exceptions: 0, irqs: 0, cur: 0, next_check: 0,
-                              round_end: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false,
+                              round_end: u64::MAX, breakpoints: Default::default(), idle_target: 0, multi: false, timing_parked: Vec::new(),
                               #[cfg(not(target_arch = "wasm32"))] mt: None };
         m.soc.tree = usb_tree(model, &mut m.soc.devs);
         // the firmware clocks the BCM2837's firmware lists for Linux: ARM (cpufreq, one operating
@@ -861,7 +863,7 @@ impl Machine {
     /// `Machine::run`: rounds of 20 µs while several cores run, one core alone without rounds).
     pub fn run(&mut self, budget: u64) -> Stop {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.multi && self.breakpoints.at.is_empty() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty()) {
+        if self.multi && self.breakpoints.at.is_empty() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty() || c.timing.is_some()) {
             return self.run_threaded(std::time::Duration::from_millis(10));
         }
         if self.cpus[0].mt {
@@ -921,6 +923,7 @@ impl Machine {
             cpu.chain_until = i0.saturating_add(self.round_end - t).min(self.next_check).min(i0 + (end - *total));
             let r = cpu.step(&mut self.soc);
             *total += self.cpus[k].instret - i0;
+            if let Some(mark) = self.cpus[k].timing_mark.take() { self.timing_marked(k, mark); }
             if let Some((a, kind)) = self.cpus[k].watch_hit.take() { if r.is_ok() { return Some(Stop::Watchpoint(k, a, kind)); } }
             if let Some(op) = self.cpus[k].tlbi_bcast.take() {
                 for (j, o) in self.cpus.iter_mut().enumerate() { if j != k { o.tlb_invalidate(op); } }
@@ -1035,8 +1038,74 @@ impl Machine {
         f.watch = c.watch.clone();
         f.mt = c.mt;
         f.wall_clock = c.wall_clock;
+        f.timing = c.timing.take();
         let mut old = std::mem::replace(c, f);
         old.hand_jit_to(c);
+    }
+
+    /// `--timing`: a cycle-approximate Cortex-A53 model on every core (`arm_a64::timing`; one
+    /// cluster: the cores' L1 caches, their shared L2 and the DRAM), at the model's clock. While
+    /// it is on, the interpreter runs every instruction and virtual time is the modelled cycles;
+    /// the cores take turns on one host thread (`multi` goes off). `paused`: the model is there
+    /// but off (the JIT runs) until `timing_command("on")` or the guest's marker turns it on.
+    pub fn enable_timing(&mut self, paused: bool) {
+        let cl = arm_a64::timing::Cluster::new(arm_a64::timing::Params::cortex_a53(self.model.arm_mhz()), self.cpus.len());
+        for (k, c) in self.cpus.iter_mut().enumerate() { c.enable_timing(k, cl.clone()); }
+        self.multi = false;
+        if paused { self.timing_set(false); }
+    }
+
+    /// Whether the machine has a timing model (on or paused).
+    pub fn has_timing(&self) -> bool { self.cpus.iter().any(|c| c.timing.is_some()) || self.timing_parked.iter().any(Option::is_some) }
+
+    /// Turn a timing model on or off (paused: its state is kept).
+    fn timing_set(&mut self, on: bool) {
+        if self.timing_parked.len() < self.cpus.len() { self.timing_parked.resize_with(self.cpus.len(), || None); }
+        for (c, p) in self.cpus.iter_mut().zip(self.timing_parked.iter_mut()) {
+            if on { if p.is_some() { c.timing = p.take(); } } else if c.timing.is_some() { *p = c.timing.take(); }
+        }
+        self.soc.dirty = true;
+    }
+
+    fn timing_cores(&self) -> impl Iterator<Item = &arm_a64::timing::Core> {
+        self.cpus.iter().zip(self.timing_parked.iter().map(Some).chain(std::iter::repeat(None)))
+            .filter_map(|(c, p)| c.timing.as_deref().or(p.and_then(|p| p.as_deref())))
+    }
+
+    /// The timing model's statistics per core and in all (`enable_timing`), if there is one.
+    pub fn timing_report(&self) -> Option<String> {
+        let p = self.timing_cores().next()?.params().clone();
+        let stats: Vec<_> = self.timing_cores().map(|t| t.stats()).collect();
+        Some(arm_a64::timing::report(&stats, &p))
+    }
+
+    /// `on`, `off` (paused, kept warm), `reset` (the counts start again), `report` (returned):
+    /// from a script's `timing` command or the guest's markers (`arm_a64::timing::MARK_ON` ..).
+    pub fn timing_command(&mut self, what: &str) -> Result<Option<String>, String> {
+        if !self.has_timing() { return Err("no timing model: run with --timing or --timing-paused".into()); }
+        match what {
+            "on" => self.timing_set(true),
+            "off" => self.timing_set(false),
+            "reset" => {
+                for c in self.cpus.iter_mut() { if let Some(t) = c.timing.as_deref_mut() { t.reset_stats(); } }
+                for t in self.timing_parked.iter_mut().flatten() { t.reset_stats(); }
+            }
+            "report" => return Ok(self.timing_report()),
+            _ => return Err(format!("timing {what}: on, off, reset or report")),
+        }
+        Ok(None)
+    }
+
+    /// Core `k` executed a timing marker.
+    fn timing_marked(&mut self, k: usize, mark: u8) {
+        use arm_a64::timing::{MARK_OFF, MARK_ON, MARK_REPORT, MARK_RESET};
+        let what = match mark { MARK_ON => "on", MARK_OFF => "off", MARK_RESET => "reset", MARK_REPORT => "report", _ => return };
+        match self.timing_command(what) {
+            Ok(Some(r)) => for l in r.lines() { eprintln!("\r[timing] core {k}: {l}\r"); },
+            Ok(None) => {}
+            // without a model the markers are NOPs, as on the board
+            Err(_) => {}
+        }
     }
 
     /// Debugging: interpreter only on all cores (needed while breakpoints are set).
@@ -1202,6 +1271,8 @@ impl Machine {
             // lane of the compiled-pages map (its bits are only too high, and clear on the next
             // IC IVAU of each page), so loads do not use up the lanes
             c.take_code_pages_from(&self.cpus[k]);
+            // a timing model goes on (its caches as they were: the restored memory is not in them)
+            c.timing = self.cpus[k].timing.take();
             self.cpus[k] = c;
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;
@@ -1269,6 +1340,35 @@ mod tests {
         for (k, w) in words.iter().enumerate() { m.soc.ram[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes()); }
         m.soc.mbox.write(0x20, at as u32 | 8, &mut m.soc.ram);
         (0..vals.len()).map(|k| u32::from_le_bytes(m.soc.ram[at + 20 + 4 * k..at + 24 + 4 * k].try_into().unwrap())).collect()
+    }
+
+    /// `--timing-paused`: the JIT runs until the guest's marker turns the model on; the model
+    /// counts only what runs until the marker that turns it off (`hint #124`, `hint #125`, as
+    /// tools/sbc-timing.c has them), every time round a loop.
+    #[test]
+    fn timing_markers_time_only_the_marked_part() {
+        let mut m = Machine::new(Model::Zero2W, 64 << 20, 1);
+        m.enable_jit();
+        m.enable_timing(true);
+        const ADD: u32 = 0x9100_0400; // add x0, x0, #1
+        let mut code = vec![0xd280_0141]; // mov x1, #10
+        code.push(0xd503_2f9f); // top: hint #124 (on)
+        code.extend([ADD; 100]);
+        code.push(0xd503_2fbf); // hint #125 (off)
+        code.push(0xf100_0421); // subs x1, x1, #1
+        let back = (1 - code.len() as i32) & 0x7_ffff;
+        code.push(0x5400_0001 | (back as u32) << 5); // b.ne top
+        code.push(0x1400_0000); // b .
+        for (k, w) in code.iter().enumerate() { m.soc.ram[0x8_0000 + 4 * k..][..4].copy_from_slice(&w.to_le_bytes()); }
+        m.cpus[0].pc = 0x8_0000;
+        m.run(200_000);
+        assert_eq!(m.cpus[0].x[0], 1000);
+        let r = m.timing_report().unwrap();
+        // each time: the 100 adds and the marker that turns the model off
+        assert!(r.contains(", 1010 instructions"), "{r}");
+        assert!(m.cpus[0].timing.is_none() && m.has_timing(), "paused again");
+        assert!(m.timing_command("on").unwrap().is_none() && m.cpus[0].timing.is_some());
+        assert!(m.timing_command("sideways").is_err());
     }
 
     /// `hci_bcm` drives BT_ON (expander line 128) high as an output; after a snapshot round trip

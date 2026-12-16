@@ -96,6 +96,7 @@ impl Cpu {
     }
 
     pub fn tlb_flush(&mut self) {
+        if let Some(t) = self.timing.as_deref_mut() { t.tlb_invalidate(u64::MAX); }
         self.utlb = [[crate::cpu::UTLB_EMPTY; UT]; 3];
         self.utlb_low = 0;
         self.tlb_blocks = [(u64::MAX, 0); 2];
@@ -112,6 +113,7 @@ impl Cpu {
     /// as the architecture says): its four 4 KiB entries go.
     pub fn tlb_invalidate(&mut self, va: u64) {
         if va == u64::MAX { return self.tlb_flush(); }
+        if let Some(t) = self.timing.as_deref_mut() { t.tlb_invalidate(va); }
         // inside a block that was cached page by page: the TLBI covers all of its pages
         let (lo, hi) = self.tlb_blocks[(va >> 55 & 1) as usize];
         if va >= lo && va < hi { return self.tlb_flush(); }
@@ -266,7 +268,7 @@ impl Cpu {
     /// ID_AA64MMFR0_EL1) faults. A 4 KiB granule resolves 9 bits per level with blocks at levels
     /// 1 and 2; a 16 KiB granule 11 bits per level (a 48-bit space starts at level 0 with one
     /// bit), blocks only at level 2 (32 MiB): ARM ARM D8.2 (translation table walks).
-    fn walk(&mut self, bus: &mut dyn Bus, va: u64, regime: u8) -> Result<(u64, u8, u32, bool, u32), u32> {
+    pub(crate) fn walk(&mut self, bus: &mut dyn Bus, va: u64, regime: u8) -> Result<(u64, u8, u32, bool, u32), u32> {
         let tcr = self.sys.tcr[regime as usize];
         let (ttbr, tsz, g16) = if regime == 1 {
             let upper = va >> 63 != 0;
@@ -318,6 +320,8 @@ impl Cpu {
             // the first level may resolve fewer bits than a full table's
             let bits = (insize - shift).min(stride);
             let idx = (va >> shift) & ((1u64 << bits) - 1);
+            // the descriptors read, for a timing model's walk (`timing.rs`)
+            if (self.walk_n as usize) < self.walk_trace.len() { self.walk_trace[self.walk_n as usize] = table + idx * 8; self.walk_n += 1; }
             let desc = bus
                 .read64(table + idx * 8)
                 .map_err(|_| SEA_ON_WALK | level)?;
