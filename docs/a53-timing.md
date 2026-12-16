@@ -22,26 +22,50 @@ pairs, L1 instruction and data miss rates, L2 accesses and misses, DRAM traffic,
 mispredictions, TLB walks, exceptions, and where the stalls were (front end, memory, dependencies,
 busy units).
 
-Code: `arm-a64/src/timing.rs` (the model), its hooks in `arm-a64/src/exec.rs` (fetch, loads,
-stores), `cpu.rs` (interrupts, the JIT bypassed), `mmu.rs` (the walk's descriptor addresses,
-TLBIs); `bcm2837::Machine::enable_timing`; `cli/src/pi3.rs` (`--timing`). Tests:
-`arm-a64/tests/timing.rs` (assembled programs: issue width, latencies, a DRAM pointer chase, the
-prefetcher, virtual time) and the unit tests in `timing.rs` (the decoder's registers and units,
-LRU, DRAM bandwidth, the predictor).
+Code: `arm-a64/src/timing.rs` (the model, the markers), its hooks in `arm-a64/src/exec.rs`
+(fetch, loads, stores, the markers), `cpu.rs` (interrupts, the JIT bypassed), `mmu.rs` (the walk's
+descriptor addresses, TLBIs), the three JITs (they leave the markers to the interpreter);
+`bcm2837::Machine::enable_timing` and `timing_command`; `cli/src/pi3.rs` (`--timing`,
+`--timing-paused`), the `timing` script command (`cli/src/serial_board.rs`); `tools/sbc-timing.c`
+(the guest's side). Tests: `arm-a64/tests/timing.rs` (assembled programs: issue width, latencies,
+a DRAM pointer chase, the prefetcher, virtual time, the markers), the unit tests in `timing.rs`
+(the decoder's registers and units, LRU, DRAM bandwidth, the predictor), and
+`timing_markers_time_only_the_marked_part` in `bcm2837/src/machine.rs`.
 
 ## Measuring a program
 
-The model runs the interpreter (no JIT), about 20 million guest instructions per host second on
-an M-series Mac (the interpreter alone: ~57 million; the JIT: ~900 million): the BusyBox boot and
-two small benchmarks took 310 s with the model, 92 s interpreted, 6 s with the JIT. Boot with the JIT,
-save a snapshot, and restore it with `--timing` for the measurement:
+While the model is on, the interpreter runs every instruction (no JIT): about 2.6 times the plain
+interpreter's host time, which is itself ~15 times the JIT's. Time only what you measure:
+
+- **`--timing-paused`**: the model is there but off, and the JIT runs, until something turns it on:
+  - the script's `timing on`, `timing off`, `timing reset` (the counts start again) and
+    `timing report` (prints them);
+  - or the guest's own markers, the same four as `HINT #124` .. `#127`. A real Arm core executes
+    these as NOPs, so the same binary runs on the board. `tools/sbc-timing.c` has them as C
+    functions (also as a shared library for Python's `ctypes`) and as a command:
+
+    ```c
+    sbc_timing_reset(); sbc_timing_on();
+    run_inference();
+    sbc_timing_off(); sbc_timing_report();
+    ```
+
+  While off, the model keeps its caches and counts (warm, but it has not seen what ran meanwhile).
+- **`--timing`**: the model is on from the start.
 
 ```sh
-# boot (JIT) and save at the shell prompt
-sbc-emu run --board pi3b --model zero2w --sd my.img --script boot-and-save.txt
-# measure from there (the caches, TLBs and predictors start cold)
-sbc-emu run --board pi3b --model zero2w --sd my.img --restore zero2w.snap --timing --script bench.txt
+# boot and load with the JIT, time only the marked part (the report on stderr at each
+# sbc_timing_report() and at exit)
+sbc-emu run --board pi3b --model zero2w --sd my.img --timing-paused
 ```
+
+A snapshot works too: boot with the JIT, `save` at the prompt, and `--restore` it with
+`--timing` or `--timing-paused` for each measurement (the caches, TLBs and predictors start cold).
+
+On the Zero 2 W with the BusyBox initramfs, a 40,000-iteration shell loop between a script's
+`timing on` and `timing off` after a JIT boot: the boot to the prompt took 1.4 s of host time; the
+loop 0.82 s of modelled time (the same as restored from a snapshot taken at the prompt), 671
+million instructions, 48 s of host CPU time (18 s interpreted without the model).
 
 Compare runs that start from the same snapshot: a machine that reached the prompt another way
 (booted under the model, other background work) is in another state. On the Zero 2 W with the
@@ -78,8 +102,8 @@ latencies, which are in `classify`.
 - The VideoCore's memory traffic (display scan-out, the GPU), which shares the DRAM on the board.
 - The cores take turns in rounds of 20 µs of virtual time (`SBC_QUANTUM`), so contention for the
   L2 and DRAM is right on average over a round, not at every cycle.
-- The PMU: `perf stat` in the guest does not see the model's counters yet (the report at exit has
-  them).
+- The PMU: `perf stat` in the guest does not see the model's counters yet (`sbc_timing_report()`
+  and the report at exit have them).
 - The other boards' cores (Cortex-A55, A57, A72, A76, A78AE) are out of order or different; the
   model is the A53's. The caches and DRAM part could be reused with their parameters.
 

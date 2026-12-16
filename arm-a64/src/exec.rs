@@ -764,6 +764,8 @@ impl Cpu {
                             0b000_0010 if self.event => { self.event = false; Ok(()) } // WFE with the event register set
                             0b000_0010 | 0b000_0011 => { self.last_wfe = op2 == 0b010; Err(Trap::Wait) } // WFE, WFI
                             0b000_0100 | 0b000_0101 => { self.event = true; Ok(()) } // SEV, SEVL (other cores in WFE are woken by the machine)
+                            // the timing model's markers (`timing::MARK_ON` ..): the machine's
+                            m @ 124..=127 => { self.timing_mark = Some(m as u8); self.chain_stop = true; Ok(()) }
                             _ => Ok(()), // NOP, YIELD, PAC/BTI hints (not implemented: NOP)
                         };
                     }

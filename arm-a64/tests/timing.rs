@@ -107,3 +107,15 @@ fn virtual_time_is_the_modelled_cycles_at_the_clock() {
     assert_eq!(s.retired, 1000, "brk does not retire");
 }
 
+
+#[test]
+fn the_markers_are_noted_for_the_machine_and_otherwise_nops() {
+    for (m, want) in [("hint #124", 124u8), ("hint #125", 125), ("hint #126", 126), ("hint #127", 127)] {
+        let r = common::run(&format!("mov x0, #7\n{m}\nadd x0, x0, #1\nbrk #0"));
+        assert_eq!((r.cpu.timing_mark, r.x(0)), (Some(want), 8), "{m}");
+    }
+    // the hints around them stay NOPs
+    assert_eq!(common::run("hint #123\nbrk #0").cpu.timing_mark, None);
+    assert_eq!(arm_a64::timing::mark_of(0xd503_2f9f), Some(124));
+    assert_eq!(arm_a64::timing::mark_of(0xd503_201f), None);
+}

@@ -236,6 +236,8 @@ pub struct Cpu {
     /// the descriptor addresses of the last table walk (for the timing model's TLB misses)
     pub(crate) walk_trace: [u64; 4],
     pub(crate) walk_n: u8,
+    /// a timing marker the guest just executed (`timing::MARK_ON` ..), for the machine to take
+    pub timing_mark: Option<u8>,
 }
 
 // SAFETY: `ram` is only dereferenced by the core that owns it; see the field documentation.
@@ -278,7 +280,7 @@ impl Cpu {
             brk_to_host: false,
             firmware_calls_to_host: false,
             cur_insn: 0,
-            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, code_lane: LANE_NONE, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None, timing: None, walk_trace: [0; 4], walk_n: 0,
+            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, code_lane: LANE_NONE, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None, timing: None, walk_trace: [0; 4], walk_n: 0, timing_mark: None,
         }
     }
 
@@ -543,7 +545,7 @@ fn snapshot_fields(c: &Cpu) {
         wall_clock: _, excl_val: _, ic_bcast: _, crypto: _, jit_off: _, interp_run: _, watch: _,
         watch_hit: _, tlbi_bcast: _, profile: _,
         // the machine's (`--timing`): started cold after a restore
-        timing: _, walk_trace: _, walk_n: _,
+        timing: _, walk_trace: _, walk_n: _, timing_mark: _,
     } = c;
     let crate::sysreg::SysRegs {
         // saved

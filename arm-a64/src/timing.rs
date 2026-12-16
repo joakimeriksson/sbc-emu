@@ -31,10 +31,26 @@
 //! timers, idle skips and the cores' rounds follow the modelled time unchanged.
 use crate::Cpu;
 use emu_core::Bus;
-use std::sync::{Arc, Mutex};
+use std::cell::UnsafeCell;
+use std::sync::Arc;
 
 /// Cache line (bytes)
 pub const LINE: u64 = 64;
+
+/// Markers a guest program executes around what it measures: `HINT #124` .. `#127`, unallocated
+/// hint encodings that a real Arm core executes as NOPs (the same binary runs on the board). The
+/// interpreter notes them in `Cpu::timing_mark`; the JITs leave them to it; the machine acts on
+/// them (`bcm2837::Machine::timing_command`).
+pub const MARK_ON: u8 = 124;
+pub const MARK_OFF: u8 = 125;
+pub const MARK_RESET: u8 = 126;
+pub const MARK_REPORT: u8 = 127;
+
+/// The `HINT #imm` of a marker, if `i` is one.
+pub fn mark_of(i: u32) -> Option<u8> {
+    let imm = ((i >> 5) & 0x7f) as u8;
+    (i & 0xffff_f01f == 0xd503_201f && (MARK_ON..=MARK_REPORT).contains(&imm)).then_some(imm)
+}
 
 /// A cache's shape: `sets` (a power of two) × `ways` lines of `LINE` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,13 +220,16 @@ struct Cache {
     ready: Vec<u64>,
     flags: Vec<u8>,
     clock: u64,
+    /// bumped whenever a line goes in or out: a slot remembered with the same value still holds
+    /// its line
+    gen: u64,
 }
 
 impl Cache {
     fn new(g: Geom) -> Self {
         let n = (g.sets * g.ways) as usize;
         assert!(g.sets.is_power_of_two() && g.ways > 0);
-        Cache { sets: g.sets as usize, ways: g.ways as usize, tag: vec![0; n], lru: vec![0; n], ready: vec![0; n], flags: vec![0; n], clock: 0 }
+        Cache { sets: g.sets as usize, ways: g.ways as usize, tag: vec![0; n], lru: vec![0; n], ready: vec![0; n], flags: vec![0; n], clock: 0, gen: 0 }
     }
 
     #[inline]
@@ -230,6 +249,7 @@ impl Cache {
         let b = (line as usize & (self.sets - 1)) * self.ways;
         let i = (b..b + self.ways).find(|&i| self.tag[i] == 0).unwrap_or_else(|| (b..b + self.ways).min_by_key(|&i| self.lru[i]).unwrap());
         let dirty = (self.tag[i] != 0 && self.flags[i] & DIRTY != 0).then(|| self.tag[i] - 1);
+        self.gen += 1;
         self.tag[i] = line + 1;
         self.ready[i] = ready;
         self.flags[i] = flags;
@@ -240,6 +260,7 @@ impl Cache {
     /// Drop `line`: its flags, if it was there.
     fn remove(&mut self, line: u64) -> Option<u8> {
         let i = self.find(line)?;
+        self.gen += 1;
         self.tag[i] = 0;
         Some(self.flags[i])
     }
@@ -280,7 +301,7 @@ impl Dram {
 }
 
 /// What the cores share: their L1 caches (so a store can invalidate other cores' copies), the
-/// L2 and the DRAM. One per machine (`Cluster::new`), behind a mutex in each core's `Core`.
+/// L2 and the DRAM. One per machine (`Cluster::new`), shared by the cores' `Core`s.
 pub struct Cluster {
     p: Params,
     l1d: Vec<Cache>,
@@ -290,15 +311,32 @@ pub struct Cluster {
 }
 
 impl Cluster {
-    pub fn new(p: Params, cores: usize) -> Arc<Mutex<Cluster>> {
-        Arc::new(Mutex::new(Cluster {
+    pub fn new(p: Params, cores: usize) -> Shared {
+        Arc::new(SharedCell(UnsafeCell::new(Cluster {
             l1d: (0..cores).map(|_| Cache::new(p.l1d)).collect(),
             l1i: (0..cores).map(|_| Cache::new(p.l1i)).collect(),
             l2: Cache::new(p.l2),
             dram: Dram::new(p.dram_mb_s),
             p,
-        }))
+        })))
     }
+}
+
+/// The cluster as the cores hold it. No lock (one per instruction was a tenth of the time): a
+/// machine with a timing model steps its cores on one host thread, one at a time (the Pi 3 turns
+/// `--threads multi` off with `--timing`), and a core borrows the cluster only inside one of its
+/// own calls (`Cpu::exec_timed`, `Core::reset_stats`), never across a call into another core.
+pub type Shared = Arc<SharedCell>;
+pub struct SharedCell(UnsafeCell<Cluster>);
+// SAFETY: see `Shared`: the cores using one cluster run on one thread at a time
+unsafe impl Sync for SharedCell {}
+unsafe impl Send for SharedCell {}
+
+impl SharedCell {
+    /// SAFETY: the caller is the only one using the cluster until the borrow ends (`Shared`).
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self) -> &mut Cluster { unsafe { &mut *self.0.get() } }
+    pub fn params(&self) -> Params { unsafe { self.get() }.p.clone() }
 }
 
 // ---------------------------------------------------------------------------- branches
@@ -924,7 +962,7 @@ struct Stream {
 /// One core's model (`Cpu::timing`): its pipeline, predictor, TLBs and prefetcher; its caches are
 /// in the shared `Cluster`.
 pub struct Core {
-    cl: Arc<Mutex<Cluster>>,
+    cl: Shared,
     st: State,
 }
 
@@ -958,24 +996,35 @@ struct State {
     nacc: usize,
     /// the physical address the current instruction was fetched from
     fetch_pa: u64,
+    /// decoded instructions by address (checked against the instruction word)
+    ops: Vec<(u64, u32, Op)>,
+    /// the last data page translated, its exception level and address space: a repeat skips the
+    /// micro-TLB search
+    last_page: (u64, u8, u32),
+    /// the last data line found in this core's L1: (line, slot, the cache's `gen` then)
+    last_line: (u64, usize, u64),
     stats: Stats,
 }
 
+/// Decoded instructions kept per core (direct-mapped on the address)
+const OPS: usize = 8192;
+
 impl Core {
-    pub fn new(id: usize, cl: Arc<Mutex<Cluster>>) -> Box<Core> {
-        let p = cl.lock().unwrap().p.clone();
+    pub fn new(id: usize, cl: Shared) -> Box<Core> {
+        let p = cl.params();
         let st = State {
             id, cyc: 0, slot: 0, used: ZERO, ready: [0; NREG], acc_ready: [0; NREG], from_mem: [false; NREG],
             mac_free: 0, div_free: 0, fpds_free: 0, ldst_free: 0, fetch_ready: 0, fetch_line: u64::MAX, fetch_page: u64::MAX,
             fills: vec![0; p.fill_buffers.max(1)], pf: vec![0; p.prefetch_slots.max(1)], streams: [Stream::default(); 4], bp: Predictor::new(), tlb: Tlbs::new(&p),
-            ns_out: 0, acc: [Access::default(); 8], nacc: 0, fetch_pa: 0, stats: Stats::default(), p,
+            ns_out: 0, acc: [Access::default(); 8], nacc: 0, fetch_pa: 0, stats: Stats::default(),
+            ops: vec![(u64::MAX, 0, Op::alu(1)); OPS], last_page: (u64::MAX, 0, 0), last_line: (u64::MAX, 0, 0), p,
         };
         Box::new(Core { cl, st })
     }
 
     pub fn stats(&self) -> Stats { Stats { cycles: self.st.cyc, ..self.st.stats } }
     pub fn params(&self) -> &Params { &self.st.p }
-    pub fn cluster(&self) -> &Arc<Mutex<Cluster>> { &self.cl }
+    pub fn cluster(&self) -> &Shared { &self.cl }
 
     /// Start counting again (the caches, predictors and TLBs stay warm).
     pub fn reset_stats(&mut self) {
@@ -987,8 +1036,8 @@ impl Core {
         let back = |v: &mut u64| *v = v.saturating_sub(c);
         for r in self.st.ready.iter_mut().chain(self.st.acc_ready.iter_mut()).chain(self.st.fills.iter_mut()).chain(self.st.pf.iter_mut()) { back(r); }
         for r in [&mut self.st.mac_free, &mut self.st.div_free, &mut self.st.fpds_free, &mut self.st.ldst_free, &mut self.st.fetch_ready] { back(r); }
-        let mut g = self.cl.lock().unwrap();
-        let cl = &mut *g;
+        // SAFETY: `Shared`
+        let cl = unsafe { self.cl.get() };
         let id = self.st.id;
         for r in cl.l1d[id].ready.iter_mut().chain(cl.l1i[id].ready.iter_mut()) { back(r); }
     }
@@ -1011,18 +1060,19 @@ impl Core {
     /// cache goes either way.
     pub(crate) fn tlb_invalidate(&mut self, va: u64) {
         let t = &mut self.st.tlb;
-        if va == u64::MAX { return t.flush(); }
+        if va == u64::MAX { self.st.last_page = (u64::MAX, 0, 0); return t.flush(); }
         for e in t.micro.iter_mut().flatten().chain(t.main.iter_mut()).chain(t.blocks.iter_mut()) {
             if e.key == (va >> e.shift) + 1 { *e = TLB_EMPTY; }
         }
         t.walk.fill((u64::MAX, 0));
+        self.st.last_page = (u64::MAX, 0, 0);
     }
 }
 
 impl State {
     /// The ns of virtual time in which the cycle count moved since the last call.
     fn emit(&mut self) -> u64 {
-        let ns = self.cyc * 1000 / self.p.mhz as u64;
+        let ns = if self.p.mhz == 1000 { self.cyc } else { self.cyc * 1000 / self.p.mhz as u64 };
         let d = ns.saturating_sub(self.ns_out);
         self.ns_out = self.ns_out.max(ns);
         d
@@ -1146,12 +1196,17 @@ impl State {
     fn line(&mut self, cl: &mut Cluster, line: u64, t: u64, write: bool, now_ns: u64) -> u64 {
         self.stats.l1d_access += 1;
         let id = self.id;
-        if write {
-            for (j, c) in cl.l1d.iter_mut().enumerate() { if j != id { c.remove(line); } }
+        let c = &cl.l1d[id];
+        let found = if self.last_line.0 == line && self.last_line.2 == c.gen { Some(self.last_line.1) } else { c.find(line) };
+        // a store takes the line from the other cores, unless it is modified here already (then
+        // no other core has it)
+        if write && found.is_none_or(|s| c.flags[s] & DIRTY == 0) {
+            for (j, o) in cl.l1d.iter_mut().enumerate() { if j != id { o.remove(line); } }
         }
-        if let Some(s) = cl.l1d[id].find(line) {
+        if let Some(s) = found {
             let c = &mut cl.l1d[id];
             c.touch(s);
+            self.last_line = (line, s, c.gen);
             let (ready, flags) = (c.ready[s], c.flags[s]);
             c.flags[s] = (flags & !PREFETCHED) | if write { DIRTY } else { 0 };
             if flags & PREFETCHED != 0 { self.advance(cl, line, t, now_ns); }
@@ -1175,7 +1230,11 @@ impl State {
         if cpu.sctlr[regime as usize] & 1 == 0 { return 0; }
         let asid = if regime == 1 { cpu.asid() as u32 } else { GLOBAL };
         let k = fetch as usize;
-        if self.tlb.micro_hit(k, va, asid) { return 0; }
+        if !fetch && self.last_page == (va >> 12, regime, asid) { return 0; }
+        if self.tlb.micro_hit(k, va, asid) {
+            if !fetch { self.last_page = (va >> 12, regime, asid); }
+            return 0;
+        }
         self.stats.utlb_miss += 1;
         if self.tlb.main_hit(va, asid).is_some() {
             self.tlb.fill(k, va, asid, 12, false);
@@ -1194,6 +1253,7 @@ impl State {
             cost += self.lower(cl, d / LINE, t + cost, now_ns);
         }
         self.tlb.fill(k, va, if global { GLOBAL } else { asid }, shift, true);
+        if !fetch { self.last_page = (va >> 12, regime, asid); }
         cost
     }
 
@@ -1230,7 +1290,9 @@ impl State {
     /// Charge the instruction `insn` at `pc` that just ran (to `npc`); `el` was its exception level.
     #[allow(clippy::too_many_arguments)]
     fn retire(&mut self, cl: &mut Cluster, cpu: &mut Cpu, bus: &mut dyn Bus, pc: u64, insn: u32, npc: u64, el: u8, now_ns: u64) {
-        let op = classify(insn);
+        let slot = &mut self.ops[(pc >> 2) as usize & (OPS - 1)];
+        if slot.0 != pc || slot.1 != insn { *slot = (pc, insn, classify(insn)); }
+        let op = slot.2;
         self.stats.retired += 1;
         self.fetch(cl, cpu, bus, pc, el, now_ns);
         // the earliest cycle: with the one before if there is room, else the next
@@ -1260,12 +1322,12 @@ impl State {
         }
         // memory
         let mut result = t + op.lat as u64;
-        let accesses = self.acc;
         let n = self.nacc;
         self.nacc = 0;
         match op.kind {
             Kind::Load | Kind::Store => {
-                for a in &accesses[..n] {
+                for k in 0..n {
+                    let a = self.acc[k];
                     let start = t + self.translate(cl, cpu, bus, a.va, el, false, t, now_ns);
                     if !a.ram {
                         if a.write {
@@ -1286,7 +1348,7 @@ impl State {
             }
             Kind::Zva => {
                 // the line is written whole: no read of it
-                if let Some(a) = accesses[..n].first().filter(|a| a.ram) {
+                if let Some(a) = (n > 0).then(|| self.acc[0]).filter(|a| a.ram) {
                     let line = a.pa / LINE;
                     self.stats.l1d_access += 1;
                     let id = self.id;
@@ -1387,7 +1449,7 @@ fn prefetch_address(cpu: &Cpu, i: u32, pc: u64) -> Option<u64> {
 impl Cpu {
     /// Give this core a timing model (core `id` of `cluster`): from now on the interpreter runs
     /// it (the JIT is bypassed) and charges every instruction its modelled time.
-    pub fn enable_timing(&mut self, id: usize, cluster: Arc<Mutex<Cluster>>) {
+    pub fn enable_timing(&mut self, id: usize, cluster: Shared) {
         self.timing = Some(Core::new(id, cluster));
     }
 
@@ -1402,8 +1464,9 @@ impl Cpu {
         let ns = {
             let Core { cl, st } = &mut *core;
             if retired {
-                let mut g = cl.lock().unwrap();
-                st.retire(&mut g, self, bus, pc, self.cur_insn, self.pc, el, now_ns);
+                // SAFETY: `Shared`
+                let g = unsafe { cl.get() };
+                st.retire(g, self, bus, pc, self.cur_insn, self.pc, el, now_ns);
             } else {
                 st.nacc = 0;
                 if matches!(r, Err(emu_core::Trap::Exception(..))) { st.exception(); }

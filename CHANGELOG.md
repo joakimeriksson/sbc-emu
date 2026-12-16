@@ -17,7 +17,9 @@ in an earlier repository whose history was rewritten; it is summarised here with
   prediction, the BCM2837's L1 and shared L2 caches, a stride prefetcher, TLBs that walk the
   guest's tables, DRAM latency and bandwidth. The guest's clocks read the modelled time, so a
   benchmark in the guest measures it; a report per core at exit (IPC, misses, stalls). Not
-  calibrated against a board yet.
+  calibrated against a board yet. `--timing-paused` keeps the JIT until the script's `timing on`
+  or the guest's markers (`HINT #124`..`#127`, NOPs on the board; `tools/sbc-timing.c`) turn the
+  model on, so only the measured part runs slowly.
 - VisionFive 2 / Orange Pi RV GPU under Imagination's DDK 1.19 (`SBC_GPU_DDK=1`): its
   geometry, fragment and transfer jobs run. The emulated firmware decodes the DDK's client
   commands (RGXFWIF_CMDTA, CMD3D, CMDTRANSFER; layouts in docs/visionfive2.md) into the GPU
