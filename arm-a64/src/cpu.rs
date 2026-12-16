@@ -229,6 +229,13 @@ pub struct Cpu {
     pub aarch32: bool,
     /// the AArch32 EL0 core, created at the first return to a 32-bit program
     pub(crate) a32: Option<Box<arm_a32::Cpu>>,
+    /// a cycle-approximate timing model (`timing.rs`): when set, the interpreter runs every
+    /// instruction (no JIT) and `instret` advances by modelled virtual time, not by one per
+    /// instruction
+    pub timing: Option<Box<crate::timing::Core>>,
+    /// the descriptor addresses of the last table walk (for the timing model's TLB misses)
+    pub(crate) walk_trace: [u64; 4],
+    pub(crate) walk_n: u8,
 }
 
 // SAFETY: `ram` is only dereferenced by the core that owns it; see the field documentation.
@@ -271,7 +278,7 @@ impl Cpu {
             brk_to_host: false,
             firmware_calls_to_host: false,
             cur_insn: 0,
-            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, code_lane: LANE_NONE, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None,
+            tlb: None, ram: std::ptr::null_mut(), ram_len: 0, ram_base: 0, utlb: [[UTLB_EMPTY; UT]; 3], utlb_asid: 0, utlb_unpriv: 0, utlb_low: 0, ttbr_writes: 0, utlb_scans: 0, tlb_blocks: [(u64::MAX, 0); 2], jit: None, code_pages: None, code_lane: LANE_NONE, jit_bus: None, jit_trap: None, store_log: None, chain_until: 0, chain_stop: false, jit_disp: 0, jit_exit: 0, jit_interp: 0, jit_refill: 0, last_wfe: false, event: false, tlbi_bcast: None, jit_off: false, interp_run: false, watch: Vec::new(), watch_hit: None, crypto: false, mt: false, wall_clock: None, excl_val: 0, ic_bcast: None, aarch32: false, a32: None, timing: None, walk_trace: [0; 4], walk_n: 0,
         }
     }
 
@@ -416,13 +423,14 @@ impl Core for Cpu {
         if self.irq || self.fiq {
             if let Some(t) = self.check_interrupts() {
                 self.interp_run = false;
+                if self.timing.is_some() { self.timing_exception(); }
                 return Err(t);
             }
         }
         if self.aarch32 {
             return self.step_aarch32(bus);
         }
-        if self.jit.is_some() && !self.jit_off {
+        if self.jit.is_some() && !self.jit_off && self.timing.is_none() {
             if !self.interp_run {
                 if let Some(r) = self.jit_step(bus) {
                     return r;
@@ -534,6 +542,8 @@ fn snapshot_fields(c: &Cpu) {
         chain_stop: _, jit_disp: _, jit_exit: _, jit_interp: _, jit_refill: _, last_wfe: _, mt: _,
         wall_clock: _, excl_val: _, ic_bcast: _, crypto: _, jit_off: _, interp_run: _, watch: _,
         watch_hit: _, tlbi_bcast: _, profile: _,
+        // the machine's (`--timing`): started cold after a restore
+        timing: _, walk_trace: _, walk_n: _,
     } = c;
     let crate::sysreg::SysRegs {
         // saved

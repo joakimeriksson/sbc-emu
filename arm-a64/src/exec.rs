@@ -220,6 +220,13 @@ impl Cpu {
         }
     }
 
+    /// A slow-path access for the timing model: RAM (cached) or a device.
+    #[inline]
+    fn timing_note(&mut self, va: u64, pa: u64, size: u32, write: bool) {
+        let ram = !self.ram.is_null() && pa.wrapping_sub(self.ram_base) < self.ram_len;
+        if let Some(t) = self.timing.as_deref_mut() { t.note(crate::timing::Access { va, pa, size: size as u64, write, ram }); }
+    }
+
     /// Load `size` bytes (1..=16) little-endian.
     pub(crate) fn load(
         &mut self,
@@ -246,8 +253,12 @@ impl Cpu {
                     self.utlb_fill(1, va, tag, off & !0xfff)
                 }
             };
+            let off = self.utlb[1][ti].1.wrapping_add(va);
+            if let Some(t) = self.timing.as_deref_mut() {
+                t.note(crate::timing::Access { va, pa: self.ram_base.wrapping_add(off), size: size as u64, write: false, ram: true });
+            }
             // SAFETY: the page lies inside guest RAM (checked when the entry was filled)
-            let p = unsafe { self.ram.add(self.utlb[1][ti].1.wrapping_add(va) as usize) };
+            let p = unsafe { self.ram.add(off as usize) };
             let v = unsafe {
                 match size {
                     1 => *p as u64,
@@ -280,6 +291,7 @@ impl Cpu {
         let crosses = (va & 0xfff) + size as u64 > 0x1000;
         if !crosses && size <= 8 && va % size as u64 == 0 {
             let pa = self.pa(bus, va, acc)?;
+            self.timing_note(va, pa, size, false);
             let r = match size {
                 1 => bus.read8(pa).map(|v| v as u64),
                 2 => bus.read16(pa).map(|v| v as u64),
@@ -294,6 +306,7 @@ impl Cpu {
         for i in 0..size as u64 {
             let a = va.wrapping_add(i);
             let pa = self.pa(bus, a, acc)?;
+            self.timing_note(a, pa, 1, false);
             let b = bus
                 .read8(pa)
                 .map_err(|_| self.abort(a, false, 0x10, false))?;
@@ -333,6 +346,9 @@ impl Cpu {
             }
             // SAFETY: the page lies inside guest RAM (checked when the entry was filled)
             let off = self.utlb[2][ti].1.wrapping_add(va) as usize;
+            if let Some(t) = self.timing.as_deref_mut() {
+                t.note(crate::timing::Access { va, pa: self.ram_base.wrapping_add(off as u64), size: size as u64, write: true, ram: true });
+            }
             let p = unsafe { self.ram.add(off) };
             if let Some(log) = self.store_log.as_mut() {
                 // JIT verify mode: remember the bytes this store overwrites
@@ -376,6 +392,7 @@ impl Cpu {
         }
         if !crosses && size <= 8 && va % size as u64 == 0 {
             let pa = self.pa(bus, va, acc)?;
+            self.timing_note(va, pa, size, true);
             let r = match size {
                 1 => bus.write8(pa, v as u8),
                 2 => bus.write16(pa, v as u16),
@@ -390,6 +407,7 @@ impl Cpu {
             pas[i] = self.pa(bus, va.wrapping_add(i as u64), acc)?;
         }
         for i in 0..size as usize {
+            self.timing_note(va.wrapping_add(i as u64), pas[i], 1, true);
             bus.write8(pas[i], (v >> (8 * i)) as u8)
                 .map_err(|_| self.abort(va.wrapping_add(i as u64), true, 0x10, false))?;
         }
@@ -413,16 +431,25 @@ impl Cpu {
 
     // ------------------------------------------------------------------ dispatch
     pub(crate) fn exec_one(&mut self, bus: &mut dyn Bus) -> Result<(), Trap> {
+        if self.timing.is_some() { return self.exec_timed(bus); }
+        self.exec_plain(bus)
+    }
+
+    /// One instruction, one retired (the time model is `exec_timed`'s).
+    pub(crate) fn exec_plain(&mut self, bus: &mut dyn Bus) -> Result<(), Trap> {
         let pc = self.pc;
         if pc & 3 != 0 {
             return Err(self.sync_exception(Exc::PC_ALIGN, 0, pc, Some(pc)));
         }
         let tag = crate::cpu::utag(pc, self.el as u64);
         let insn = if let Some(ti) = self.utlb_hit(0, pc, tag) {
+            let off = self.utlb[0][ti].1 | (pc & 0xfff);
+            if let Some(t) = self.timing.as_deref_mut() { t.note_fetch(self.ram_base.wrapping_add(off)); }
             // SAFETY: the page was checked to lie inside guest RAM when the entry was filled
-            unsafe { (self.ram.add((self.utlb[0][ti].1 | (pc & 0xfff)) as usize) as *const u32).read_unaligned() }
+            unsafe { (self.ram.add(off as usize) as *const u32).read_unaligned() }
         } else {
             let pa = self.pa(bus, pc, Access::Exec)?;
+            if let Some(t) = self.timing.as_deref_mut() { t.note_fetch(pa); }
             let off = pa.wrapping_sub(self.ram_base);
             if !self.ram.is_null() && (off | 0xfff) < self.ram_len {
                 self.utlb_fill(0, pc, tag, off & !0xfff);

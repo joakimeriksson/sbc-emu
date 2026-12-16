@@ -315,7 +315,8 @@ Options: `--model 3b+|3b|3a+|zero2w` (default `3b+`; the others change the RAM s
 code, model string, `config.txt` sections, USB topology and network: the 3B gets the LAN9514's
 5-port hub with its 100 Mb/s Ethernet, the 3A+ and Zero 2 W the keyboard on the root port and no
 Ethernet; `scripts/rpi3-model-*.txt` check each), `--smp N`,
-`--threads single|multi`, `--ram-mb N`, `--seed N`, `--no-jit`, `--no-display`, `--sd-persist`,
+`--threads single|multi`, `--ram-mb N`, `--seed N`, `--no-jit`, `--timing` (the Cortex-A53 timing
+model: virtual time is modelled cycles, docs/a53-timing.md), `--no-display`, `--sd-persist`,
 `--net nat|local|none` (default `nat`; Wi-Fi gets its own isolated network), `--no-bluetooth`,
 `--trace-wifi` (the Wi-Fi chip's host interface), `--trace-sdio` (the Arasan's SDIO commands),
 `--display kms|fb` (default: `kms` when `config.txt` has

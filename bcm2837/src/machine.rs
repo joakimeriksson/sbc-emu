@@ -861,7 +861,7 @@ impl Machine {
     /// `Machine::run`: rounds of 20 µs while several cores run, one core alone without rounds).
     pub fn run(&mut self, budget: u64) -> Stop {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.multi && self.breakpoints.at.is_empty() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty()) {
+        if self.multi && self.breakpoints.at.is_empty() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty() || c.timing.is_some()) {
             return self.run_threaded(std::time::Duration::from_millis(10));
         }
         if self.cpus[0].mt {
@@ -1035,8 +1035,26 @@ impl Machine {
         f.watch = c.watch.clone();
         f.mt = c.mt;
         f.wall_clock = c.wall_clock;
+        f.timing = c.timing.take();
         let mut old = std::mem::replace(c, f);
         old.hand_jit_to(c);
+    }
+
+    /// `--timing`: a cycle-approximate Cortex-A53 model on every core (`arm_a64::timing`; one
+    /// cluster: the cores' L1 caches, their shared L2 and the DRAM), at the model's clock. The
+    /// interpreter runs every instruction and virtual time is the modelled cycles; the cores take
+    /// turns on one host thread (`multi` goes off).
+    pub fn enable_timing(&mut self) {
+        let cl = arm_a64::timing::Cluster::new(arm_a64::timing::Params::cortex_a53(self.model.arm_mhz()), self.cpus.len());
+        for (k, c) in self.cpus.iter_mut().enumerate() { c.enable_timing(k, cl.clone()); }
+        self.multi = false;
+    }
+
+    /// The timing model's statistics per core and in all (`enable_timing`), if it is on.
+    pub fn timing_report(&self) -> Option<String> {
+        let p = self.cpus.iter().find_map(|c| c.timing.as_ref())?.params().clone();
+        let stats: Vec<_> = self.cpus.iter().filter_map(|c| c.timing.as_ref().map(|t| t.stats())).collect();
+        Some(arm_a64::timing::report(&stats, &p))
     }
 
     /// Debugging: interpreter only on all cores (needed while breakpoints are set).
@@ -1202,6 +1220,8 @@ impl Machine {
             // lane of the compiled-pages map (its bits are only too high, and clear on the next
             // IC IVAU of each page), so loads do not use up the lanes
             c.take_code_pages_from(&self.cpus[k]);
+            // a timing model goes on (its caches as they were: the restored memory is not in them)
+            c.timing = self.cpus[k].timing.take();
             self.cpus[k] = c;
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;

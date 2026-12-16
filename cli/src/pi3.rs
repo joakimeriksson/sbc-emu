@@ -48,6 +48,9 @@ impl SerialBoard for Machine {
             let tags: Vec<String> = self.soc.mbox.unknown.iter().map(|t| format!("{t:#x}")).collect();
             eprintln!("[{tag}] firmware property tags answered as unknown: {}", tags.join(" "));
         }
+        if let Some(r) = self.timing_report() {
+            for l in r.lines() { eprintln!("[{tag}] timing: {l}"); }
+        }
     }
     fn save(&self) -> Result<Vec<u8>, String> { Machine::save(self) }
     fn restore(&mut self, file: &[u8]) -> Result<(), String> { Machine::restore(self, file) }
@@ -98,7 +101,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 
 fn execute(args: &[String]) -> Result<(), String> {
     // the Pi 3's flags (no value), then the valued options
-    const FLAGS: [&str; 3] = ["--no-bluetooth", "--trace-wifi", "--trace-sdio"];
+    const FLAGS: [&str; 4] = ["--no-bluetooth", "--trace-wifi", "--trace-sdio", "--timing"];
     let valued: Vec<String> = args.iter().filter(|a| !FLAGS.contains(&a.as_str())).cloned().collect();
     serial_board::validate_options(&valued, &["--sd", "--smp", "--model", "--threads", "--seed", "--screenshot", "--vnc", "--restore", "--snapshot", "--net", "--hostfwd",
                                               "--display", "--hdmi-mode", "--audio-out"])?;
@@ -138,6 +141,9 @@ fn execute(args: &[String]) -> Result<(), String> {
             .ok_or("--hdmi-mode 1920x1080|1280x720|1024x768|800x600|640x480")?,
     };
     let no_jit = args.iter().any(|a| a == "--no-jit") || std::env::var("SBC_JIT").is_ok_and(|v| v == "0");
+    // --timing: the Cortex-A53 timing model (docs/a53-timing.md): virtual time is modelled cycles
+    let timing = args.iter().any(|a| a == "--timing");
+    if timing && multi { return Err("--timing runs the cores on one host thread: not with --threads multi".into()); }
     // the card survives guest reboots (one disk shared by the successive machines)
     let persist = args.iter().any(|a| a == "--sd-persist");
     let disk = arg(args, "--sd")
@@ -148,7 +154,8 @@ fn execute(args: &[String]) -> Result<(), String> {
     let make_machine = || -> Result<Machine, String> {
         let mut m = Machine::new(model, ram, smp);
         m.multi = multi;
-        let jit = !no_jit && m.enable_jit();
+        let jit = !no_jit && !timing && m.enable_jit();
+        if timing { m.enable_timing(); }
         match seed {
             Some(s) => m.soc.rng.reseed(s),
             None if multi => m.soc.rng.reseed(bcm2711::periph::Rng200::host_seed()),
@@ -182,7 +189,7 @@ fn execute(args: &[String]) -> Result<(), String> {
                 "[pi3] {} (BCM2837): {smp} Cortex-A53 core(s) ({}, {}), {} MiB RAM ({} MiB for Linux), per-core and ARM-side interrupt controllers, \
                  generic timer at 19.2 MHz, mini UART console, mailbox, GPIO, SD card on sdhost, {}, RNG, thermal sensor, watchdog, \
                  DWC2 USB host with {}{}",
-                model.name(), crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" },
+                model.name(), if timing { format!("interpreter, Cortex-A53 timing model at {} MHz", model.arm_mhz()) } else { crate::cpu_backend(jit).to_string() }, if multi { "a host thread each" } else { "one host thread" },
                 ram >> 20, m.soc.arm_ram() >> 20,
                 match (model.wireless(), m.soc.bt.is_some()) {
                     (true, true) => "CYW43455 Wi-Fi on the Arasan SDHCI and Bluetooth on the PL011",
