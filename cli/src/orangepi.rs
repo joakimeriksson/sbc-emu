@@ -15,8 +15,15 @@ impl SerialBoard for rk3588::Machine {
     fn save(&self) -> Result<Vec<u8>, String> { rk3588::Machine::save(self) }
     fn restore(&mut self, file: &[u8]) -> Result<(), String> { rk3588::Machine::restore(self, file) }
     // --audio-out: the headphone jack (ES8388); --hdmi-audio-out: HDMI0
-    fn capture_audio(&mut self) -> bool { self.soc.audio.capture(true, false); true }
-    fn take_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s1; (i.rate, std::mem::take(&mut i.out)) }
+    // (the Microduck: its speaker, I2S1 to the RK809)
+    fn capture_audio(&mut self) -> bool {
+        match self.soc.duck_audio.as_mut() { Some(a) => a.capture(), None => self.soc.audio.capture(true, false) }
+        true
+    }
+    fn take_audio(&mut self) -> (u32, Vec<i16>) {
+        let i = match self.soc.duck_audio.as_mut() { Some(a) => &mut a.i2s1, None => &mut self.soc.audio.i2s1 };
+        (i.rate, std::mem::take(&mut i.out))
+    }
     fn capture_hdmi_audio(&mut self) -> bool { self.soc.audio.capture(false, true); true }
     fn take_hdmi_audio(&mut self) -> (u32, Vec<i16>) { let i = &mut self.soc.audio.i2s5; (i.rate, std::mem::take(&mut i.out)) }
     // the MCB's buses by name (can_left_leg) or SPI device (spi0.1)
@@ -62,6 +69,12 @@ impl SerialBoard for rk3588::Machine {
         let pcs: Vec<String> = m.cpus.iter().zip(&m.state).map(|(c, s)| format!("{:#x}{}", c.pc, if *s == rk3588::CoreState::Off { "(off)" } else { "" })).collect();
         eprintln!("[{tag}] pc={} insns={} virtual={:.3}s irqs={} acknowledgements={} exceptions={}",pcs.join(","),m.instret(),m.now() as f64/1e9,m.irqs,m.soc.gic.acknowledges,m.exceptions);
         if !m.soc.unknown.is_empty(){eprintln!("[{tag}] unmapped MMIO: {:x?}",m.soc.unknown);}
+        if let Some(bus) = m.soc.bus.as_ref() { eprintln!("[{tag}] {}", bus.report()); }
+        if let Some(remote) = m.soc.remote.as_ref() { eprintln!("[{tag}] {}", remote.report()); }
+        if let Some(bt) = m.soc.bt.as_ref() { eprintln!("[{tag}] {}", bt.report()); }
+        if let Some(w) = m.soc.wifi_chip_ref() { eprintln!("[{tag}] {}", w.report()); }
+        if let Some(u) = m.soc.usb_otg.as_ref() { eprintln!("[{tag}] {}", u.report()); }
+        if let Some(f) = m.soc.world_feeds.as_ref() { if let Ok(mic) = f.mic.lock() { eprintln!("[{tag}] {}", mic.report()); } }
         let mut sys: Vec<u32> = m.cpus.iter().flat_map(|c| c.sys.unknown.iter().copied()).collect();
         sys.sort_unstable(); sys.dedup();
         if !sys.is_empty(){eprintln!("[{tag}] unmodelled system registers: {:x?}",sys);}
@@ -84,7 +97,7 @@ impl Screen for rk3588::Machine {
     fn shown_size(&self) -> Option<(u32, u32)> { self.soc.shown_size() }
     fn display_size(&self) -> (u32, u32) { self.soc.shown_size().unwrap_or((1280, 720)) }
     fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> { self.soc.render(out) }
-    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5", rk3588::BoardModel::AsimovMcb => "sbc-emu: Asimov 1 MCB" } }
+    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5", rk3588::BoardModel::AsimovMcb => "sbc-emu: Asimov 1 MCB", rk3588::BoardModel::RadxaZero3 => "sbc-emu: Radxa Zero 3W", rk3588::BoardModel::Microduck => "sbc-emu: Microduck" } }
     fn key(&mut self, usage: u8, down: bool) { self.soc.usb.kbd.key(usage, down); self.soc.dirty = true; }
     fn type_byte(&mut self, b: u8) { self.soc.usb.kbd.type_byte(b); self.soc.dirty = true; }
     fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { self.soc.usb.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
@@ -157,6 +170,171 @@ fn execute(args:&[String])->Result<(),String> {
         std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
     }
     eprintln!("[orangepi5] experimental RK3588S: {} core(s) ({} Cortex-A55, {} Cortex-A76), GICv3, UART2, microSD, Ethernet, USB (keyboard, tablet{}), HDMI ({}), audio (headphones, HDMI); emulated firmware, reduced DT",smp,smp.min(4),smp.saturating_sub(4),if arg(args,"--usb-drive").is_some() {", stick"} else {""},hdmi.map_or("off".to_string(),|m|format!("{}x{} framebuffer",m.width,m.height)));
+    serial_board::run(config, make_machine)
+}
+
+/// The Radxa Zero 3W (RK3566): Pollen Robotics' Microduck computer. Armbian from the microSD card
+/// (`--sd`: the firmware's kernel, initramfs and armbianEnv.txt, a generated DT), or `--kernel`.
+/// `--dynamixel HOST:PORT` wires UART2 (`/dev/ttyS2`, the robot's servo bus) to a TCP server as
+/// raw bytes (duck-sim's `--tcp`, or socat to a real bus); `--dynamixel clocked:HOST:PORT` to
+/// duck-sim's clocked link (`--sbc`), where the world runs on this machine's clock. Either way the
+/// console is then UART3 (`ttyS3`). `--uart4 HOST:PORT`: UART4 (`ttyS4`) to a TCP server as raw
+/// bytes, a second line out of the board (duck-sim's remote control).
+pub(crate) fn run_zero3(args:&[String])->ExitCode {
+    match execute_rk3566(args,rk3588::BoardModel::RadxaZero3) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[radxa-zero3] {e}");ExitCode::FAILURE}}
+}
+/// Pollen Robotics' Microduck as it ships: Seeed's RK3566 board with the V1.0 face board, booting
+/// Pollen's own `microduck_yocto` image (`--emmc`, the `.wic` of a `microduck-face-board-v1`
+/// release) from RAUC slot A (`--slot b` for B), as its U-Boot does. The servo bus is UART3
+/// (`/dev/ttyS2` by the image's alias swap), the console UART2 (`ttyS3`); `--dynamixel` and
+/// `--uart4` as on the Zero 3W.
+pub(crate) fn run_microduck(args:&[String])->ExitCode {
+    match execute_rk3566(args,rk3588::BoardModel::Microduck) {Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("[microduck] {e}");ExitCode::FAILURE}}
+}
+fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
+    let duck=board==rk3588::BoardModel::Microduck;
+    let tag=board.id();
+    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--sd", "--emmc", "--slot", "--smp", "--dynamixel", "--uart4", "--usb-device", "--usb-device-fwd", "--audio-out", "--wifi", "--wifi-fwd", "--wifi-nat", "--identity", "--camera-feed", "--restore", "--snapshot"])?;
+    // the Microduck's USB-C port: --usb-device on plugs in a PC (it enumerates the gadget, takes an
+    // address from the board's DHCP server and drives its NCM link); each --usb-device-fwd
+    // tcp:|udp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT carries a host port to 192.168.42.1
+    let mut usb_tcp=Vec::new(); let mut usb_udp=Vec::new();
+    for (i,_) in args.iter().enumerate().filter(|(_,a)|*a=="--usb-device-fwd") {
+        let spec=args.get(i+1).map_or("",String::as_str);
+        let bad=||format!("--usb-device-fwd {spec}: expected tcp:|udp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT");
+        if let Some(rest)=spec.strip_prefix("udp:") {
+            let (host,guest)=crate::parse_hostfwd(&format!("tcp:{rest}")).ok_or_else(bad)?;
+            usb_udp.push((std::net::UdpSocket::bind(host).map_err(|e|format!("--usb-device-fwd {host}: {e}"))?,guest));
+        } else {
+            let (host,guest)=crate::parse_hostfwd(spec).ok_or_else(bad)?;
+            usb_tcp.push((std::net::TcpListener::bind(host).map_err(|e|format!("--usb-device-fwd {host}: {e}"))?,guest));
+        }
+        eprintln!("[{tag}] forwarding {spec} -> 192.168.42.1 over the USB-C link");
+    }
+    let usb_device=match arg(args,"--usb-device") {
+        None=>!usb_tcp.is_empty()||!usb_udp.is_empty(),
+        Some("on")=>true,
+        Some("off") if usb_tcp.is_empty()&&usb_udp.is_empty()=>false,
+        Some("off")=>return Err("--usb-device-fwd needs --usb-device on".into()),
+        Some(_)=>return Err("--usb-device expects on or off".into()),
+    };
+    if usb_device && !duck {return Err("--usb-device: only the microduck board has the USB-C gadget port".into());}
+    let usb_log=std::env::var("SBC_USB_LOG").is_ok_and(|v|v=="1");
+    // the Microduck's Wi-Fi: --wifi ssid=NAME[,psk=PASS][,chan=N] puts an access point in range
+    // (DHCP and DNS behind it, 192.168.4.0/24: the duck gets .15); each --wifi-fwd tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT
+    // carries a host port to the duck over it, through a NAT to the host's network
+    let wifi=arg(args,"--wifi").map(str::to_owned);
+    let mut wifi_tcp=Vec::new();
+    for (i,_) in args.iter().enumerate().filter(|(_,a)|*a=="--wifi-fwd") {
+        let spec=args.get(i+1).map_or("",String::as_str);
+        let (host,guest)=crate::parse_hostfwd(spec).ok_or_else(||format!("--wifi-fwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))?;
+        wifi_tcp.push((std::net::TcpListener::bind(host).map_err(|e|format!("--wifi-fwd {host}: {e}"))?,guest));
+        eprintln!("[{tag}] forwarding {spec} -> the duck over Wi-Fi");
+    }
+    if (wifi.is_some()||!wifi_tcp.is_empty()) && !duck {return Err("--wifi: only the microduck board has the WQ9201S".into());}
+    if !wifi_tcp.is_empty() && wifi.is_none() {return Err("--wifi-fwd needs --wifi ssid=...".into());}
+    // --wifi-nat on: the duck reaches the host's network (and the internet) over Wi-Fi; off by
+    // default, so the forwards come in and nothing goes out
+    let wifi_nat=match arg(args,"--wifi-nat") {None|Some("off")=>false,Some("on")=>true,Some(_)=>return Err("--wifi-nat expects on or off".into())};
+    if wifi_nat && wifi.is_none() {return Err("--wifi-nat needs --wifi ssid=...".into());}
+    // --identity FILE: the duck's factory identity (OTP chip id, ID EEPROM label and setup code),
+    // made at random into FILE the first time
+    #[cfg(not(target_arch = "wasm32"))]
+    let identity=match arg(args,"--identity") {
+        Some(path) if duck => {
+            let (id,made)=rk3588::duck_board::Identity::load_or_create(path).map_err(|e|format!("--identity {e}"))?;
+            eprintln!("[identity] {} (serial {}){}: setup code {}", id.first_name(), id.serial(), if made {format!(", new, kept in {path}")} else {String::new()}, id.setup_code());
+            Some(id)
+        }
+        Some(_) => return Err("--identity is the Microduck's".into()),
+        None => None,
+    };
+    // --camera-feed tcp:HOST:PORT: what the duck's camera sees, its ToF measures and the NFC tag
+    // held to it (duck-sim's world)
+    #[cfg(not(target_arch = "wasm32"))]
+    let camera_feed=match arg(args,"--camera-feed") {
+        Some(spec) if duck => Some(rk3588::camera_feed::connect(spec)?),
+        Some(_) => return Err("--camera-feed is the Microduck's".into()),
+        None => None,
+    };
+    let slot=arg(args,"--slot").map_or(Ok('A'),|s|match s {"a"|"A"=>Ok('A'),"b"|"B"=>Ok('B'),_=>Err("--slot takes a or b".to_string())})?;
+    let image=arg(args,"--emmc").or_else(||arg(args,"--sd"));
+    let multi=threads(args)?;
+    let smp=arg(args,"--smp").map_or(Ok(rk3588::rk3566::MAX_CPUS),|s|s.parse::<usize>().ok().filter(|n|(1..=rk3588::rk3566::MAX_CPUS).contains(n)).ok_or(format!("--smp takes 1..{}",rk3588::rk3566::MAX_CPUS)))?;
+    let restore=arg(args,"--restore").is_some();
+    let kernel=arg(args,"--kernel").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
+    if kernel.is_none() && image.is_none() && !restore { return Err(if duck {"provide --emmc IMAGE (a microduck-face-board-v1 .wic from microduck_yocto) or --kernel Image".into()} else {"provide --sd IMAGE (Armbian for the Radxa Zero 3) or --kernel Image".into()}); }
+    if kernel.is_none() && arg(args,"--initrd").is_some() { return Err("--initrd requires --kernel".into()); }
+    let initrd=arg(args,"--initrd").map(std::fs::read).transpose().map_err(|e|e.to_string())?;
+    let bus=arg(args,"--dynamixel").map(str::to_owned);
+    let uart4=arg(args,"--uart4").map(str::to_owned);
+    let ram=serial_board::ram_bytes(args, 1024)?;
+    let mut config=RunConfig::from_args(tag, args)?;
+    // the world on the clocked bus follows this machine's clock: at the wall clock's pace while
+    // the guest idles, never in fast-forward to make up a slow boot
+    config.no_catch_up|=bus.as_deref().is_some_and(|a|a.starts_with("clocked:"));
+    let persist=args.iter().any(|a|a=="--sd-persist");
+    let disk=image.map(|p|SharedDisk::open(p,persist).map_err(|e|format!("{p}: {e}"))).transpose()?;
+    let restored=std::cell::Cell::new(false);
+    let make_machine=||->Result<rk3588::Machine,String>{
+        let mut m=rk3588::Machine::with_cpus(ram,smp)?;
+        m.set_board(board)?;
+        m.multi=multi;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(addr)=bus.as_deref() {
+            let port:Box<dyn rk3588::rk3566::Port>=match addr.strip_prefix("clocked:") {
+                Some(a)=>Box::new(rk3588::rk3566::ClockedPort::connect(a)?),
+                None=>Box::new(rk3588::rk3566::TcpPort::connect(addr)?),
+            };
+            m.attach_uart2(port);   // UART3 on the Microduck's own board (set_board)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(addr)=uart4.as_deref() { m.attach_uart4(Box::new(rk3588::rk3566::TcpPort::connect_as(addr,"UART4")?)); }
+        #[cfg(not(target_arch = "wasm32"))]
+        if usb_device {
+            let tcp=usb_tcp.iter().map(|(l,p)|Ok((l.try_clone().map_err(|e|e.to_string())?,*p))).collect::<Result<Vec<_>,String>>()?;
+            let udp=usb_udp.iter().map(|(u,p)|Ok((u.try_clone().map_err(|e|e.to_string())?,*p))).collect::<Result<Vec<_>,String>>()?;
+            m.attach_usb_pc(tcp,udp,usb_log)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(spec)=wifi.as_deref() {
+            let tcp=wifi_tcp.iter().map(|(l,p)|Ok((l.try_clone().map_err(|e|e.to_string())?,*p))).collect::<Result<Vec<_>,String>>()?;
+            m.attach_wifi(spec,tcp,wifi_nat,std::env::var("SBC_WIFI_LOG").is_ok()).map_err(|e|format!("--wifi {spec}: {e}"))?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id)=identity.clone() { m.set_identity(id); }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(feeds)=camera_feed.clone() { m.set_world_feeds(feeds); }
+        m.soc.mmc.card.disk=disk.clone().map(|d|Box::new(d) as Box<dyn emu_core::disk::Disk>);
+        let console=if duck || bus.is_some() {rk3588::boot::DEFAULT_CMDLINE_RK3566_BUS} else {rk3588::boot::DEFAULT_CMDLINE_RK3566};
+        if restore && !restored.replace(true) {
+            // nothing: the snapshot has it all
+        } else if let Some(kernel)=kernel.as_ref() {
+            rk3588::boot::boot_linux(&mut m,kernel,initrd.as_deref(),arg(args,"--append").unwrap_or(console))?;
+        } else if image.is_none() {
+            return Err("the guest rebooted: give --kernel or --sd/--emmc with --restore to boot it again".into());
+        } else {
+            let d=m.soc.mmc.card.disk.as_mut().ok_or("no disk image")?.as_mut();
+            let card=if duck {rk3588::boot::read_rauc_slot(d,slot)?} else {rk3588::boot::read_card_for(d,board,bus.is_some())?};
+            for note in &card.notes {eprintln!("[{tag} firmware] {note}");}
+            let bootargs=image_cmdline(&card.cmdline,arg(args,"--append"));
+            rk3588::boot::boot_linux(&mut m,&card.kernel,card.initrd.as_deref(),&bootargs)?;
+        }
+        if !args.iter().any(|a|a=="--no-jit") {m.enable_jit();}
+        Ok(m)
+    };
+    if let Some(path)=arg(args,"--dump-dtb") {
+        if restore {return Err("--dump-dtb: a restored machine is not booted from a device tree".into());}
+        std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
+    }
+    let busname=|a:&str|if a.starts_with("clocked:") {a.to_string()} else {format!("tcp:{a}")};
+    if duck {
+        eprintln!("[microduck] experimental Microduck (Seeed RK3566 board, face board V1.0): {smp} Cortex-A55, GICv3, UART2 (console), UART3 = servo bus{}, the eMMC image on the SD host; {} MiB; emulated firmware, reduced DT",
+            bus.as_deref().map_or(" (nothing attached)".to_string(),|a|format!(" <-> {}",busname(a))),ram>>20);
+    } else {
+        eprintln!("[radxa-zero3] experimental Radxa Zero 3W (RK3566): {smp} Cortex-A55, GICv3, {}, microSD; {} MiB; emulated firmware, reduced DT",
+            bus.as_deref().map_or("UART2 (console)".to_string(),|a|format!("UART2 = servo bus <-> {}, UART3 (console)",busname(a))),ram>>20);
+    }
     serial_board::run(config, make_machine)
 }
 

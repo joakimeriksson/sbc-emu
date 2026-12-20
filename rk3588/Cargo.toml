@@ -9,3 +9,5 @@ emu-core = { path = "../emu-core" }
 arm-a64 = { path = "../arm-a64" }
 sbc-net = { path = "../sbc-net" }
 peripherals = { path = "../peripherals" }
+# the DesignWare MSHC host (`dwmmc`), for the RK3566's SDIO slot (SDMMC1)
+rockchip-rk3288 = { path = "../rockchip-rk3288" }

@@ -9,8 +9,9 @@ use emu_core::snap::{self, Snap, SnapError, R, W};
 
 /// Of the layout: raise it when what is saved changes (4: the I/O controller, GPIO banks and
 /// SPI controllers; 5: when each CAN frame was sent; 6: I2C7; 7: the cores' SCMI clocks; 8: what
-/// each core last read from the counter, and its floor).
-const VERSION: u32 = 8;
+/// each core last read from the counter, and its floor; 9: the LSM6DSV's FIFO, SFLP and register
+/// banks).
+const VERSION: u32 = 9;
 
 emu_core::snap_enum!(CoreState { Off, Run, Wfi, Wfe });
 
@@ -18,9 +19,11 @@ impl Default for CoreState {
     fn default() -> Self { CoreState::Off }
 }
 
+// The chip and UART2's bus wiring are the board's options, not state. The RK3566's UART2 (the
+// Microduck's servo bus) is not in snapshots yet.
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::save_ram(w, ram);
         uart.save(w);
         mmc.save(w);
@@ -48,7 +51,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::load_ram(r, ram)?;
         uart.load(r)?;
         mmc.load(r)?;

@@ -56,6 +56,11 @@ pub struct I2sTdm {
     clkdiv: u32,
     tx: VecDeque<u32>,
     rx_level: usize,
+    /// The receive FIFO's words, when they hold sound (`mic`); `rx_level` counts the FIFO and is
+    /// what snapshots keep, so a restored FIFO reads zeros until new frames arrive.
+    rx: VecDeque<u32>,
+    /// Where received frames come from; None records silence.
+    pub mic: Option<crate::mic::Mic>,
     /// Virtual time (ns) up to which transmit and receive frames are accounted for.
     tx_to: u64,
     rx_to: u64,
@@ -85,6 +90,8 @@ impl Default for I2sTdm {
             clkdiv: 0x0707,
             tx: VecDeque::new(),
             rx_level: 0,
+            rx: VecDeque::new(),
+            mic: None,
             tx_to: 0,
             rx_to: 0,
             rate: 0,
@@ -111,7 +118,7 @@ impl I2sTdm {
             CLR => 0, // clears complete at once
             RXDR => {
                 self.rx_level = self.rx_level.saturating_sub(1);
-                0
+                self.rx.pop_front().unwrap_or(0)
             }
             RXFIFOLR => self.rx_level.min(FIFO_WORDS) as u32,
             TDM_TXCR => self.tdm_txcr,
@@ -144,6 +151,7 @@ impl I2sTdm {
                 }
                 if value & 2 != 0 {
                     self.rx_level = 0;
+                    self.rx.clear();
                 }
             }
             TXDR => self.push(value),
@@ -246,7 +254,21 @@ impl I2sTdm {
             let due = now.saturating_sub(self.rx_to) / period;
             self.rx_to += due * period;
             // (no more frames than fill it)
-            self.rx_level = (self.rx_level + words * due.min(FIFO_WORDS as u64) as usize).min(FIFO_WORDS);
+            let n = due.min(FIFO_WORDS as u64) as usize;
+            self.rx_level = (self.rx_level + words * n).min(FIFO_WORDS);
+            if let Some(mic) = self.mic.as_ref().filter(|_| n > 0) {
+                let (channels, bits) = (2 * (((self.rxcr >> 15) & 3) as usize + 1), (self.rxcr & 0x1f) + 1);
+                let packed = channels / 2 == words;
+                for s in crate::mic::samples(Some(mic), self.rate, n) {
+                    if packed {
+                        self.rx.extend(std::iter::repeat_n(u32::from(s as u16) | u32::from(s as u16) << 16, words));
+                    } else {
+                        self.rx.extend(std::iter::repeat_n(crate::mic::word(s, bits), words));
+                    }
+                }
+                // past a full FIFO the newest frames are lost, as on the hardware
+                self.rx.truncate(FIFO_WORDS);
+            }
         }
     }
 
@@ -300,7 +322,7 @@ impl I2sTdm {
     }
 }
 
-emu_core::snap_struct!(I2sTdm { txcr, rxcr, ckr, dmacr, intcr, xfer, tdm_txcr, tdm_rxcr, clkdiv, tx, rx_level, tx_to, rx_to, rate, gain, frames, underruns } skip { capture, out });
+emu_core::snap_struct!(I2sTdm { txcr, rxcr, ckr, dmacr, intcr, xfer, tdm_txcr, tdm_rxcr, clkdiv, tx, rx_level, tx_to, rx_to, rate, gain, frames, underruns } skip { capture, out, rx, mic });
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,5 @@
-//! The PC at the other end of the Orin's USB-C device-mode cable: a USB host that enumerates the
+//! The PC at the other end of a board's USB-C device-mode cable (the Orin's XUDC, the RK3566's
+//! DWC3): a USB host that enumerates the
 //! board's gadget the way a Linux PC does and drives the functions a PC would use.
 //!
 //! - **Enumeration:** device descriptor, address, configuration descriptor, configuration.
@@ -23,7 +24,8 @@
 //! layouts both follow.
 use std::collections::{BTreeMap, VecDeque};
 
-/// The board's address on the device-mode link (`net_ip` in NVIDIA's script).
+/// The Jetson's address on the device-mode link (`net_ip` in NVIDIA's script); other boards
+/// give theirs to `Pc::for_board`.
 pub const BOARD_IP: [u8; 4] = [192, 168, 55, 1];
 /// Messages queued for one OUT endpoint before the PC drops new ones (a stalled function).
 const OUT_LIMIT: usize = 512;
@@ -133,6 +135,12 @@ fn word(b: &[u8], at: usize) -> u16 {
 
 impl Pc {
     pub fn new(log: bool) -> Self {
+        Self::for_board(BOARD_IP, log)
+    }
+
+    /// The PC for a board whose gadget network has the board at `board_ip` (the Microduck's
+    /// USB-C link: 192.168.42.1); the forwards go there.
+    pub fn for_board(board_ip: [u8; 4], log: bool) -> Self {
         Pc {
             steps: VecDeque::new(),
             current: None,
@@ -144,7 +152,7 @@ impl Pc {
             reset_at: None,
             out: BTreeMap::new(),
             ntb_sequence: 0,
-            net: sbc_net::client::Client::new(BOARD_IP, log),
+            net: sbc_net::client::Client::new(board_ip, log),
             net_up: false,
             serial_rx: Vec::new(),
             serial_open: false,
@@ -490,10 +498,8 @@ pub fn ntb_frames(block: &[u8]) -> Vec<Vec<u8>> {
     frames
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
+/// Configurations real gadgets describe, for the device controllers' tests.
+pub mod fixtures {
     /// The configuration NVIDIA's script makes (RNDIS, ACM, mass storage, NCM), as the Linux
     /// gadget's composite driver describes it at high speed.
     pub fn l4t_config() -> Vec<u8> {
@@ -535,6 +541,13 @@ pub(crate) mod tests {
         c[2..4].copy_from_slice(&total.to_le_bytes());
         c
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::fixtures::l4t_config;
+
 
     #[test]
     fn finds_ncm_and_acm_in_nvidias_configuration() {

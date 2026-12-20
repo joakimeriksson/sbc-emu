@@ -1,8 +1,13 @@
-//! Rockchip RK808 PMIC on I²C (`rockchip,rk808`, Linux `rk8xx-i2c`, `rk808-regulator`,
+//! Rockchip RK808 and RK809 PMICs on I²C (`rockchip,rk808`, Linux `rk8xx-i2c`, `rk808-regulator`,
 //! `rtc-rk808`, `clk-rk808`): a 256-byte register file that reads back what Linux writes
 //! (regulator enables and voltage selectors, interrupt masks, clock output), with
 //! U-Boot-like regulator settings at power-on, a running real-time clock and the
 //! power-off bit of the device control register (`rockchip,system-power-controller`).
+//!
+//! The RK809 (`rockchip,rk809`, the RK817 family: the Microduck's PMIC and audio codec) is
+//! the same model over the RK817 register map ([`Rk808::rk809`]): its chip ID, RTC control and
+//! status, interrupt status and power-off bit where that family has them. Its codec registers
+//! (`rk817-codec`, 0x12-0x4f) read back what Linux writes; what it plays is the I2S side's.
 //!
 //! The RTC counts in the RK808's own calendar, which gives November 31 days; Linux
 //! converts to and from the Gregorian calendar with 2016-01-01 as the common day
@@ -13,15 +18,32 @@ use crate::i2c::I2cDevice;
 /// I²C address on the Tinker Board (`pmic@1b`).
 pub const ADDRESS: u8 = 0x1b;
 
+/// The RK809's (`pmic@20` on the Microduck's I2C0).
+pub const RK809_ADDRESS: u8 = 0x20;
+
 const SECONDS: usize = 0x00;
 const WEEKS: usize = 0x06;
-const RTC_CTRL: usize = 0x10;
-const RTC_STATUS: usize = 0x11;
 const DCDC_EN: usize = 0x23;
 const LDO_EN: usize = 0x24;
-const DEVCTRL: usize = 0x4b;
-const INT_STS1: usize = 0x4c;
-const INT_STS2: usize = 0x4e;
+
+/// Where a variant keeps the registers the model gives meaning to.
+#[derive(Clone, Copy)]
+struct Layout {
+    rtc_ctrl: usize,
+    rtc_status: usize,
+    /// the register with the power-off bits, and those bits
+    devctrl: usize,
+    dev_off: u8,
+    /// write-1-to-clear interrupt status registers
+    int_sts: &'static [usize],
+    /// November's days in the RTC's calendar: 31 on the RK808 (its bug, which Linux converts
+    /// for), 30 on the RK817 family (which Linux reads as it is)
+    november: i64,
+}
+
+const RK808: Layout = Layout { rtc_ctrl: 0x10, rtc_status: 0x11, devctrl: 0x4b, dev_off: DEV_OFF | DEV_OFF_RST, int_sts: &[0x4c, 0x4e], november: 31 };
+/// RK817_RTC_CTRL_REG, RK817_RTC_STATUS_REG, RK817_SYS_CFG(3), RK817_INT_STS_REG0..2
+const RK817: Layout = Layout { rtc_ctrl: 0x0d, rtc_status: 0x0e, devctrl: 0xf4, dev_off: DEV_OFF, int_sts: &[0xf8, 0xfa, 0xfc], november: 30 };
 // RTC_CTRL
 const STOP_RTC: u8 = 1 << 0;
 const GET_TIME: u8 = 1 << 6;
@@ -31,6 +53,7 @@ const DEV_OFF_RST: u8 = 1 << 3;
 
 pub struct Rk808 {
     regs: [u8; 256],
+    layout: Layout,
     /// Register pointer (the first byte of a write transaction selects it).
     pointer: u8,
     /// The next written byte is the register address.
@@ -73,6 +96,7 @@ impl Rk808 {
         regs[0x4f] = 0xff;
         let mut pmic = Rk808 {
             regs,
+            layout: RK808,
             pointer: 0,
             expect_pointer: false,
             rtc_seconds: rockchip_seconds_for_unix(unix_seconds),
@@ -84,9 +108,30 @@ impl Rk808 {
         pmic
     }
 
+    /// An RK809 whose RTC shows `unix_seconds` (UTC) at virtual time 0: chip ID 0x8092 (the
+    /// RK809, version 2), interrupts masked, every regulator as the bootloader left it on.
+    pub fn rk809(unix_seconds: i64) -> Self {
+        let mut pmic = Rk808::new(unix_seconds);
+        pmic.layout = RK817;
+        pmic.rtc_seconds = unix_seconds - 946_684_800; // the Gregorian calendar, from 2000
+        pmic.regs = [0u8; 256];
+        pmic.regs[0xed] = 0x80; // RK817_ID_MSB / LSB
+        pmic.regs[0xee] = 0x92;
+        pmic.regs[0xb1] = 0xff; // RK817_POWER_EN_REG(0..3): every DCDC and LDO on
+        pmic.regs[0xb2] = 0xff;
+        pmic.regs[0xb3] = 0xff;
+        pmic.regs[0xb4] = 0xff;
+        pmic.regs[0xf5] = 0x80; // ON_SOURCE: the power key
+        pmic.regs[0xf9] = 0xff; // INT_STS_MSK_REG0..2
+        pmic.regs[0xfb] = 0xff;
+        pmic.regs[0xfd] = 0xff;
+        pmic.latch_time();
+        pmic
+    }
+
     /// The RTC's current value (RK808 calendar seconds since 2000).
     fn rtc_now(&self) -> i64 {
-        if self.regs[RTC_CTRL] & STOP_RTC != 0 {
+        if self.regs[self.layout.rtc_ctrl] & STOP_RTC != 0 {
             return self.rtc_seconds;
         }
         self.rtc_seconds + (self.now_ns.saturating_sub(self.rtc_epoch_ns) / 1_000_000_000) as i64
@@ -94,14 +139,15 @@ impl Rk808 {
 
     /// Copy the running time into the shadow registers Linux reads.
     fn latch_time(&mut self) {
-        let fields = rockchip_fields(self.rtc_now());
+        let fields = rockchip_fields(self.rtc_now(), self.layout.november);
         self.regs[SECONDS..=WEEKS].copy_from_slice(&fields.map(bcd));
     }
 
     fn write_reg(&mut self, reg: usize, value: u8) {
         let old = self.regs[reg];
+        let l = self.layout;
         match reg {
-            RTC_CTRL => {
+            r if r == l.rtc_ctrl => {
                 if value & STOP_RTC != 0 && old & STOP_RTC == 0 {
                     // Stopped: freeze the counter.
                     self.rtc_seconds = self.rtc_now();
@@ -109,7 +155,7 @@ impl Rk808 {
                 } else if value & STOP_RTC == 0 && old & STOP_RTC != 0 {
                     // Started again: the time registers hold the value set while stopped.
                     let fields = core::array::from_fn(|i| unbcd(self.regs[SECONDS + i]));
-                    self.rtc_seconds = rockchip_seconds(fields);
+                    self.rtc_seconds = rockchip_seconds(fields, self.layout.november);
                     self.rtc_epoch_ns = self.now_ns;
                     self.regs[reg] = value;
                 } else {
@@ -119,10 +165,10 @@ impl Rk808 {
                     self.latch_time();
                 }
             }
-            RTC_STATUS | INT_STS1 | INT_STS2 => self.regs[reg] &= !value,
-            DEVCTRL => {
+            r if r == l.rtc_status || l.int_sts.contains(&r) => self.regs[reg] &= !value,
+            r if r == l.devctrl => {
                 self.regs[reg] = value;
-                if value & (DEV_OFF | DEV_OFF_RST) != 0 {
+                if value & l.dev_off != 0 {
                     self.power_off = true;
                 }
             }
@@ -229,8 +275,8 @@ pub(crate) fn date_of(seconds: i64, november: i64) -> (i64, i64, i64, i64) {
 
 /// Shadow register values (seconds, minutes, hours, day, month, year - 2000, weekday) of
 /// an RK808 calendar time.
-fn rockchip_fields(seconds: i64) -> [u8; 7] {
-    let (year, month, day, hms) = date_of(seconds, 31);
+fn rockchip_fields(seconds: i64, november: i64) -> [u8; 7] {
+    let (year, month, day, hms) = date_of(seconds, november);
     let weekday = (seconds.div_euclid(86400) + 6).rem_euclid(7); // 2000-01-01 was a Saturday
     [
         (hms % 60) as u8,
@@ -243,9 +289,9 @@ fn rockchip_fields(seconds: i64) -> [u8; 7] {
     ]
 }
 
-fn rockchip_seconds(fields: [u8; 7]) -> i64 {
+fn rockchip_seconds(fields: [u8; 7], november: i64) -> i64 {
     let [s, min, h, day, month, year, _] = fields.map(i64::from);
-    seconds_of(2000 + year, month.clamp(1, 12), day.max(1), h * 3600 + min * 60 + s, 31)
+    seconds_of(2000 + year, month.clamp(1, 12), day.max(1), h * 3600 + min * 60 + s, november)
 }
 
 /// Linux's `nov2dec_transitions` for a date.
@@ -273,7 +319,7 @@ fn rockchip_seconds_for_unix(unix: i64) -> i64 {
 /// Seconds a restored clock may show: `date_of` goes through the years one by one.
 const LIMIT: i64 = 1 << 40;
 
-emu_core::snap_struct!(Rk808 { regs, pointer, expect_pointer, rtc_seconds, rtc_epoch_ns, now_ns, power_off } after |c| {
+emu_core::snap_struct!(Rk808 { regs, pointer, expect_pointer, rtc_seconds, rtc_epoch_ns, now_ns, power_off } skip { layout } after |c| {
     if !(-LIMIT..LIMIT).contains(&c.rtc_seconds) { return Err(emu_core::snap::SnapError("a clock tens of thousands of years off".into())); }
     Ok(())
 });
@@ -292,10 +338,10 @@ mod tests {
 
     fn read_time(pmic: &mut Rk808) -> [u8; 7] {
         pmic.start(false);
-        pmic.write(RTC_CTRL as u8);
+        pmic.write(RK808.rtc_ctrl as u8);
         pmic.write(GET_TIME);
         pmic.start(false);
-        pmic.write(RTC_CTRL as u8);
+        pmic.write(RK808.rtc_ctrl as u8);
         pmic.write(0);
         pmic.start(false);
         pmic.write(SECONDS as u8);
@@ -318,7 +364,7 @@ mod tests {
         let mut pmic = Rk808::new(0);
         pmic.clock(1_000_000_000);
         pmic.start(false);
-        pmic.write(RTC_CTRL as u8);
+        pmic.write(RK808.rtc_ctrl as u8);
         pmic.write(STOP_RTC);
         pmic.start(false);
         pmic.write(SECONDS as u8);
@@ -326,7 +372,7 @@ mod tests {
             pmic.write(value); // 2026-11-31 12:15:30 in the RK808 calendar
         }
         pmic.start(false);
-        pmic.write(RTC_CTRL as u8);
+        pmic.write(RK808.rtc_ctrl as u8);
         pmic.write(0);
         pmic.clock(3_000_000_000);
         assert_eq!(read_time(&mut pmic)[..6], [32, 15, 12, 31, 11, 26]);
@@ -348,8 +394,17 @@ mod tests {
         assert_eq!(pmic.read(), 0);
         assert!(!pmic.power_off);
         pmic.start(false);
-        pmic.write(DEVCTRL as u8);
+        pmic.write(RK808.devctrl as u8);
         pmic.write(DEV_OFF_RST);
         assert!(pmic.power_off);
+    }
+
+    /// The RK809 keeps the Gregorian calendar: 2026-12-20 12:34:56 UTC reads back as itself.
+    #[test]
+    fn rk809_rtc_is_gregorian() {
+        let mut pmic = Rk808::rk809(1_797_770_096);
+        assert_eq!((pmic.regs[0xed], pmic.regs[0xee] & 0xf0), (0x80, 0x90));
+        pmic.write_reg(0x0d, GET_TIME);
+        assert_eq!(&pmic.regs[0..6], &[0x56, 0x34, 0x12, 0x20, 0x12, 0x26]);
     }
 }

@@ -16,7 +16,7 @@ mod power;
 mod pmc;
 mod tcu;
 mod uart;
-pub mod usb_pc;
+pub use peripherals::usb_pc;
 pub mod xudc;
 
 use arm_a64::{Cpu, CpuProfile};

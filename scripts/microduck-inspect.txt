@@ -1,0 +1,17 @@
+# Pollen's microduck image (--board microduck), booted with systemd's debug shell on the console
+# (--append "systemd.debug_shell=ttyS3 systemd.mask=serial-getty@ttyS3.service"): what came up.
+wait-serial Started Robot control daemon
+sleep 20
+serial \r
+sleep 2
+serial systemctl --no-pager --failed; echo MA""RK1\r
+wait-serial MARK1
+serial journalctl --no-pager -b -u dbus.service -u dbus.socket | tail -15; echo MA""RK2\r
+wait-serial MARK2
+serial systemctl --no-pager status robotd mediad btd | head -40; echo MA""RK3\r
+wait-serial MARK3
+serial journalctl --no-pager -b -u padd -u netpadd -u microduck-audio-path | tail -20; echo MA""RK4\r
+wait-serial MARK4
+serial robotctl health 2>&1 | head -12; cat /proc/cpuinfo | head -10; echo MA""RK5\r
+wait-serial MARK5
+quit

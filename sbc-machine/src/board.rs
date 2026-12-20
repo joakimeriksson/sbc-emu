@@ -9,6 +9,8 @@ pub enum Board {
     OrangePi5,
     RadxaCm5,
     AsimovMcb,
+    RadxaZero3,
+    Microduck,
     OrangePiOne,
     TinkerBoard,
     OrangePiRv,
@@ -19,8 +21,8 @@ pub enum Board {
 }
 
 impl Board {
-    pub const ALL: [Self; 14] =
-        [Self::Pi4, Self::Pi3, Self::Pi5, Self::AsimovHead, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
+    pub const ALL: [Self; 16] =
+        [Self::Pi4, Self::Pi3, Self::Pi5, Self::AsimovHead, Self::OrangePi5, Self::RadxaCm5, Self::AsimovMcb, Self::RadxaZero3, Self::Microduck, Self::OrangePiOne, Self::TinkerBoard, Self::OrangePiRv, Self::VisionFive2, Self::Esp32S31, Self::JetsonNano, Self::JetsonOrinNano];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -31,6 +33,8 @@ impl Board {
             Self::OrangePi5 => "orangepi5",
             Self::RadxaCm5 => "radxa-cm5",
             Self::AsimovMcb => "asimov-mcb",
+            Self::RadxaZero3 => "radxa-zero3",
+            Self::Microduck => "microduck",
             Self::OrangePiOne => "orangepi-one",
             Self::TinkerBoard => "tinkerboard",
             Self::OrangePiRv => "orangepi-rv",
@@ -50,6 +54,8 @@ impl Board {
             Self::OrangePi5 => "experimental: Orange Pi 5 / RK3588S (4x A76 + 4x A55): Armbian from SD, or a kernel and initramfs; HDMI, USB, NVMe, audio, Mali-G610 GPU",
             Self::RadxaCm5 => "experimental: Radxa CM5 / RK3588S2 (4x A76 + 4x A55) as a compute module: a kernel and initramfs; serial console, Ethernet",
             Self::AsimovMcb => "experimental: the Asimov 1 humanoid's motion control board: a Radxa CM5 with six MCP2518FD CAN controllers on SPI; a kernel and initramfs",
+            Self::RadxaZero3 => "experimental: Radxa Zero 3W / RK3566 (4x Cortex-A55), Pollen Robotics' Microduck computer: Armbian from SD, or a kernel and initramfs; serial console, UART2 to the servo bus (--dynamixel HOST:PORT)",
+            Self::Microduck => "experimental: Pollen Robotics' Microduck as it ships (Seeed's RK3566 board, face board V1.0): Pollen's own microduck_yocto image from its eMMC, RAUC slot A; serial console, UART3 to the servo bus (--dynamixel)",
             Self::OrangePiOne => "experimental: Orange Pi One / Allwinner H3 (4x Cortex-A7): Armbian from SD, or a kernel and initramfs; HDMI, USB, Ethernet, Mali-400 GPU",
             Self::TinkerBoard => "experimental: ASUS Tinker Board S / RK3288 (4x Cortex-A12): Armbian from SD or eMMC, or a kernel and initramfs; HDMI, Mali-T760 GPU",
             Self::OrangePiRv => "experimental: Orange Pi RV / StarFive JH7110 (4x RV64GC U74): U-Boot from SPI flash or SD to Ubuntu, or OpenSBI and a kernel; Ethernet, Wi-Fi, NVMe, PowerVR GPU",
@@ -61,7 +67,7 @@ impl Board {
     }
 
     pub fn require_implemented(self) -> Result<(), String> {
-        if matches!(self, Self::Pi4 | Self::Pi3 | Self::Pi5 | Self::AsimovHead | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
+        if matches!(self, Self::Pi4 | Self::Pi3 | Self::Pi5 | Self::AsimovHead | Self::OrangePi5 | Self::RadxaCm5 | Self::AsimovMcb | Self::RadxaZero3 | Self::Microduck | Self::OrangePiOne | Self::TinkerBoard | Self::OrangePiRv | Self::VisionFive2 | Self::Esp32S31 | Self::JetsonNano | Self::JetsonOrinNano) {
             Ok(())
         } else {
             Err(format!(

@@ -1,5 +1,6 @@
 //! RK3588S on two boards, the Orange Pi 5 and the Radxa CM5 (`BoardModel`): up to four
-//! Cortex-A55 and four Cortex-A76 cores, GICv3, UART2 and RAM.
+//! Cortex-A55 and four Cortex-A76 cores, GICv3, UART2 and RAM. And the RK3566 on the Radxa Zero
+//! 3W (`rk3566`): four A55 and the same blocks at the RK3566's addresses.
 //! Direct Linux boot, generated reduced DT, firmware PSCI and SCMI services handled by host.
 pub mod boot;
 pub mod gic;
@@ -30,8 +31,21 @@ pub mod i2c;
 pub mod i2s_tdm;
 pub mod es8388;
 pub mod audio;
+pub mod duck_audio;
+pub mod duck_board;
+pub mod camera_feed;
+pub mod duck_spi;
+pub mod duck_face;
+pub mod mic;
+pub mod duck_camera;
+pub mod rk_iommu;
+pub mod rkisp;
+pub mod rkvenc;
+/// The Microduck's Wi-Fi network: the access point's gateway, DHCP and DNS server.
+pub const WIFI_GATEWAY: [u8; 4] = [192, 168, 4, 1];
 pub mod grf;
 pub mod gpio;
+pub mod rk3566;
 /// I2C7 (the RK3588's i2c7, `rockchip,rk3588-i2c`) and its interrupt
 pub const I2C7: u64 = 0xfec9_0000;
 pub const I2C7_IRQ: usize = 32 + 324;
@@ -58,9 +72,47 @@ pub const GICR_SIZE: u64 = 0x10_0000;
 pub const CNTFRQ: u64 = 24_000_000;
 pub const UART_IRQ: usize = 32 + 333;
 
+/// Which chip the machine is: the RK3588S (Orange Pi 5, Radxa CM5) or the RK3566 (Radxa Zero 3W).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chip { #[default] Rk3588s, Rk3566 }
+
 pub struct Soc {
     pub ram: Vec<u8>,
+    /// the console: UART2 (on the RK3566 with a bus on UART2, UART3)
     pub uart: uart::Uart,
+    pub chip: Chip,
+    /// RK3566: UART2 when it is wired to a bus (`bus`), the Microduck's servos
+    pub uart_bus: uart::Uart,
+    /// RK3566: the other end of UART2 (`Machine::attach_uart2`)
+    pub bus: Option<Box<dyn rk3566::Port>>,
+    /// RK3566: the servo bus is UART3, not UART2 (the Microduck's own board: UART2 is only its
+    /// console there, and a `serial2`/`serial3` alias swap keeps the bus `/dev/ttyS2`)
+    pub bus_uart3: bool,
+    /// RK3566: the GRFs' and clock units' registers, a store (`rk3566::REG_BLOCKS`)
+    pub rk_regs: std::collections::BTreeMap<u64, u32>,
+    /// RK3566: the USB OTG port's DWC3 in device mode, and the PC its cable leads to (the
+    /// Microduck's USB-C gadget port; `Machine::attach_usb_pc` plugs the cable in)
+    pub usb_otg: Option<Box<peripherals::dwc3::Dwc3>>,
+    /// The Microduck: its RK809 (PMIC and codec) on I2C0, I2S1 to the speaker, the PDM
+    /// microphones, and DMAC1 that feeds them (`duck_audio`)
+    pub duck_audio: Option<Box<duck_audio::DuckAudio>>,
+    /// The Microduck's factory identity: the OTP's chip id and the ID EEPROM on I2C1 (`duck_board`)
+    pub duck_board: Option<Box<duck_board::DuckBoard>>,
+    /// The Microduck's camera: the latest picture from outside (`--camera-feed`)
+    pub camera_feed: Option<camera_feed::Feed>,
+    /// The Microduck's depth frames and NFC tags from the world (`camera_feed::Feeds`)
+    pub world_feeds: Option<camera_feed::Feeds>,
+    pub duck_spi: Option<Box<duck_spi::DuckSpi>>,
+    pub duck_face: Option<Box<duck_face::DuckFace>>,
+    pub duck_camera: Option<Box<duck_camera::DuckCamera>>,
+    /// RK3566: UART4 and what is on it (`Machine::attach_uart4`)
+    pub uart_remote: uart::Uart,
+    /// The Microduck: UART1 (`/dev/ttyS1`) and the WQ9201S's Bluetooth controller on it
+    pub uart_bt: uart::Uart,
+    pub bt: Option<Box<peripherals::hci::HciController>>,
+    /// The Microduck: SDMMC1, the SDIO slot, with the WQ9201S's Wi-Fi on it
+    pub sdmmc1: Option<Box<rockchip_rk3288::dwmmc::DwMmc>>,
+    pub remote: Option<Box<dyn rk3566::Port>>,
     pub mmc: mmc::Mmc,
     pub gpu: gpu::Gpu,
     pub gmac: gmac::Gmac,
@@ -117,6 +169,7 @@ impl Soc {
                 .fold(0, |v,(n,b)| v | ((*b as u64) << (8*n))));
         }
         if size == 8 { return Ok(self.read(addr,4)? | (self.read(addr+4,4)? << 32)); }
+        if self.chip == Chip::Rk3566 { return self.rk3566_read(addr,size); }
         self.dirty = true;
         let word = if (0xfb000000..0xfb200000).contains(&addr) {self.gpu.read((addr-0xfb000000)&!3)}
         else if (GMAC..GMAC+0x10000).contains(&addr) { self.gmac.read((addr-GMAC)&!3) }
@@ -144,6 +197,7 @@ impl Soc {
             self.ram[addr as usize..addr as usize+size].copy_from_slice(&value.to_le_bytes()[..size]); return Ok(());
         }
         if size == 8 { self.write(addr,4,value as u32 as u64)?; return self.write(addr+4,4,value>>32); }
+        if self.chip == Chip::Rk3566 { return self.rk3566_write(addr,size,value); }
         self.dirty = true;
         // Linux uses byte accesses for GIC priority registers. Preserve neighbouring priorities.
         let v = if size < 4 {
@@ -227,6 +281,7 @@ impl Soc {
     }
     /// Device work up to time `now` (ns): Ethernet frames and the network's timers, USB polls.
     pub fn service(&mut self, now: u64) {
+        if self.chip == Chip::Rk3566 { return self.rk3566_service(now); }
         self.gmac.service(&mut self.ram);
         if let Some(net) = &mut self.net {
             let now_us = now / 1000;
@@ -263,6 +318,7 @@ impl Soc {
     pub fn scmi_call(&mut self) { let Soc{scmi,ram,..}=self; scmi.handle(ram); self.dirty=true; }
     /// The devices' interrupt lines into the GIC.
     pub fn device_lines(&mut self) {
+        if self.chip == Chip::Rk3566 { return self.rk3566_lines(); }
         self.gic.set_line(XHCI_IRQ,self.xhci.irq());
         self.gic.set_line(pcie::IRQ,self.pcie.irq());
         self.gic.set_line(32+234,self.gmac.irq());
@@ -339,10 +395,19 @@ pub enum BoardModel {
     RadxaCm5,
     /// the CM5 on the Asimov 1's motion control board (`asimov_mcb`)
     AsimovMcb,
+    /// Radxa Zero 3W (RK3566, `rk3566`): the Microduck's computer, its servo bus on UART2
+    RadxaZero3,
+    /// Pollen Robotics' Microduck as it ships: Seeed's RK3566 main board ("beta") with the V1.0
+    /// face board, booting Pollen's own `microduck_yocto` image (`microduck-face-board-v1`)
+    Microduck,
 }
 impl BoardModel {
     /// The board's `--board` id.
-    pub fn id(self) -> &'static str { match self { Self::OrangePi5 => "orangepi5", Self::RadxaCm5 => "radxa-cm5", Self::AsimovMcb => "asimov-mcb" } }
+    pub fn id(self) -> &'static str { match self { Self::OrangePi5 => "orangepi5", Self::RadxaCm5 => "radxa-cm5", Self::AsimovMcb => "asimov-mcb", Self::RadxaZero3 => "radxa-zero3", Self::Microduck => "microduck" } }
+    /// Core `k`'s profile: the RK3566's four A55s, or the RK3588S's A55s and A76s.
+    pub fn core_profile(self, k: usize) -> CpuProfile { if self.chip() == Chip::Rk3566 { CpuProfile::CORTEX_A55_RK3566 } else { core_profile(k) } }
+    /// The chip the board carries.
+    pub fn chip(self) -> Chip { if matches!(self, Self::RadxaZero3 | Self::Microduck) { Chip::Rk3566 } else { Chip::Rk3588s } }
 }
 
 pub struct Machine {
@@ -381,7 +446,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), chip:Chip::Rk3588s, uart_bus:Default::default(), bus:None, bus_uart3:false, rk_regs:Default::default(), usb_otg:None, duck_audio:None, duck_board:None, camera_feed:None, world_feeds:None, duck_spi:None, duck_face:None, duck_camera:None, uart_remote:Default::default(), uart_bt:Default::default(), bt:None, sdmmc1:None, remote:None, mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
@@ -389,7 +454,7 @@ impl Machine {
     }
     fn fresh_cpu(&mut self, k: usize) -> Cpu {
         let mut cpu=Cpu::new();
-        cpu.profile=core_profile(k);
+        cpu.profile=self.board.core_profile(k);
         cpu.sys.cntfrq=CNTFRQ;
         cpu.sys.mpidr=core_mpidr(k);
         cpu.ram=self.soc.ram.as_mut_ptr(); cpu.ram_len=self.soc.ram.len() as u64;
@@ -397,6 +462,122 @@ impl Machine {
         // one compiled-pages map for all cores (IC IVAU broadcasts only where code was compiled)
         cpu.code_pages=Some(match self.cpus.first().and_then(|c|c.code_pages.clone()) { Some(m)=>m, None=>Cpu::code_page_map(cpu.ram_len) });
         cpu
+    }
+    /// Put the SoC on `board` (before booting: the device tree and the address map follow it).
+    pub fn set_board(&mut self, board: BoardModel) -> Result<(), String> {
+        if board.chip() == Chip::Rk3566 && self.cpus.len() > rk3566::MAX_CPUS {
+            return Err(format!("the RK3566 has 1..{} cores", rk3566::MAX_CPUS));
+        }
+        self.board = board;
+        self.soc.chip = board.chip();
+        self.soc.bus_uart3 = board == BoardModel::Microduck;
+        if board == BoardModel::Microduck && self.soc.usb_otg.is_none() {
+            let pc = peripherals::usb_pc::Pc::for_board(rk3566::USB_BOARD_IP, false);
+            self.soc.usb_otg = Some(Box::new(peripherals::dwc3::Dwc3::new(pc)));
+        }
+        if board == BoardModel::Microduck && self.soc.sdmmc1.is_none() {
+            use rockchip_rk3288::dwmmc::{CardKind, DwMmc};
+            let mut host = DwMmc::new(rk3566::SDMMC1, rk3566::SDMMC1_IRQ, CardKind::Sdio);
+            let chip = peripherals::wq9201s::Wq9201s::new(rk3566::WIFI_ADDRESS);
+            host.insert_sdio(peripherals::sdio::SdioCard::new(Box::new(chip)));
+            self.soc.sdmmc1 = Some(Box::new(host));
+        }
+        if board == BoardModel::Microduck && self.soc.bt.is_none() {
+            self.soc.bt = Some(Box::new(peripherals::hci::HciController::new(rk3566::BT_ADDRESS, "Microduck")));
+        }
+        if board == BoardModel::Microduck && self.soc.duck_audio.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            #[cfg(target_arch = "wasm32")]
+            let unix = 0;
+            let mut audio = duck_audio::DuckAudio::new(unix);
+            if let Some(f) = self.soc.world_feeds.as_ref() {
+                audio.set_mic(f.mic.clone());
+            }
+            self.soc.duck_audio = Some(Box::new(audio));
+        }
+        if board == BoardModel::Microduck && self.soc.duck_board.is_none() {
+            self.soc.duck_board = Some(Box::new(duck_board::DuckBoard::new(None)));
+        }
+        if board == BoardModel::Microduck && self.soc.duck_camera.is_none() {
+            self.soc.duck_camera = Some(Box::new(duck_camera::DuckCamera::new(self.soc.camera_feed.clone())));
+            let feeds = self.soc.world_feeds.clone();
+            self.soc.duck_spi = Some(Box::new(duck_spi::DuckSpi::new(feeds.as_ref().map(|f| f.depth.clone()), feeds.map(|f| f.nfc))));
+            self.soc.duck_face = Some(Box::new(duck_face::DuckFace::new()));
+        }
+        for c in &mut self.cpus { c.profile = self.board.core_profile(0); }
+        Ok(())
+    }
+    /// The Microduck: its factory identity (the OTP's chip id, the ID EEPROM's label and setup
+    /// code), before it boots.
+    pub fn set_identity(&mut self, id: duck_board::Identity) {
+        self.soc.duck_board = Some(Box::new(duck_board::DuckBoard::new(Some(id))));
+    }
+    /// The Microduck: the light that reaches its camera sensor (`camera_feed`).
+    pub fn set_camera_feed(&mut self, feed: camera_feed::Feed) {
+        if let Some(c) = self.soc.duck_camera.as_mut() { c.isp.set_feed(feed.clone()); }
+        self.soc.camera_feed = Some(feed);
+    }
+    /// The Microduck: everything duck-sim's feed carries (the picture, the time-of-flight depth
+    /// frames, the NFC tag held up), before `set_board`.
+    pub fn set_world_feeds(&mut self, feeds: camera_feed::Feeds) {
+        self.set_camera_feed(feeds.picture.clone());
+        if let Some(a) = self.soc.duck_audio.as_mut() {
+            a.set_mic(feeds.mic.clone());
+        }
+        if self.soc.duck_spi.is_some() {
+            self.soc.duck_spi = Some(Box::new(duck_spi::DuckSpi::new(Some(feeds.depth.clone()), Some(feeds.nfc.clone()))));
+        }
+        self.soc.world_feeds = Some(feeds);
+    }
+    /// The Microduck: plug the USB-C cable from the PC in (`usb_pc::Pc`, which leases an address
+    /// from the board's DHCP server on its NCM link and carries `tcp`/`udp` forwards, host
+    /// address to board port, onto 192.168.42.1).
+    /// The sockets are bound by the caller, once for the run (each machine a guest reboot builds
+    /// gets clones).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_usb_pc(&mut self, tcp: Vec<(std::net::TcpListener, u16)>, udp: Vec<(std::net::UdpSocket, u16)>, log: bool) -> Result<(), String> {
+        let otg = self.soc.usb_otg.as_mut().ok_or("this board has no USB device-mode port")?;
+        otg.pc.log = log;
+        otg.pc.net.log = log;
+        for (listener, port) in tcp { otg.pc.net.nat.add_forward_listener(listener, port).map_err(|e| format!("forward to port {port}: {e}"))?; }
+        for (sock, port) in udp { otg.pc.net.nat.add_udp_forward_socket(sock, port).map_err(|e| format!("forward to port {port}: {e}"))?; }
+        otg.set_attached(true);
+        Ok(())
+    }
+    /// The Microduck: the access point's network, 192.168.4.0/24 (the duck gets .15).
+    pub const fn wifi_gateway() -> [u8; 4] { WIFI_GATEWAY }
+    /// The Microduck: an access point in the WQ9201S's range (`spec`: `ssid=NAME[,psk=PASS][,chan=N]`),
+    /// with a network behind it (DHCP, DNS); `tcp` forwards carry host listeners to the duck's
+    /// ports, and with `outbound` the duck reaches the host's network through a NAT.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_wifi(&mut self, spec: &str, tcp: Vec<(std::net::TcpListener, u16)>, outbound: bool, log: bool) -> Result<(), String> {
+        let cfg = sbc_net::wifi::ApConfig::parse(spec)?;
+        let chip = self.soc.wifi_chip().ok_or("this board has no Wi-Fi chip")?;
+        let mut net = sbc_net::net::VirtualNet::new(log);
+        // a subnet of its own, apart from the USB-C link's 192.168.42.x
+        net.gw_ip = WIFI_GATEWAY;
+        net.dns_ip = [WIFI_GATEWAY[0], WIFI_GATEWAY[1], WIFI_GATEWAY[2], 3];
+        net.sta_ip = [WIFI_GATEWAY[0], WIFI_GATEWAY[1], WIFI_GATEWAY[2], 15];
+        // always a NAT: the forwards in, and the automatic UDP forwards a WebRTC peer on the host
+        // needs (the camera's stream through `duckctl open`); out only with `outbound`
+        {
+            let mut nat = sbc_net::nat::Nat::new(log);
+            nat.outbound = outbound;
+            nat.auto_udp_forwards = true;
+            for (l, p) in tcp { nat.add_forward_listener(l, p).map_err(|e| format!("Wi-Fi forward to port {p}: {e}"))?; }
+            net.nat = Some(nat);
+        }
+        chip.attach_ap(cfg, net);
+        Ok(())
+    }
+    /// RK3566: wire UART2 to `port` (the Microduck's Dynamixel bus); the console moves to UART3.
+    pub fn attach_uart2(&mut self, port: Box<dyn rk3566::Port>) {
+        self.soc.bus = Some(port);
+    }
+    /// RK3566: UART4 (`ttyS4`) to `port`, and its node in the generated DT.
+    pub fn attach_uart4(&mut self, port: Box<dyn rk3566::Port>) {
+        self.soc.remote = Some(port);
     }
     /// Core 0, the boot core.
     pub fn cpu(&self) -> &Cpu { &self.cpus[0] }
@@ -488,7 +669,7 @@ impl Machine {
     /// The earliest deadline after `t` that core `c` must notice: its own timers, those of
     /// sleeping cores and the network poll (cores waiting for their turn check their own).
     fn deadline_after(&self, t: u64, c: usize) -> Option<u64> {
-        let mut d=[self.soc.net.as_ref().map(|_|self.soc.next_net_poll),self.soc.xhci.next_event(&self.soc.usb),self.soc.audio.next_event(),self.soc.vop2.next_event()].into_iter().flatten().filter(|&x|x>t).min();
+        let mut d=[self.soc.net.as_ref().map(|_|self.soc.next_net_poll),self.soc.bus_poll(t),self.soc.xhci.next_event(&self.soc.usb),self.soc.audio.next_event(),self.soc.vop2.next_event()].into_iter().flatten().filter(|&x|x>t).min();
         for (k,cpu) in self.cpus.iter().enumerate() {
             if self.state[k]==CoreState::Off || (k!=c && self.state[k]==CoreState::Run) {continue;}
             for ns in Self::timer_deadlines(cpu) { if ns>t { d=Some(d.map_or(ns,|x|x.min(ns))); } }
@@ -497,7 +678,7 @@ impl Machine {
     }
     /// The next timer deadline of any core that is on.
     fn next_deadline(&self) -> Option<u64> {
-        let dev=[self.soc.xhci.next_event(&self.soc.usb),self.soc.audio.next_event(),self.soc.vop2.next_event()];
+        let dev=[self.soc.xhci.next_event(&self.soc.usb),self.soc.audio.next_event(),self.soc.vop2.next_event(),self.soc.bus_poll(self.now)];
         self.cpus.iter().enumerate().filter(|(k,_)|self.state[*k]!=CoreState::Off).flat_map(|(_,c)|Self::timer_deadlines(c)).chain(dev.into_iter().flatten())
             // an expired timer whose interrupt is off wakes nobody: it must not stop time
             .filter(|&t|t>self.now).min()
@@ -744,7 +925,7 @@ impl Machine {
     /// compiled-pages map are kept.
     pub(crate) fn reset_core(c: &mut Cpu, k: usize, el: u8, entry: u64, context: u64, now: u64) {
         let mut f=Cpu::new();
-        f.profile=core_profile(k);
+        f.profile=c.profile;   // the core keeps its identity: the board's (`BoardModel::core_profile`)
         f.sys.cntfrq=CNTFRQ;
         f.sys.mpidr=core_mpidr(k);
         f.firmware_calls_to_host=true;

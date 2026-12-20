@@ -1,0 +1,14 @@
+# The Microduck's card (duck-sim's scripts/zero3-image.sh) with UART2 on duck-sim's servo bus
+# (--dynamixel HOST:PORT): robotd starts under systemd, finds the 15 servos and the IMU board, the
+# policy stands the duck up from sitting, and it walks.
+wait-serial login:
+sleep 8
+serial /opt/robot/daemon/current/bin/robotctl health | head -7; echo MA""RK1\r
+wait-serial MARK1
+serial duck enable; echo MA""RK2\r
+wait-serial MARK2
+sleep 8
+serial duck walk 0.3 0 8; /opt/robot/daemon/current/bin/robotctl health | head -7; echo MA""RK3\r
+wait-serial MARK3
+sleep 3
+quit

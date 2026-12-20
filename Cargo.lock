@@ -214,6 +214,7 @@ dependencies = [
  "arm-a64",
  "emu-core",
  "peripherals",
+ "rockchip-rk3288",
  "sbc-net",
 ]
 

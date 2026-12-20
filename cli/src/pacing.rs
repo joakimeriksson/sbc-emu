@@ -17,6 +17,31 @@ pub(crate) fn fast_time(args: &[String]) -> bool {
     args.iter().any(|a| a == "--fast-time") || std::env::var("SBC_IDLE").is_ok_and(|v| v == "fast-time")
 }
 
+/// `--no-catch-up` (or `SBC_IDLE=no-catch-up`): an idle guest's time passes with the wall clock, one
+/// for one, and time it lost while computing is never made up by racing through idle time. For a
+/// guest coupled to a world on its own clock (duck-sim's clocked bus): that world then moves at
+/// the wall clock's pace whenever the guest idles, instead of in fast-forward after a busy boot.
+pub(crate) fn no_catch_up(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--no-catch-up") || std::env::var("SBC_IDLE").is_ok_and(|v| v == "no-catch-up")
+}
+
+/// How much lag `--no-catch-up` still makes up: the host's idle sleeps overshoot (a 100 µs wait can
+/// take a millisecond), thousands of times a second with a bus to poll, and forgiving those would
+/// slow the guest's clock by a quarter. A computing stretch longer than this (a boot) is forgiven.
+pub(crate) const CATCH_UP: Duration = Duration::from_millis(100);
+
+/// The anchor for an idle wait under `--no-catch-up`: moved forward by the guest's lag behind the
+/// wall clock beyond `CATCH_UP`, so the wall clock reads at most that much past `now` from here
+/// on; unchanged when the guest is level, ahead or less behind. The wall clock it gives may go
+/// back, towards the guest's time; the run loop never lets the guest's time go back.
+pub(crate) fn without_lag(anchor: Instant, at: Instant, now: u64) -> Instant {
+    let wall = at.saturating_duration_since(anchor);
+    match wall.checked_sub(Duration::from_nanos(now) + CATCH_UP) {
+        Some(lag) if !lag.is_zero() => anchor + lag,
+        _ => anchor,
+    }
+}
+
 /// The anchor for an idle wait that starts at host time `at` with the guest at virtual time
 /// `now` (ns): moved back by the guest's lead over the wall clock (`at - anchor`), so the wall
 /// clock reads `now` from here on; unchanged when the guest is not ahead. Never moves the
@@ -43,6 +68,18 @@ mod tests {
         let moved = without_lead(anchor, at, 3_000_000_000);
         assert_eq!(at - moved, 3000 * MS, "the wall clock reads the guest's time");
         assert!(moved < anchor, "the anchor moves back, the wall clock forward");
+    }
+
+    #[test]
+    fn no_catch_up_forgives_a_lag_and_keeps_a_lead() {
+        // a boot that computed 14 s of virtual time in 90 s of wall time
+        let anchor = Instant::now();
+        let at = anchor + 90_000 * MS;
+        let moved = without_lag(anchor, at, 14_000_000_000);
+        assert_eq!(at - moved, 14_000 * MS + CATCH_UP, "the wall clock reads the guest's time, and the little it still makes up");
+        assert_eq!(without_lag(anchor, at, 90_000_000_000), anchor, "level");
+        assert_eq!(without_lag(anchor, at, 95_000_000_000), anchor, "ahead");
+        assert_eq!(without_lag(anchor, at, 89_950_000_000), anchor, "50 ms of sleep overshoot is still made up");
     }
 
     #[test]
