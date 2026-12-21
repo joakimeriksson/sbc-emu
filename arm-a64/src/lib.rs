@@ -14,5 +14,6 @@ pub mod mmu;
 mod neon;
 mod simd;
 pub mod sysreg;
+pub mod timing;
 
 pub use cpu::{Cpu, CpuProfile, Exc, UNBOUNDED};

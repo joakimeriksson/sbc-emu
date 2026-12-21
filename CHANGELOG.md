@@ -12,6 +12,14 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- A cycle-approximate Cortex-A53 timing model for the Raspberry Pi 3 boards and the Zero 2 W
+  (`--timing`, docs/a53-timing.md): in-order dual issue with the A53's latencies, branch
+  prediction, the BCM2837's L1 and shared L2 caches, a stride prefetcher, TLBs that walk the
+  guest's tables, DRAM latency and bandwidth. The guest's clocks read the modelled time, so a
+  benchmark in the guest measures it; a report per core at exit (IPC, misses, stalls). Not
+  calibrated against a board yet. `--timing-paused` keeps the JIT until the script's `timing on`
+  or the guest's markers (`HINT #124`..`#127`, NOPs on the board; `tools/sbc-timing.c`) turn the
+  model on, so only the measured part runs slowly.
 - Lock-step snapshots (docs/lockstep.md "Snapshots"): between steps, a kernel's `snapshot`
   message saves the machine where the node stands, and `--restore "$COSIM_RESTORE"` brings it
   back in a kernel's restored run. The Asimov 1 head (`--board asimov-head`) now has snapshots:

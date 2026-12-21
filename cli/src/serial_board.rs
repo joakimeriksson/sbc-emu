@@ -48,6 +48,11 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn take_hdmi_audio(&mut self) -> (u32, Vec<i16>) {
         (0, Vec::new())
     }
+    /// The timing model (the `timing on|off|reset|report` script command; docs/a53-timing.md):
+    /// a report to print, if asked for one. Err: the board has no model, or `what` is unknown.
+    fn timing(&mut self, _what: &str) -> Result<Option<String>, String> {
+        Err("this board has no timing model".into())
+    }
     /// Plug the HDMI monitor in or out (the `hdmi connect|disconnect` script command); false:
     /// the board has no such port.
     fn set_hdmi_connected(&mut self, _on: bool) -> bool {
@@ -326,7 +331,7 @@ impl RunConfig {
             .map_err(|_| "invalid --timeout")?;
         let script = crate::script::load(arg(args, "--script")).map_err(|e| e.to_string())?;
         for line in &script {
-            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio" | "can" | "wait-can" | "button" | "wait-gpio")) {
+            if !matches!(line.split_whitespace().next(), Some("wait-serial" | "serial" | "quit" | "reset" | "screenshot" | "timing" | "type" | "sleep" | "pointer" | "save" | "wait-pixel" | "wait-idle" | "hdmi" | "gpio" | "can" | "wait-can" | "button" | "wait-gpio")) {
                 return Err(format!("unsupported script command: {line}"));
             }
         }
@@ -591,6 +596,14 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 "save" => {
                     if let Err(e) = save(&m, tag, rest, pending.len()) {
                         break Err(e);
+                    }
+                    true
+                }
+                "timing" => {
+                    match m.timing(rest.trim()) {
+                        Ok(Some(r)) => for l in r.lines() { eprintln!("\r[{tag}] timing: {l}\r"); },
+                        Ok(None) => eprintln!("\r[{tag}] timing {}\r", rest.trim()),
+                        Err(e) => break Err(e),
                     }
                     true
                 }
