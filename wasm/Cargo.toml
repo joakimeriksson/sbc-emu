@@ -35,3 +35,9 @@ emu-core = { path = "../emu-core" }
 ruzstd = { version = "0.7", default-features = false, features = ["std"] }
 # SD images dropped on the page as .img.xz (web/worker.js reads them a block at a time): pure Rust
 lzma-rs = { version = "0.3", default-features = false }
+
+[features]
+# Pollen's Microduck with its world in the page: adds the import `env.sbc_bus_exchange`, the clocked
+# servo bus (wasm/src/microduck.rs). Off by default, so the demo site's pages and tools/wasm-*.mjs
+# load the module with the imports they always gave. duck-sim's web/ build turns it on.
+microduck = []

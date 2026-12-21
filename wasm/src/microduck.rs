@@ -24,7 +24,10 @@ use rk3588::uart::Uart;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-#[cfg(target_arch = "wasm32")]
+// The import exists only with the `microduck` feature: every other page and tool instantiates the
+// default build with the imports it always had, and a missing import is a LinkError for all of
+// them. Without the feature the bus is silent (the stub below).
+#[cfg(all(target_arch = "wasm32", feature = "microduck"))]
 #[link(wasm_import_module = "env")]
 extern "C" {
     /// The page's world: step to `t_ns` (the board's virtual time), take the bus burst `out` (`len`
@@ -33,7 +36,7 @@ extern "C" {
     /// burst (ns), or a negative number when no world is there (the bus is then silent).
     fn sbc_bus_exchange(t_ns: f64, out: *const u8, len: u32, ans: *mut u8, cap: u32) -> f64;
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", feature = "microduck")))]
 unsafe fn sbc_bus_exchange(_t_ns: f64, _out: *const u8, _len: u32, _ans: *mut u8, _cap: u32) -> f64 { -1.0 }
 
 /// `sbc_boot_microduck`'s flags: the servo bus on the page's world, the USB-C PC plugged in, the

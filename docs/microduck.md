@@ -110,9 +110,13 @@ WebAssembly build. The links are the native ones, carried by calls instead of so
 - **Pacing:** the `REAL_TIME` flag is `--no-catch-up`, so systemd's timers pass in real time as on
   the native board.
 
-`tools/wasm-build.sh` builds the module, and `node tools/wasm-smoke-microduck.mjs [seconds] IMAGE`
-boots it headless. Call `sbc_jit(1)` after `sbc_boot_microduck`: before it there is no machine
-and the CPUs stay interpreted.
+Build it with the `microduck` feature (`SBC_WASM_FEATURES=microduck tools/wasm-build.sh`), then
+`node tools/wasm-smoke-microduck.mjs [seconds] IMAGE` boots it headless. The feature adds the
+import `env.sbc_bus_exchange`, which only duck-sim's page provides; without it the build loads with
+the imports every other page gives, and the Microduck's bus is silent.
+
+Call `sbc_jit(1)` after `sbc_boot_microduck`: before it there is no machine, and the CPUs stay
+interpreted.
 
 Measured on an M-series Mac, microduck-os 1.5.0, one WebAssembly thread:
 
