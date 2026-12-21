@@ -8,8 +8,9 @@ use crate::{CoreState, Machine, Soc};
 use emu_core::snap::{self, Snap, SnapError, R, W};
 
 /// Of the layout: raise it when what is saved changes (4: the I/O controller, GPIO banks and
-/// SPI controllers; 5: when each CAN frame was sent; 6: I2C7; 7: the cores' SCMI clocks).
-const VERSION: u32 = 7;
+/// SPI controllers; 5: when each CAN frame was sent; 6: I2C7; 7: the cores' SCMI clocks; 8: what
+/// each core last read from the counter, and its floor).
+const VERSION: u32 = 8;
 
 emu_core::snap_enum!(CoreState { Off, Run, Wfi, Wfe });
 
@@ -105,6 +106,9 @@ impl Machine {
         exceptions.save(&mut w);
         snap::save_each(&mut w, state);
         for c in cpus { c.save_state(&mut w); }
+        // the counter's reads (a core never reads behind another core's last read): restored,
+        // the cores read the counter as they would have
+        for c in cpus { w.u64(c.sys.counter_read_ns); w.u64(c.sys.counter_floor_ns); }
         soc.save(&mut w);
         w.0
     }
@@ -141,9 +145,7 @@ impl Machine {
         self.exceptions.load(&mut r)?;
         snap::load_each(&mut r, &mut self.state, "cores")?;
         for c in self.cpus.iter_mut() { c.load_state(&mut r)?; }
-        // what the cores read from the counter before the snapshot is not in it (nor are the
-        // reads and floors these cores had before the load)
-        arm_a64::sysreg::counter_reads_after_restore(&mut self.cpus, self.now);
+        for c in self.cpus.iter_mut() { (c.sys.counter_read_ns, c.sys.counter_floor_ns) = (r.u64()?, r.u64()?); }
         self.soc.load(&mut r)?;
         if r.p != state.len() { return Err(SnapError(format!("{} bytes too many", state.len() - r.p))); }
         for c in self.cpus.iter_mut() { c.jit_invalidate(u64::MAX); }

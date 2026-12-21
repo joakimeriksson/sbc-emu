@@ -151,7 +151,7 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | HDMI, the display pipeline, V3D 7.1, HEVC, the ISP and cameras, the USB-C port's DWC2, the PMU | not planned (the robot's head computer is headless) |
 | The D0 stepping (`bcm2712d0-rpi-5-b.dtb`, the 16 GB board), the Pi 500 and CM5 | not planned yet |
 | In the browser | not yet (the crate is not in `sbc-emu-wasm`) |
-| Snapshots of an older layout (`pi5-machine-v1`, before the RP1; `v2`, before each USB host's second USB 2.0 port) | they do not load: boot again and save a new one |
+| Snapshots of an older layout (`pi5-machine-v1`, before the RP1; `v2`, before each USB host's second USB 2.0 port; `v3`, before the Asimov head's HAT and sound card) | they do not load: boot again and save a new one |
 
 Firmware property tags the mailbox answers as unknown: `0x30048` (the kernel's reboot notice),
 `0x30080` and `0x30097` (the EEPROM update status, from the image's EEPROM tools). Nothing waits on

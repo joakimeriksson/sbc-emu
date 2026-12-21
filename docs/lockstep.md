@@ -182,6 +182,30 @@ A kernel's own `session.ndjson` replays too, as `FILE#NODE` (the node's name in 
 just `FILE` when the session has one node), so any node of a recorded run can be run again
 alone.
 
+## Snapshots
+
+A kernel that saves a run (agent-sim-protocol's `cosim-kernel --snapshot-at MS`) sends each node
+`{"type":"snapshot","t":T,"path":FILE}` between steps, at the end of the node's last step. The
+node saves its machine to `FILE` as `--snapshot` would and answers `{"type":"done","t":T,"saved":FILE}`
+(a JSON line, also on the fast path), or `{"type":"done","t":T,"error":...}` when it cannot: a
+board without snapshots, a `--script` with steps still to go (the script's place is not in the
+machine), inputs not yet delivered, a guest that is done. The kernel keeps what is in flight
+between the nodes. `cosim-kernel --restore DIR` starts each node with `COSIM_RESTORE=its file`
+in its environment and a hello at `T`; the topology passes it on as `--restore "$COSIM_RESTORE"`
+(with the same machine options, and a script for what comes after, if any), and the node's clock
+maps the snapshot's time to `T`.
+
+Runs restored from one snapshot repeat byte for byte. Against the run that saved, a restored run
+is close but not exact with the JIT on (the default): its compiled code starts cold, and stamps
+differ by a few ns from the first device access on. In asimov-twin's walk, two such runs had the
+same event count and the same pose after 10 s. The RK3588 snapshot code itself claims exactness
+only interpreted (`--no-jit`).
+
+The Asimov 1's two boards both save: the motion board (`asimov-mcb`) and, since the snapshot
+layout `pi5-machine-v4`, the head (`asimov-head`, with its HAT and its PCM2900C). In asimov-twin's
+walk a boot snapshot at 24.5 s (both boards booted, the head's software up, the SDK waiting for
+its script) cuts every later run by that much.
+
 ## Repeatable runs
 
 The board runs its cores on one thread and only as far as the kernel says, inputs reach it at
