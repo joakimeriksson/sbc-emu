@@ -1,6 +1,7 @@
 //! C ABI over the emulated boards for the browser (no wasm-bindgen; see web/worker.js): the
 //! Pi 4B (`sbc_boot`, `sbc_boot_sd`), the Pi 3 family (BCM2837, `sbc_boot_pi3*`), the Tinker Board S (RK3288, `sbc_boot_tinker*`), the Orange
-//! Pi One (Allwinner H3, `sbc_boot_opi1`), the Orange Pi RV (StarFive JH7110, `sbc_boot_opirv`),
+//! Pi One (Allwinner H3, `sbc_boot_opi1`), the Orange Pi RV and the VisionFive 2 (StarFive JH7110,
+//! `sbc_boot_opirv`, `sbc_boot_vf2`),
 //! the Orange Pi 5 (RK3588S, `sbc_boot_opi5`), the Jetson Nano (Tegra X1, `sbc_boot_nano`), the
 //! Jetson Orin Nano (Tegra234, `sbc_boot_orin_gpu_demo`) and the ESP32-S31 (`sbc_boot_s31`). Single-threaded: one machine per module instance, driven from a Web
 //! Worker. Exports for devices only one board has (the
@@ -440,11 +441,12 @@ pub unsafe extern "C" fn sbc_boot_opi1(ram_mb: u32, k: *const u8, klen: usize, d
     0
 }
 
-/// An Orange Pi RV as the CLI's `--board orangepi-rv` builds it: an HDMI monitor at the mode
-/// `sbc_kms` picked (720p by default), user networking, the USB keyboard and tablet.
-fn opirv_machine(ram_bytes: usize) -> starfive_jh7110::Machine {
+/// A JH7110 board as the CLI's `--board orangepi-rv` or `--board visionfive2` builds it: an HDMI
+/// monitor at the mode `sbc_kms` picked (720p by default), user networking, the USB keyboard and
+/// tablet.
+fn opirv_machine(board: starfive_jh7110::Board, ram_bytes: usize) -> starfive_jh7110::Machine {
     use starfive_jh7110::display::{Display, Mode};
-    let mut m = starfive_jh7110::Machine::new(ram_bytes);
+    let mut m = starfive_jh7110::Machine::with_board(board, ram_bytes);
     let (w, h) = KMS.with(|c| c.get());
     m.soc.display = Display::new(Mode::find(w, h).unwrap_or(Mode::MODES[0]));
     m.connect_network(false, false);
@@ -458,6 +460,21 @@ fn opirv_machine(ram_bytes: usize) -> starfive_jh7110::Machine {
 #[no_mangle]
 pub unsafe extern "C" fn sbc_boot_opirv(ram_mb: u32, f: *const u8, flen: usize, k: *const u8, klen: usize, d: *const u8, dlen: usize,
                                         i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
+    boot_jh7110(starfive_jh7110::Board::OrangePiRv, ram_mb, f, flen, k, klen, d, dlen, i, ilen, c, clen)
+}
+
+/// StarFive VisionFive 2 v1.3B: the same as `sbc_boot_opirv` (the same SoC, OpenSBI and kernel),
+/// with the board's own device tree (`jh7110-starfive-visionfive-2-v1.3b.dtb`) and its devices:
+/// a PHY on both Ethernet ports, the empty eMMC socket, no Wi-Fi. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn sbc_boot_vf2(ram_mb: u32, f: *const u8, flen: usize, k: *const u8, klen: usize, d: *const u8, dlen: usize,
+                                      i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
+    boot_jh7110(starfive_jh7110::Board::VisionFive2, ram_mb, f, flen, k, klen, d, dlen, i, ilen, c, clen)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn boot_jh7110(board: starfive_jh7110::Board, ram_mb: u32, f: *const u8, flen: usize, k: *const u8, klen: usize, d: *const u8,
+                      dlen: usize, i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
     let firmware = std::slice::from_raw_parts(f, flen).to_vec();
     let kernel = std::slice::from_raw_parts(k, klen).to_vec();
     let dtb = std::slice::from_raw_parts(d, dlen).to_vec();
@@ -465,7 +482,7 @@ pub unsafe extern "C" fn sbc_boot_opirv(ram_mb: u32, f: *const u8, flen: usize, 
     let cmdline = if clen > 0 { String::from_utf8_lossy(std::slice::from_raw_parts(c, clen)).into_owned() } else {
         starfive_jh7110::boot::DEFAULT_CMDLINE.to_string()
     };
-    let mut m = opirv_machine((ram_mb as usize) << 20);
+    let mut m = opirv_machine(board, (ram_mb as usize) << 20);
     if starfive_jh7110::boot::boot_linux(&mut m, &firmware, &kernel, &dtb, initrd.as_deref(), &cmdline).is_err() { return -1; }
     for h in smp() + 1..m.harts.len() { m.state[h] = starfive_jh7110::HartState::Off; }
     ST.with(|s| *s.borrow_mut() = Some(State::new(Board::OrangePiRv(Box::new(m), firmware, (kernel, dtb, initrd, cmdline)), Some(0.0))));
@@ -674,10 +691,10 @@ fn s31_run(m: &mut esp32s31::Machine, rx: &mut std::collections::VecDeque<u8>, b
 
 /// Which board is running: 0 none, 1 the Pi 4, 2 the Tinker Board, 3 the Orange Pi One, 4 the
 /// Orange Pi RV, 5 the Orange Pi 5, 6 the ESP32-S31, 7 the Jetson Nano, 8 the Jetson Orin Nano,
-/// 9 the Raspberry Pi 3.
+/// 9 the Raspberry Pi 3, 10 the VisionFive 2.
 #[no_mangle]
 pub extern "C" fn sbc_board() -> u32 {
-    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(..) => 4, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(..) => 8 }).unwrap_or(0)
+    with(|s| match s.m { Board::Pi(_) => 1, Board::Pi3(..) => 9, Board::Tinker(..) => 2, Board::OrangePiOne(..) => 3, Board::OrangePiRv(ref m, ..) => if m.soc.board == starfive_jh7110::Board::VisionFive2 { 10 } else { 4 }, Board::OrangePi5(..) => 5, Board::Esp32S31(..) => 6, Board::JetsonNano(..) => 7, Board::JetsonOrinNano(..) => 8 }).unwrap_or(0)
 }
 
 /// Turn the Jetson Nano's shader JIT on (1) or off (0) (maxwell-shader/src/jit); returns whether
@@ -1060,7 +1077,7 @@ fn opi1_restart(old: &allwinner_h3::Machine, how: &mut DirectBoot) -> Option<Boa
 
 /// Start an Orange Pi RV again from what it was booted with (after `reboot`).
 fn opirv_restart(old: &starfive_jh7110::Machine, firmware: &mut Vec<u8>, how: &mut DirectBoot) -> Option<Board> {
-    let mut m = opirv_machine(old.soc.ram.mem.len());
+    let mut m = opirv_machine(old.soc.board, old.soc.ram.mem.len());
     let firmware = std::mem::take(firmware);
     let (kernel, dtb, initrd, cmdline) = std::mem::take(how);
     starfive_jh7110::boot::boot_linux(&mut m, &firmware, &kernel, &dtb, initrd.as_deref(), &cmdline).ok()?;

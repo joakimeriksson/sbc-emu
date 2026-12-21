@@ -8,7 +8,7 @@ slot, HDMI, the VL805 USB 3.0 controller on PCIe0, the M.2 slot on PCIe1, the AX
 the SPI NOR flash and the audio outputs are the same code. What differs is how the board is
 wired, and that is all this board adds (`starfive_jh7110::Board::VisionFive2`).
 
-Experimental.
+Experimental. It also runs in the browser (below).
 
 ## What works
 
@@ -185,6 +185,21 @@ sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $G/Image \
     --script scripts/orangepi-rv-gpu.txt      # or orangepi-rv-gpu-vkcube.txt with --hdmi-mode 640x480
 ```
 
+## In the browser
+
+`web/board.html?b=visionfive2` boots the board in a browser tab: the WebAssembly build of the
+same machine (`wasm/`, `sbc_boot_vf2`) with 1 GiB of RAM, booting the Orange Pi RV page's
+OpenSBI, Alpine kernel and initramfs (the files are shared: `web/assets/orangepi-rv`) with this
+board's own device tree (`web/assets/visionfive2`). The initramfs's prompt names the board it
+runs on (`visionfive2#`, from the device tree's model). Linux finds both Ethernet ports; the
+first is on the browser's isolated network (DHCP, DNS and local services: `udhcpc` works).
+
+```sh
+scripts/visionfive2-fixture.sh && tools/wasm-build.sh   # stages web/assets/orangepi-rv and visionfive2
+tools/serve.py; open 'http://127.0.0.1:8791/board.html?b=visionfive2'
+SBC_BOARD=visionfive2 node tools/wasm-smoke-opirv.mjs   # the same boot, headless: the model, eth0 and eth1
+```
+
 ## How it differs from the Orange Pi RV
 
 - **Board EEPROM** (24C04 on I2C5): vendor `StarFive Technology Co., Ltd.`, product ID
@@ -214,7 +229,6 @@ sbc-emu run --board visionfive2 --firmware $F/fw_dynamic.bin --kernel $G/Image \
   under StarFive's Debian, above). That kernel does not build `powervr`; the GPU is tested
   on the GPU kernel above. The SPI flash boot (`--spi-flash`): the same code as on the
   Orange Pi RV, not tested on this board.
-- Not on the browser page.
 - Compared with a real 8 GB v1.3B running StarFive's Debian (its kernel log, memory map and
   device tree): the product ID in its device tree has this EEPROM's format, with `D008` for its
   8 GB, and the eMMC socket, the PHYs, the PCIe links, USB0's mode and the PMIC match. Not

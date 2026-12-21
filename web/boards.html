@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>sbc-emu: single-board computers emulated in Rust</title>
-<meta name="description" content="Eight single-board computers emulated instruction by instruction in Rust, running their own operating systems unmodified. All of them boot in your browser.">
+<meta name="description" content="Nine single-board computers emulated instruction by instruction in Rust, running their own operating systems unmodified. All of them boot in your browser.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Barlow+Condensed:wght@500;600;700;800&display=swap" rel="stylesheet">
@@ -211,6 +211,19 @@
       <rect class="ram" x="42" y="38" width="20" height="8" rx=".8"/><text class="lbl s" x="52" y="42.8">M.2</text>
     </symbol>
 
+    <symbol id="b-vf2" viewBox="0 0 100 72">
+      <rect class="pcb" x=".3" y=".3" width="99.4" height="71.4" rx="3"/>
+      <circle class="hole" cx="3.5" cy="3.5" r="1.4"/><circle class="hole" cx="76" cy="3.5" r="1.4"/><circle class="hole" cx="3.5" cy="68.5" r="1.4"/><circle class="hole" cx="76" cy="68.5" r="1.4"/>
+      <rect class="hdr" transform="translate(12 1)" width="50.8" height="5.08"/>
+      <path class="trace" d="M46 31h4M46 37h4M37 42v14M28 33h-6l-3 3v12M63 30h6l4-4h8M63 36h8l3 3h7"/>
+      <rect class="chip" x="28" y="24" width="18" height="18" rx=".6"/><text class="lbl" x="37" y="32.6">JH7110</text><text class="lbl s" x="37" y="35.8">RISC-V</text>
+      <rect class="ram" x="50" y="26" width="13" height="14" rx=".5"/>
+      <rect class="ram" x="9" y="20" width="10" height="13" rx=".5"/><text class="lbl s" x="14" y="27.2">eMMC</text>
+      <rect class="port" x="81" y="4" width="18.7" height="15.5" rx=".6"/><rect class="port" x="81" y="21.5" width="18.7" height="15.5" rx=".6"/>
+      <rect class="port" x="82" y="39.5" width="17.7" height="14" rx=".6"/><rect class="port" x="82" y="55.5" width="17.7" height="14" rx=".6"/>
+      <rect class="port" x="8" y="64.5" width="9" height="7.2" rx="2.5"/><rect class="port" x="23" y="65" width="15" height="6.7" rx="1"/><rect class="port" x="44" y="63" width="7" height="8.7" rx="3.5"/>
+    </symbol>
+
     <symbol id="b-tinker" viewBox="0 0 85 56">
       <rect class="pcb" x=".3" y=".3" width="84.4" height="55.4" rx="3"/>
       <circle class="hole" cx="3.5" cy="3.5" r="1.4"/><circle class="hole" cx="61.5" cy="3.5" r="1.4"/><circle class="hole" cx="3.5" cy="52.5" r="1.4"/><circle class="hole" cx="61.5" cy="52.5" r="1.4"/>
@@ -277,17 +290,17 @@
       <div class="actions">
         <a class="pad-btn" href="hello.html"><span class="via" aria-hidden="true"></span>Power on a Raspberry Pi 4</a>
         <a class="quiet" href="gpu.html">3D on its GPU</a>
-        <a class="quiet" href="#boards">See all eight boards</a>
+        <a class="quiet" href="#boards">See all nine boards</a>
       </div>
     </div>
     <div>
       <a class="film" href="https://www.youtube.com/watch?v=LDYEcrK_I24"><img src="film-thumbnail.jpg" width="960" height="540" alt="">The 0.1.0 announcement film, 70 seconds, on YouTube</a>
-      <p>sbc-emu runs each board’s own operating system, unmodified, on CPU cores and SoC models written from scratch in Rust. All eight boot right here, compiled to WebAssembly and running on your computer, not on a server.</p>
+      <p>sbc-emu runs each board’s own operating system, unmodified, on CPU cores and SoC models written from scratch in Rust. All nine boot right here, compiled to WebAssembly and running on your computer, not on a server.</p>
       <dl class="tally">
-        <dt>8</dt><dd>boards</dd>
+        <dt>9</dt><dd>boards</dd>
         <dt>4</dt><dd>instruction sets</dd>
         <dt>7</dt><dd>GPUs</dd>
-        <dt>8</dt><dd>boot in your browser</dd>
+        <dt>9</dt><dd>boot in your browser</dd>
       </dl>
     </div>
   </section>
@@ -299,10 +312,11 @@
       <li><a class="unit on" href="#pi3" style="--w:85;--i:1"><svg viewBox="0 0 85 56" aria-hidden="true"><use href="#b-pi3"/><circle class="glow" cx="5" cy="42" r="4"/><circle class="led" cx="5" cy="42" r="1.1"/></svg>Raspberry Pi 3</a></li>
       <li><a class="unit on" href="#orangepi-one" style="--w:69;--i:2"><svg viewBox="0 0 69 48" aria-hidden="true"><use href="#b-opi1"/><circle class="glow" cx="5" cy="37" r="4"/><circle class="led" cx="5" cy="37" r="1.1"/></svg>Orange Pi One</a></li>
       <li><a class="unit on" href="#orangepi-rv" style="--w:89;--i:3"><svg viewBox="0 0 89 56" aria-hidden="true"><use href="#b-rv"/><circle class="glow" cx="5" cy="42" r="4"/><circle class="led" cx="5" cy="42" r="1.1"/></svg>Orange Pi RV</a></li>
-      <li><a class="unit on" href="#tinkerboard" style="--w:85;--i:4"><svg viewBox="0 0 85 56" aria-hidden="true"><use href="#b-tinker"/><circle class="glow" cx="5" cy="44" r="4"/><circle class="led" cx="5" cy="44" r="1.1"/></svg>Tinker Board S</a></li>
-      <li><a class="unit on" href="#orangepi5" style="--w:100;--i:5"><svg viewBox="0 0 100 62" aria-hidden="true"><use href="#b-opi5"/><circle class="glow" cx="6" cy="48" r="4"/><circle class="led" cx="6" cy="48" r="1.1"/></svg>Orange Pi 5</a></li>
-      <li><a class="unit on" href="#jetson-nano" style="--w:100;--i:6"><svg viewBox="0 0 100 80" aria-hidden="true"><use href="#b-nano"/><circle class="glow" cx="6" cy="64" r="4"/><circle class="led" cx="6" cy="64" r="1.1"/></svg>Jetson Nano</a></li>
-      <li><a class="unit on" href="#esp32s31" style="--w:26;--i:7"><svg viewBox="0 0 26 58" aria-hidden="true"><use href="#b-s31"/><circle class="glow" cx="13" cy="29" r="4"/><circle class="led" cx="13" cy="29" r="1.1"/></svg>ESP32-S31</a></li>
+      <li><a class="unit on" href="#visionfive2" style="--w:100;--i:4"><svg viewBox="0 0 100 72" aria-hidden="true"><use href="#b-vf2"/><circle class="glow" cx="6" cy="58" r="4"/><circle class="led" cx="6" cy="58" r="1.1"/></svg>VisionFive 2</a></li>
+      <li><a class="unit on" href="#tinkerboard" style="--w:85;--i:5"><svg viewBox="0 0 85 56" aria-hidden="true"><use href="#b-tinker"/><circle class="glow" cx="5" cy="44" r="4"/><circle class="led" cx="5" cy="44" r="1.1"/></svg>Tinker Board S</a></li>
+      <li><a class="unit on" href="#orangepi5" style="--w:100;--i:6"><svg viewBox="0 0 100 62" aria-hidden="true"><use href="#b-opi5"/><circle class="glow" cx="6" cy="48" r="4"/><circle class="led" cx="6" cy="48" r="1.1"/></svg>Orange Pi 5</a></li>
+      <li><a class="unit on" href="#jetson-nano" style="--w:100;--i:7"><svg viewBox="0 0 100 80" aria-hidden="true"><use href="#b-nano"/><circle class="glow" cx="6" cy="64" r="4"/><circle class="led" cx="6" cy="64" r="1.1"/></svg>Jetson Nano</a></li>
+      <li><a class="unit on" href="#esp32s31" style="--w:26;--i:8"><svg viewBox="0 0 26 58" aria-hidden="true"><use href="#b-s31"/><circle class="glow" cx="13" cy="29" r="4"/><circle class="led" cx="13" cy="29" r="1.1"/></svg>ESP32-S31</a></li>
     </ul>
     <p class="legend"><span><i aria-hidden="true"></i>Boots in your browser, on this site</span></p>
   </section>
@@ -395,6 +409,25 @@
       </div>
     </article>
 
+    <article class="sheet live" id="visionfive2">
+      <div class="art"><svg viewBox="0 0 100 72" style="--w:100" aria-hidden="true"><use href="#b-vf2"/><circle class="glow" cx="6" cy="58" r="4"/><circle class="led" cx="6" cy="58" r="1.1"/></svg></div>
+      <div>
+        <h3>VisionFive 2</h3>
+        <p class="status"><i aria-hidden="true"></i>Boots in your browser</p>
+        <dl class="spec">
+          <div><dt>SoC</dt><dd>StarFive JH7110</dd></div>
+          <div><dt>CPU</dt><dd>4 × SiFive U74</dd></div>
+          <div><dt>Instruction set</dt><dd>64-bit RISC-V</dd></div>
+          <div><dt>GPU</dt><dd>PowerVR BXE-4-32: Mesa’s Vulkan and StarFive’s own driver</dd></div>
+        </dl>
+        <p>The same SoC as the Orange Pi RV, wired as StarFive’s own v1.3B board. From the SD card, U-Boot SPL reads the board’s EEPROM to pick its device tree, then OpenSBI and U-Boot boot Alpine’s mainline kernel or StarFive’s Debian with its GNOME login screen, unmodified. Two Gigabit Ethernet ports, USB 3.0, an NVMe SSD and HDMI with audio. Under StarFive’s closed GPU driver, a test program draws the same image as on a real board.</p>
+        <div class="run">
+          <a class="pad-btn" href="board.html?b=visionfive2"><span class="via" aria-hidden="true"></span>Power on</a>
+          <small>OpenSBI and Alpine’s mainline kernel, with the board’s own device tree, boot from scratch to a serial shell in about five seconds. A 17 MB download.</small>
+        </div>
+      </div>
+    </article>
+
     <article class="sheet live" id="tinkerboard">
       <div class="art"><svg viewBox="0 0 85 56" style="--w:85" aria-hidden="true"><use href="#b-tinker"/><circle class="glow" cx="5" cy="44" r="4"/><circle class="led" cx="5" cy="44" r="1.1"/></svg></div>
       <div>
@@ -479,7 +512,7 @@
     <div class="cores">
       <div class="core"><h3>64-bit Arm</h3><code>arm-a64</code><p><strong>Raspberry Pi 4, Orange Pi 5, Jetson Nano.</strong> ARMv8-A with FP and NEON, exact to Arm’s rounding and NaN rules. A block JIT to AArch64 and x86-64 natively, and to WebAssembly in the browser.</p></div>
       <div class="core"><h3>32-bit Arm</h3><code>arm-a32</code><p><strong>Orange Pi One, Tinker Board S</strong>, and 32-bit programs on the Pi 4. A32, Thumb-2, VFPv4 and NEON, with JITs to AArch64, x86-64 and WebAssembly.</p></div>
-      <div class="core"><h3>64-bit RISC-V</h3><code>riscv64</code><p><strong>Orange Pi RV.</strong> RV64GC with the U74’s bit-manipulation extensions and Sv39 paging, under real OpenSBI. A block JIT to AArch64 and x86-64 natively, and to WebAssembly in the browser.</p></div>
+      <div class="core"><h3>64-bit RISC-V</h3><code>riscv64</code><p><strong>Orange Pi RV and VisionFive 2.</strong> RV64GC with the U74’s bit-manipulation extensions and Sv39 paging, under real OpenSBI. A block JIT to AArch64 and x86-64 natively, and to WebAssembly in the browser.</p></div>
       <div class="core"><h3>32-bit RISC-V</h3><code>riscv-rv32</code><p><strong>ESP32-S31.</strong> RV32IMAC with machine, supervisor and user modes and Sv32 paging, from the esp32sim project. A block JIT to AArch64 and x86-64 natively, and to WebAssembly in the browser.</p></div>
     </div>
   </section>

@@ -201,7 +201,8 @@ The whole board in one run, on Xunlong's kernel (`scripts/orangepi-rv-board.txt`
 `web/board.html?b=orangepi-rv` boots the board in a browser tab: the WebAssembly build of the same
 machine (`wasm/`, `sbc_boot_opirv`) with OpenSBI, Alpine's mainline kernel and device tree and a
 small initramfs (`scripts/orangepi-rv-fixture.sh` writes it to `cache/orangepi-rv/web/initramfs.cpio.gz`: Ethernet
-and USB HID modules, no Wi-Fi, audio or SD), to a shell on the serial console. The browser's
+and USB HID modules, no Wi-Fi, audio or SD), to a shell on the serial console. The VisionFive 2's
+page boots the same files with its own device tree ([visionfive2.md](visionfive2.md)). The browser's
 network is isolated (DHCP, DNS and local services: `udhcpc` and `ping 10.0.2.2` work).
 
 ```sh

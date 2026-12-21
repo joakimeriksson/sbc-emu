@@ -8,7 +8,8 @@
 #                                   SD/Ethernet/USB HID/Wi-Fi/audio modules, the BCM43456 firmware,
 #                                   iw, aplay and speaker-test
 #   OUT/web/initramfs.cpio.gz       the same without Wi-Fi, audio and SD: Ethernet and USB HID
-#                                   modules only, for the browser demo (web/board.html?b=orangepi-rv)
+#                                   modules only, for the browser demos (web/board.html?b=orangepi-rv
+#                                   and ?b=visionfive2; the prompt names the board)
 # Usage: scripts/orangepi-rv-fixture.sh [OUT]   (default cache/orangepi-rv)
 # Downloads are verified against SHA-256; Alpine eventually removes superseded
 # package versions, so update the pins together.
@@ -175,7 +176,9 @@ exec </dev/console >/dev/console 2>&1
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t tmpfs tmpfs /tmp
-export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin PS1='orangepi-rv# '
+# the same initramfs boots the VisionFive 2's page (the same SoC): its prompt names the board
+case $(tr -d '\0' < /proc/device-tree/model) in *VisionFive*) prompt=visionfive2 ;; *) prompt=orangepi-rv ;; esac
+export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin PS1="$prompt# "
 # Gigabit Ethernet (stmmac, the StarFive glue, the Motorcomm PHY) and the USB keyboard and
 # tablet on the VL805 are modules
 modprobe dwmac-starfive 2>/dev/null; modprobe motorcomm 2>/dev/null; modprobe af_packet 2>/dev/null
