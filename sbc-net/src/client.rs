@@ -43,6 +43,12 @@ pub struct Client {
     xid: u32,
     last_arp_us: u64,
     pub nat: Nat,
+    /// datagrams from this host to the board (`send_udp`): source port, board port, payload
+    outbox: std::collections::VecDeque<(u16, u16, Vec<u8>)>,
+    /// the ports `send_udp` sent from, and what the board sent back to them (`recv_udp`): this
+    /// host's port, the board's, payload
+    local_ports: Vec<u16>,
+    inbox: std::collections::VecDeque<(u16, u16, Vec<u8>)>,
     pub log: bool,
     /// leases taken, ARP and ping answers given, board connections refused
     pub leases: u64,
@@ -72,6 +78,9 @@ impl Client {
             xid: 0x5bc0_e700,
             last_arp_us: 0,
             nat: Nat::new(log),
+            outbox: std::collections::VecDeque::new(),
+            local_ports: Vec::new(),
+            inbox: std::collections::VecDeque::new(),
             log,
             leases: 0,
             arp_replies: 0,
@@ -94,10 +103,39 @@ impl Client {
         self.dhcp = Dhcp::Down;
         self.ip = None;
         self.board_mac = None;
+        self.outbox.clear();
+        self.inbox.clear();
     }
 
     pub fn bound(&self) -> bool {
         matches!(self.dhcp, Dhcp::Bound(..))
+    }
+
+    /// Most datagrams `send_udp` keeps waiting for the link.
+    pub const OUTBOX: usize = 64;
+
+    /// A UDP datagram from this host's port `sport` to the board's port `dport`, sent at the next
+    /// `poll` once the link has a lease and the board's MAC is known: the way in for a host with
+    /// no sockets to forward (the browser, where duck-sim's page is a gamepad on the Microduck's
+    /// `netpadd`). The oldest is dropped past `OUTBOX` waiting; false when this one was.
+    pub fn send_udp(&mut self, sport: u16, dport: u16, payload: &[u8]) -> bool {
+        if self.dhcp == Dhcp::Down || payload.len() > 1472 {
+            return false;
+        }
+        if self.outbox.len() >= Self::OUTBOX {
+            self.outbox.pop_front();
+        }
+        if !self.local_ports.contains(&sport) && self.local_ports.len() < 16 {
+            self.local_ports.push(sport);
+        }
+        self.outbox.push_back((sport, dport, payload.to_vec()));
+        true
+    }
+
+    /// The oldest datagram the board sent to a port `send_udp` sent from: (this host's port, the
+    /// board's port, payload). At most `OUTBOX` wait; the oldest go first.
+    pub fn recv_udp(&mut self) -> Option<(u16, u16, Vec<u8>)> {
+        self.inbox.pop_front()
     }
 
     /// Timers: DHCP retries and renewals, the forwards' traffic; returns frames for the board.
@@ -127,7 +165,13 @@ impl Client {
         }
         let Some(ip) = self.ip else { return out };
         match self.board_mac {
-            Some(mac) => out.extend(self.nat.poll(now_us, Some((mac, self.board_ip)), ip)),
+            Some(mac) => {
+                out.extend(self.nat.poll(now_us, Some((mac, self.board_ip)), ip));
+                for (sport, dport, payload) in std::mem::take(&mut self.outbox) {
+                    let udp = udp_packet(&ip, &self.board_ip, sport, dport, &payload);
+                    out.push(ethernet(&mac, &self.mac, 0x0800, &ip_packet(17, &ip, &self.board_ip, &udp)));
+                }
+            }
             // the forwards need the board's MAC: ask for it once a second until it is known
             None if now_us.wrapping_sub(self.last_arp_us) >= 1_000_000 => {
                 self.last_arp_us = now_us;
@@ -205,7 +249,13 @@ impl Client {
             // an answer to a UDP forward's client (the board's side of `Nat::add_udp_forward`)
             17 if to_us && body.len() >= 8 => {
                 let len = usize::from(be16(&body[4..6])).clamp(8, body.len());
-                self.nat.udp_forward_reply(be16(&body[2..4]), &body[8..len]);
+                let (sport, dport) = (be16(&body[0..2]), be16(&body[2..4]));
+                if !self.nat.udp_forward_reply(dport, &body[8..len]) && self.local_ports.contains(&dport) {
+                    if self.inbox.len() >= Self::OUTBOX {
+                        self.inbox.pop_front();
+                    }
+                    self.inbox.push_back((dport, sport, body[8..len].to_vec()));
+                }
                 Vec::new()
             }
             1 if to_us && body.len() >= 8 && body[0] == 8 => {
@@ -435,5 +485,42 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(be16(&out[0][12..14]), 0x0806);
         assert_eq!(&out[0][14 + 24..14 + 28], &BOARD);
+    }
+
+    #[test]
+    fn a_datagram_waits_for_the_lease_then_goes_to_the_board() {
+        let mut c = Client::new(BOARD, false);
+        assert!(!c.send_udp(5000, 4210, b"pad"), "the link is down");
+        let discover = c.link_up(0);
+        assert!(c.send_udp(5000, 4210, b"pad"));
+        assert!(c.poll(1000).is_empty(), "no lease yet: it waits");
+        let request = c.handle(&reply(&c, &discover[0], 2), 1000);
+        c.handle(&reply(&c, &request[0], 5), 1000);
+        let out = c.poll(2000);
+        assert_eq!(out.len(), 1, "sent once the board's MAC is known (it came with the lease)");
+        let f = &out[0];
+        assert_eq!(&f[..6], &BOARD_MAC);
+        assert_eq!(be16(&f[12..14]), 0x0800);
+        let ip = &f[14..34];
+        assert_eq!(ip[9], 17);
+        assert_eq!(&ip[12..16], &[192, 168, 55, 100]);
+        assert_eq!(&ip[16..20], &BOARD);
+        assert_eq!(checksum(ip, 0), 0, "a valid IPv4 header");
+        let udp = &f[34..];
+        assert_eq!((be16(&udp[0..2]), be16(&udp[2..4]), be16(&udp[4..6])), (5000, 4210, 11));
+        assert_eq!(transport_checksum(&[192, 168, 55, 100], &BOARD, 17, udp), 0, "a valid UDP checksum");
+        assert_eq!(&udp[8..], b"pad");
+        assert!(c.poll(3000).is_empty(), "sent only once");
+        // the board answers to that port: kept for recv_udp; to another port: dropped
+        for (to, from) in [(5000u16, 4210u16), (6000, 4210)] {
+            let udp = udp_packet(&BOARD, &[192, 168, 55, 100], from, to, b"ok");
+            c.handle(&ethernet(&c.mac.clone(), &BOARD_MAC, 0x0800, &ip_packet(17, &BOARD, &[192, 168, 55, 100], &udp)), 3000);
+        }
+        assert_eq!(c.recv_udp(), Some((5000, 4210, b"ok".to_vec())));
+        assert_eq!(c.recv_udp(), None, "nothing sent from 6000: not ours");
+        for i in 0..Client::OUTBOX + 3 { c.send_udp(5000, 4210, &[i as u8]); }
+        let out = c.poll(4000);
+        assert_eq!(out.len(), Client::OUTBOX, "the oldest are dropped");
+        assert_eq!(out[0][14 + 20 + 8], 3);
     }
 }

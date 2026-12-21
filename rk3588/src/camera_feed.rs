@@ -111,6 +111,44 @@ pub fn header(h: &[u8; 16]) -> Result<Header, String> {
     }
 }
 
+impl Header {
+    /// How many payload bytes follow this header.
+    pub fn body_len(&self) -> usize {
+        match *self {
+            Header::Picture { len, .. } | Header::Depth { len } | Header::Nfc { len, .. } | Header::Sound { len, .. } => len,
+            Header::Head => 40,
+            Header::Button(_) => 0,
+        }
+    }
+}
+
+/// Put one message (its checked header and `body_len` bytes of payload) into `feeds`: the socket
+/// thread's work, and in the browser the page's (`sbc_duck_feed`).
+pub fn apply(feeds: &Feeds, msg: Header, body: Vec<u8>) {
+    match msg {
+        Header::Picture { w, h, seq, .. } => *feeds.picture.lock().unwrap() = Some(Arc::new(Picture { w, h, rgb: body, seq })),
+        Header::Depth { .. } => {
+            let mm: [u16; 64] = std::array::from_fn(|i| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]));
+            *feeds.depth.lock().unwrap() = Some(mm);
+        }
+        Header::Nfc { antenna, .. } => {
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let mut g = feeds.nfc.lock().unwrap();
+            g.0 = g.0.wrapping_add(1);
+            g.1 = (antenna != 0).then_some((antenna, text));
+        }
+        Header::Button(pressed) => feeds.button.store(pressed, std::sync::atomic::Ordering::Relaxed),
+        Header::Head => {
+            let f: [f64; 10] = std::array::from_fn(|i| f64::from(f32::from_le_bytes(body[4 * i..4 * i + 4].try_into().unwrap())));
+            *feeds.head.lock().unwrap() = Some(HeadMotion { quat: [f[0], f[1], f[2], f[3]], gyro: [f[4], f[5], f[6]], accel: [f[7], f[8], f[9]] });
+        }
+        Header::Sound { rate, .. } => {
+            let samples: Vec<i16> = body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            feeds.mic.lock().unwrap().push(rate, &samples);
+        }
+    }
+}
+
 /// Connect to `spec` (`tcp:HOST:PORT`, or `HOST:PORT`) and keep its latest of everything in the
 /// returned feeds, reconnecting when the world restarts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,37 +236,11 @@ pub fn connect(spec: &str) -> Result<Feeds, String> {
                             break;
                         }
                     };
-                    let len = match msg {
-                        Header::Picture { len, .. } | Header::Depth { len } | Header::Nfc { len, .. } | Header::Sound { len, .. } => len,
-                        Header::Head => 40,
-                        Header::Button(_) => 0,
-                    };
-                    let mut body = vec![0u8; len];
+                    let mut body = vec![0u8; msg.body_len()];
                     if s.read_exact(&mut body).is_err() {
                         break;
                     }
-                    match msg {
-                        Header::Picture { w, h, seq, .. } => *out.picture.lock().unwrap() = Some(Arc::new(Picture { w, h, rgb: body, seq })),
-                        Header::Depth { .. } => {
-                            let mm: [u16; 64] = std::array::from_fn(|i| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]));
-                            *out.depth.lock().unwrap() = Some(mm);
-                        }
-                        Header::Nfc { antenna, .. } => {
-                            let text = String::from_utf8_lossy(&body).into_owned();
-                            let mut g = out.nfc.lock().unwrap();
-                            g.0 = g.0.wrapping_add(1);
-                            g.1 = (antenna != 0).then_some((antenna, text));
-                        }
-                        Header::Button(pressed) => out.button.store(pressed, std::sync::atomic::Ordering::Relaxed),
-                        Header::Head => {
-                            let f: [f64; 10] = std::array::from_fn(|i| f64::from(f32::from_le_bytes(body[4 * i..4 * i + 4].try_into().unwrap())));
-                            *out.head.lock().unwrap() = Some(HeadMotion { quat: [f[0], f[1], f[2], f[3]], gyro: [f[4], f[5], f[6]], accel: [f[7], f[8], f[9]] });
-                        }
-                        Header::Sound { rate, .. } => {
-                            let samples: Vec<i16> = body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-                            out.mic.lock().unwrap().push(rate, &samples);
-                        }
-                    }
+                    apply(&out, msg, body);
                 }
                 eprintln!("[camera] the camera feed on {addr} closed");
             }
