@@ -968,16 +968,13 @@ pub(crate) fn psci_call(f: u32, x1: u64, n: usize, off: impl Fn(usize) -> bool) 
 const SNAP_MAGIC: &[u8; 8] = b"SBCPI5S1";
 /// The layout inside (raise it when what is saved changes). v2: `pcie2`, the RP1, MIP0 and the
 /// network. v3: each USB host's second USB 2.0 root port (and a USB stick on it, `--usb-drive`,
-/// with its copy-on-write overlay).
-const SNAP_TAG: &str = "pi5-machine-v3";
+/// with its copy-on-write overlay). v4: the Asimov 1 head's HAT and its USB sound card (when
+/// the machine has them), and what each core last read from the counter, and its floor.
+const SNAP_TAG: &str = "pi5-machine-v4";
 
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
     pub fn save(&self) -> Result<Vec<u8>, String> {
-        // the PCM2900C (a USB sound card) and the HAT's watch are not in the snapshot format
-        if self.soc.hat.is_some() {
-            return Err("snapshots of the Asimov 1 head (asimov-head) are not implemented: its USB sound card is not in the snapshot format".into());
-        }
         let mut w = emu_core::snap::W::default();
         w.tag(SNAP_TAG);
         w.u32(self.revision);
@@ -987,6 +984,9 @@ impl Machine {
             w.u8(match st { CoreState::Off => 0, CoreState::Run => 1, CoreState::Wfi => 2, CoreState::Wfe => 3 });
             c.save_state(&mut w);
         }
+        // the counter's reads (a core never reads behind another core's last read): restored,
+        // the cores read the counter as they would have
+        for c in &self.cpus { w.u64(c.sys.counter_read_ns); w.u64(c.sys.counter_floor_ns); }
         self.soc.gic.save_state(&mut w);
         self.soc.uart.save_state(&mut w);
         self.soc.mbox.save_state(&mut w);
@@ -1004,6 +1004,7 @@ impl Machine {
         self.soc.mip.save_state(&mut w);
         emu_core::snap::save_fitted(&mut w, &self.soc.net);
         w.u64(self.soc.next_net_poll);
+        emu_core::snap::save_fitted(&mut w, &self.soc.hat);
         emu_core::snap::save_ram(&mut w, &self.soc.ram);
         let mut out = SNAP_MAGIC.to_vec();
         out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&w.0, 1));
@@ -1042,8 +1043,7 @@ impl Machine {
             self.state[k] = match r.u8().map_err(e)? { 0 => CoreState::Off, 2 => CoreState::Wfi, 3 => CoreState::Wfe, _ => CoreState::Run };
             self.cpus[k].load_state(&mut r).map_err(e)?;
         }
-        // what the cores read from the counter before the snapshot is not in it
-        arm_a64::sysreg::counter_reads_after_restore(&mut self.cpus, now);
+        for c in self.cpus.iter_mut() { (c.sys.counter_read_ns, c.sys.counter_floor_ns) = (r.u64().map_err(e)?, r.u64().map_err(e)?); }
         self.cpus[0].jit = jit;
         self.soc.gic.load_state(&mut r).map_err(e)?;
         self.soc.uart.load_state(&mut r).map_err(e)?;
@@ -1062,6 +1062,7 @@ impl Machine {
         self.soc.mip.load_state(&mut r).map_err(e)?;
         emu_core::snap::load_fitted(&mut r, &mut self.soc.net, "a network (--net local or nat)").map_err(e)?;
         self.soc.next_net_poll = r.u64().map_err(e)?;
+        emu_core::snap::load_fitted(&mut r, &mut self.soc.hat, "the Asimov 1 head's HAT (--board asimov-head)").map_err(e)?;
         emu_core::snap::load_ram(&mut r, &mut self.soc.ram).map_err(e)?;
         for c in self.cpus.iter_mut() { c.ram = self.soc.ram.as_mut_ptr(); c.ram_len = self.soc.ram.len() as u64; }
         self.next_check = 0;
@@ -1339,7 +1340,7 @@ mod tests {
     /// makes through the RP1's BAR1, at the time of the device access that made it (as each
     /// core thread's access calls `device_lines` with `--threads multi`); a tone's silence is a
     /// device deadline; the button's pull-up and its press; the PCM2900C on the second USB host;
-    /// snapshots refused.
+    /// a snapshot round trip.
     #[test]
     fn the_asimov_head_hat_on_the_rp1s_gpio() {
         let mut m = Machine::new(64 << 20, 1);
@@ -1382,7 +1383,21 @@ mod tests {
         m.soc.device_lines(deadline + 1_000);
         assert_eq!(m.soc.read32(pcie::MEM_CPU + 0xe_0008).unwrap() >> 4 & 1, 0, "pressed: low");
         assert_eq!(m.take_hat_events().iter().map(|e| (e.name, e.change)).collect::<Vec<_>>(), [("button", Level(false))]);
-        assert!(m.save().unwrap_err().contains("not implemented"));
+        // a snapshot keeps the HAT (its lines, the button's pull) and the sound card: restored
+        // into a fresh head it saves the same; the plain pi5 (no HAT) refuses it, and the other way
+        let snap = m.save().unwrap();
+        let mut n = Machine::new(64 << 20, 1);
+        n.wire_asimov_head();
+        n.restore(&snap).unwrap();
+        assert_eq!(n.save().unwrap(), snap, "the restored head saves the same snapshot");
+        assert_eq!(n.soc.read32(pcie::MEM_CPU + 0xe_0008).unwrap() >> 4 & 1, 0, "still pressed");
+        assert!(n.press_button(false));
+        n.soc.device_lines(deadline + 2_000);
+        assert_eq!(n.take_hat_events().iter().map(|e| (e.name, e.change)).collect::<Vec<_>>(), [("button", Level(true))], "the restored HAT knows the last level");
+        let e = Machine::new(64 << 20, 1).restore(&snap).unwrap_err();
+        assert!(e.contains("sound card"), "{e}");
+        let e = n.restore(&Machine::new(64 << 20, 1).save().unwrap()).unwrap_err();
+        assert!(e.contains("sound card"), "{e}");
         assert!(!Machine::new(64 << 20, 1).press_button(true), "the plain pi5 has no button");
     }
 }

@@ -131,9 +131,9 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
         // (--camera takes no value)
         let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
         serial_board::validate_options(&valued, &[&common[..], &["--audio-in", "--audio-out", "--camera-source"]].concat())?;
-        // the PCM2900C (a USB sound card) is not in the Pi 5's snapshot format
-        if arg(args, "--restore").is_some() || arg(args, "--snapshot").is_some() {
-            return Err("--restore, --snapshot: snapshots of this board are not implemented (its USB sound card is not in the snapshot format)".into());
+        // the USB camera is not in the Pi 5's snapshot format (the head's sound card and HAT are)
+        if args.iter().any(|a| a == "--camera") && (arg(args, "--restore").is_some() || arg(args, "--snapshot").is_some()) {
+            return Err("--restore, --snapshot: not with --camera (the USB camera is not in the snapshot format)".into());
         }
     } else {
         serial_board::validate_options(args, &common)?;
