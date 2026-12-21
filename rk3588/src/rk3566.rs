@@ -111,11 +111,17 @@ pub struct TcpPort {
     /// what the line is, for the report
     label: &'static str,
     stream: Option<std::net::TcpStream>,
-    /// bytes received that the UART had no room for yet
+    /// bytes received that the UART had no room for yet; past `QUEUE_MAX` the socket isn't read,
+    /// so TCP holds the server back
     pending: VecDeque<u8>,
+    /// bytes Linux sent that the socket hasn't taken yet; past `QUEUE_MAX` the oldest are dropped
+    /// (a UART's overrun), so a server that stops reading never stalls the machine
+    outq: VecDeque<u8>,
     retry_at: std::time::Instant,
     pub sent: u64,
     pub received: u64,
+    /// bytes dropped from `outq`
+    pub dropped: u64,
     pub connects: u32,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,10 +130,12 @@ impl TcpPort {
     pub fn connect(addr: &str) -> Result<Self, String> { Self::connect_as(addr, "UART2 (Dynamixel bus)") }
     /// The same for another line, named `label` in errors and the report.
     pub fn connect_as(addr: &str, label: &'static str) -> Result<Self, String> {
-        let mut p = Self { addr: addr.to_owned(), label, stream: None, pending: VecDeque::new(), retry_at: std::time::Instant::now(), sent: 0, received: 0, connects: 0 };
+        let mut p = Self { addr: addr.to_owned(), label, stream: None, pending: VecDeque::new(), outq: VecDeque::new(), retry_at: std::time::Instant::now(), sent: 0, received: 0, dropped: 0, connects: 0 };
         p.try_connect().map_err(|e| format!("{label} at {addr}: {e}"))?;
         Ok(p)
     }
+    /// The most either queue holds: a second of a 1 Mbaud line and then some.
+    pub const QUEUE_MAX: usize = 1 << 17;
     fn try_connect(&mut self) -> std::io::Result<()> {
         let s = std::net::TcpStream::connect(&self.addr)?;
         s.set_nodelay(true)?;
@@ -147,14 +155,24 @@ impl Port for TcpPort {
         let out = std::mem::take(&mut uart.out);
         let mut lost = false;
         if let Some(s) = self.stream.as_mut() {
-            if !out.is_empty() {
-                // a 1 Mbaud line's worth at a time is a few hundred bytes: the socket takes it
-                s.set_nonblocking(false).ok();
-                if s.write_all(&out).is_err() { lost = true; } else { self.sent += out.len() as u64; }
-                s.set_nonblocking(true).ok();
+            // never a blocking write: what the socket doesn't take now waits in `outq`
+            self.outq.extend(out);
+            if self.outq.len() > Self::QUEUE_MAX {
+                let n = self.outq.len() - Self::QUEUE_MAX;
+                self.outq.drain(..n);
+                self.dropped += n as u64;
+            }
+            while !self.outq.is_empty() {
+                match s.write(self.outq.as_slices().0) {
+                    Ok(0) => { lost = true; break; }
+                    Ok(n) => { self.outq.drain(..n); self.sent += n as u64; }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => { lost = true; break; }
+                }
             }
             let mut buf = [0u8; 1024];
-            loop {
+            while self.pending.len() < Self::QUEUE_MAX {
                 match s.read(&mut buf) {
                     Ok(0) => { lost = true; break; }
                     Ok(n) => { self.received += n as u64; self.pending.extend(&buf[..n]); }
@@ -164,14 +182,15 @@ impl Port for TcpPort {
                 }
             }
         }
-        if lost { self.stream = None; self.retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1); }
+        if lost { self.stream = None; self.outq.clear(); self.retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1); }
         while uart.rx_room() {
             let Some(b) = self.pending.pop_front() else { break };
             uart.input(b);
         }
     }
     fn report(&self) -> String {
-        format!("{} <-> tcp:{}: {} bytes sent, {} received, {}", self.label, self.addr, self.sent, self.received,
+        let dropped = if self.dropped > 0 { format!(" ({} dropped: the server wasn't reading)", self.dropped) } else { String::new() };
+        format!("{} <-> tcp:{}: {} bytes sent{dropped}, {} received, {}", self.label, self.addr, self.sent, self.received,
             if self.stream.is_some() { format!("connected ({} connection(s))", self.connects) } else { "disconnected".into() })
     }
 }
@@ -194,8 +213,10 @@ pub struct ClockedPort {
     stream: Option<std::net::TcpStream>,
     /// answers not yet due: (virtual time they have all arrived, bytes)
     inbox: VecDeque<(u64, Vec<u8>)>,
-    /// due bytes the receive FIFO had no room for yet
+    /// due bytes the receive FIFO had no room for yet; past `ANSWER_MAX` the newest are dropped
+    /// (`overrun`), as a FIFO overruns when Linux doesn't read
     pending: VecDeque<u8>,
+    pub overrun: u64,
     /// the burst Linux is still writing, and the virtual time of its latest byte: the 8250
     /// driver fills the FIFO a few bytes per interrupt, and one exchange per piece would cost a
     /// host round trip each (about 76 per 50 Hz tick, measured)
@@ -213,9 +234,12 @@ impl ClockedPort {
     /// The world hears the time at least this often (ns) while the bus is quiet, so a duck nobody
     /// is driving still falls, and the viewer still moves.
     pub const TIME_TICK: u64 = 10_000_000;
+    /// The longest answer taken from the peer (bytes): a 1 Mbaud bus carries about 2 KiB in one
+    /// 20 ms control tick, and the browser's bus allows 64 KiB too.
+    pub const ANSWER_MAX: usize = 65_536;
     /// Connect now, so a wrong address fails at start rather than silently.
     pub fn connect(addr: &str) -> Result<Self, String> {
-        let mut p = Self { addr: addr.to_owned(), stream: None, inbox: VecDeque::new(), pending: VecDeque::new(), outbuf: Vec::new(), out_at: 0, last_sent: 0,
+        let mut p = Self { addr: addr.to_owned(), stream: None, inbox: VecDeque::new(), pending: VecDeque::new(), overrun: 0, outbuf: Vec::new(), out_at: 0, last_sent: 0,
             retry_at: std::time::Instant::now(), sent: 0, received: 0, exchanges: 0, connects: 0 };
         p.try_connect().map_err(|e| format!("UART2 clocked bus at {addr}: {e}"))?;
         Ok(p)
@@ -241,7 +265,13 @@ impl ClockedPort {
         let mut head = [0u8; 8];
         s.read_exact(&mut head)?;
         let busy = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
-        let mut answer = vec![0u8; u32::from_le_bytes(head[4..].try_into().unwrap()) as usize];
+        // the peer's length, bounded as the browser's bus bounds it: a stray peer can't make the
+        // emulator allocate gigabytes (the error drops the link, which reconnects)
+        let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+        if len > Self::ANSWER_MAX {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a {len}-byte answer (at most {})", Self::ANSWER_MAX)));
+        }
+        let mut answer = vec![0u8; len];
         s.read_exact(&mut answer)?;
         Ok((busy, answer))
     }
@@ -251,7 +281,9 @@ impl Port for ClockedPort {
     fn pump(&mut self, uart: &mut Uart, now: u64) {
         while self.inbox.front().is_some_and(|(t, _)| *t <= now) {
             let (_, bytes) = self.inbox.pop_front().unwrap();
-            self.pending.extend(bytes);
+            let room = Self::ANSWER_MAX.saturating_sub(self.pending.len());
+            self.overrun += bytes.len().saturating_sub(room) as u64;
+            self.pending.extend(&bytes[..bytes.len().min(room)]);
         }
         while uart.rx_room() {
             let Some(b) = self.pending.pop_front() else { break };
@@ -284,7 +316,8 @@ impl Port for ClockedPort {
         }
     }
     fn report(&self) -> String {
-        format!("UART2 (Dynamixel bus) <-> clocked:{}: {} exchanges, {} bytes sent, {} received, {}", self.addr, self.exchanges, self.sent, self.received,
+        let overrun = if self.overrun > 0 { format!(" ({} dropped: Linux wasn't reading)", self.overrun) } else { String::new() };
+        format!("UART2 (Dynamixel bus) <-> clocked:{}: {} exchanges, {} bytes sent, {} received{overrun}, {}", self.addr, self.exchanges, self.sent, self.received,
             if self.stream.is_some() { format!("connected ({} connection(s))", self.connects) } else { "disconnected".into() })
     }
 }
@@ -445,5 +478,50 @@ impl Soc {
             if (self.gpio[bank].levels() >> pin) & 1 == pressed as u32 { self.gpio[bank].set_input(pin, Some(!pressed)); }
         }
         self.now = self.now.max(now);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A server that takes the connection and never reads: the port keeps pumping (no blocking
+    /// write), holds at most `QUEUE_MAX` bytes, and counts what it dropped.
+    #[test]
+    fn a_server_that_stops_reading_never_stalls_the_board() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut port = TcpPort::connect(&server.local_addr().unwrap().to_string()).unwrap();
+        let (_held, _) = server.accept().unwrap();
+        let mut uart = Uart::default();
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            uart.out = vec![0x55; 64 << 10];
+            port.pump(&mut uart, 0);
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "pumping took {:?}", t0.elapsed());
+        assert!(port.outq.len() <= TcpPort::QUEUE_MAX);
+        assert!(port.dropped > 0, "12.5 MiB against a server that reads nothing: some dropped");
+        assert!(port.stream.is_some(), "still connected");
+    }
+
+    /// A peer that answers with a length no bus carries is refused (the link drops and
+    /// reconnects), not allocated.
+    #[test]
+    fn a_clocked_answer_past_its_cap_is_refused() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let peer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = server.accept().unwrap();
+            let mut head = [0u8; 12];
+            s.read_exact(&mut head).unwrap();
+            let mut answer = 0u32.to_le_bytes().to_vec();
+            answer.extend_from_slice(&(3u32 << 30).to_le_bytes());
+            s.write_all(&answer).unwrap();
+        });
+        let mut port = ClockedPort::connect(&addr).unwrap();
+        let err = port.exchange(1_000, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        peer.join().unwrap();
     }
 }

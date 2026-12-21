@@ -287,7 +287,7 @@ impl I2cDevice for At24c32 {
     }
     fn read(&mut self) -> u8 {
         let b = self.mem[self.ptr as usize % self.mem.len()];
-        self.ptr = (self.ptr + 1) % self.mem.len() as u16;
+        self.ptr = self.ptr.wrapping_add(1) % self.mem.len() as u16;
         b
     }
 }
@@ -370,6 +370,18 @@ mod tests {
         otp.write(OTPC_USER_ADDR, 0xffff_0000 | 1); // the cpu code
         assert_eq!(otp.read(OTPC_USER_Q), 0x6635);
         assert_eq!(otp.read(OTPC_INT_STATUS) & 0x6, 0x6);
+    }
+
+    /// The guest may set the pointer to 0xffff: the read after it wraps, it doesn't overflow.
+    #[test]
+    fn eeprom_pointer_wraps_from_0xffff() {
+        let mut e = At24c32::new((0..=255u8).cycle().take(EEPROM_SIZE).collect());
+        e.start(false);
+        e.write(0xff);
+        e.write(0xff);
+        e.start(true);
+        assert_eq!(e.read(), (0xffff % EEPROM_SIZE % 256) as u8);
+        assert_eq!(e.read(), 0);
     }
 
     #[test]

@@ -143,7 +143,11 @@ impl Rkvenc {
             ENC_CLR => {
                 if v & 3 != 0 {
                     self.job = None;
-                    self.encoding = None; // a thread still encoding finishes on its own, unheard
+                    // a thread still encoding finishes on its own, unheard. It takes the encoder
+                    // with it, and the next job starts a fresh one: nothing is lost, since an
+                    // `h264::Encoder` keeps only its reconstruction, which `encode_with`
+                    // overwrites from the job's reference (`refs`, kept here)
+                    self.encoding = None;
                     self.regs[INT_STA] |= 1 << 2;
                 }
             }
@@ -412,19 +416,67 @@ impl Rkvenc {
 }
 
 impl emu_core::snap::Snap for Rkvenc {
+    /// The registers, the IOMMU, and the job in flight: its end and the registers it started
+    /// with. A restored job encodes again from guest memory (the picture is still there: the
+    /// guest owns it again only after the interrupt), so the guest gets the interrupt it waits for.
+    /// The reference pictures aren't kept: a restored P job without its reference codes an I slice.
     fn save(&self, w: &mut emu_core::snap::W) {
         for &r in &self.regs {
             w.u32(r);
         }
         self.mmu.save(w);
+        w.opt_u64(self.job.as_ref().map(|j| j.0));
+        if let Some((_, regs)) = &self.job {
+            for &r in regs {
+                w.u32(r);
+            }
+        }
     }
     fn load(&mut self, r: &mut emu_core::snap::R) -> Result<(), emu_core::snap::SnapError> {
         for x in &mut self.regs {
             *x = r.u32()?;
         }
-        self.job = None;
         self.encoding = None;
         self.refs.clear();
-        self.mmu.load(r)
+        self.mmu.load(r)?;
+        self.job = match r.opt_u64()? {
+            Some(end) => {
+                let mut regs = vec![0; self.regs.len()];
+                for x in &mut regs {
+                    *x = r.u32()?;
+                }
+                Some((end, regs))
+            }
+            None => None,
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emu_core::snap::Snap;
+
+    /// A snapshot inside a job keeps it: the restored encoder still owes the guest that job's
+    /// interrupt, at the same time.
+    #[test]
+    fn a_snapshot_keeps_the_job_in_flight() {
+        let mut a = Rkvenc::default();
+        a.write(BASE + 0x2c0, 0x1234, 0); // a job register
+        a.write(BASE + (ENC_STRT * 4) as u64, 1 << 8, 5_000);
+        let mut w = emu_core::snap::W::default();
+        a.save(&mut w);
+        let mut b = Rkvenc::default();
+        b.load(&mut emu_core::snap::R::new(&w.0)).unwrap();
+        assert_eq!(b.next_event(), Some(5_000), "its start: the picture is read again");
+        assert_eq!(b.job.as_ref().map(|j| j.0), Some(5_000 + JOB_NS));
+        assert_eq!(b.job.as_ref().unwrap().1, a.job.as_ref().unwrap().1);
+        // with no job, nothing is owed
+        let mut w = emu_core::snap::W::default();
+        Rkvenc::default().save(&mut w);
+        let mut c = Rkvenc::default();
+        c.load(&mut emu_core::snap::R::new(&w.0)).unwrap();
+        assert_eq!(c.next_event(), None);
     }
 }

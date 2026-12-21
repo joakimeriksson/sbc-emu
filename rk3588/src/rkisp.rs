@@ -53,6 +53,11 @@ pub const MIPI_IRQ: usize = 32 + 57;
 pub const MI_IRQ: usize = 32 + 58;
 pub const MMU_IRQ: usize = 32 + 59;
 pub const ISP_IRQ: usize = 32 + 60;
+/// The largest picture the model draws (the main path's output, and the crop and ISP sizes it
+/// scales from): 4096 x 3072, past anything the RK3566's 8-megapixel ISP puts out. The sizes come
+/// from the guest's registers, so they are bounded before anything is allocated from them.
+const MAX_W: usize = 4096;
+const MAX_H: usize = 3072;
 
 const ISP_CTRL: u64 = 0x400;
 const ISP_OUT_H_SIZE: u64 = 0x59c;
@@ -388,7 +393,8 @@ impl Rkisp {
         let w = size(in_w, self.r(MRSZ_SCALE_HY), ctrl & 1 != 0, ctrl & (1 << 4) != 0);
         let h = size(in_h, self.r(MRSZ_SCALE_VY), ctrl & (1 << 2) != 0, ctrl & (1 << 6) != 0);
         let fmt = (self.r(MI_CTRL) >> 22) & 3;
-        (w as usize, h as usize, fmt, self.r(MI_XTD_FORMAT_CTRL) & 1 != 0)
+        // the guest's registers set the size: bounded, so a bad value can't ask for gigabytes
+        ((w as usize).min(MAX_W), (h as usize).min(MAX_H), fmt, self.r(MI_XTD_FORMAT_CTRL) & 1 != 0)
     }
 
     fn source(&mut self) -> Arc<Rgb> {
@@ -414,9 +420,12 @@ impl Rkisp {
         let (w, h, fmt, swap) = self.geometry();
         let src = self.source();
         // the window of the ISP's output the main path takes (all of it without a crop)
-        let (full_w, full_h) = (self.r(ISP_OUT_H_SIZE).max(1) as usize, self.r(ISP_OUT_V_SIZE).max(1) as usize);
+        // (bounded like the output, so the column and row sums below stay within 32 bits)
+        let bw = |v: u32| (v as usize).clamp(1, MAX_W);
+        let bh = |v: u32| (v as usize).clamp(1, MAX_H);
+        let (full_w, full_h) = (bw(self.r(ISP_OUT_H_SIZE)), bh(self.r(ISP_OUT_V_SIZE)));
         let (cx, cy, cw, ch) = if self.r(DUAL_CROP_CTRL) & 3 == 1 {
-            (self.r(DUAL_CROP_M_H_OFFS) as usize, self.r(DUAL_CROP_M_V_OFFS) as usize, self.r(DUAL_CROP_M_H_SIZE).max(1) as usize, self.r(DUAL_CROP_M_V_SIZE).max(1) as usize)
+            ((self.r(DUAL_CROP_M_H_OFFS) as usize).min(MAX_W), (self.r(DUAL_CROP_M_V_OFFS) as usize).min(MAX_H), bw(self.r(DUAL_CROP_M_H_SIZE)), bh(self.r(DUAL_CROP_M_V_SIZE)))
         } else {
             (0, 0, full_w, full_h)
         };
@@ -449,7 +458,8 @@ impl Rkisp {
             2 => {
                 // UYVY
                 let stride = if y_size >= h { (y_size / h).max(2 * w) } else { 2 * w };
-                let mut line = vec![0u8; stride];
+                // room for the last pair's four bytes when the width is odd (they aren't written out)
+                let mut line = vec![0u8; stride.max(2 * w.next_multiple_of(2))];
                 for y in 0..h {
                     for x in (0..w).step_by(2) {
                         let o = 2 * x;
@@ -699,6 +709,32 @@ impl emu_core::snap::Snap for Rkisp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The guest's registers set the picture: an odd UYVY width (the last pair's second pixel
+    /// repeats the first, and only `2 * w` bytes a line go out), and sizes no ISP puts out (bounded,
+    /// not allocated), draw without a panic.
+    #[test]
+    fn odd_and_absurd_sizes_draw_without_a_panic() {
+        let mut isp = Rkisp::new(None);
+        let mut ram = vec![0u8; 4 << 20];
+        isp.set(MI_CTRL, 2 << 22); // UYVY
+        isp.set(MI_MP_Y_BASE_AD_SHD, 0x1000);
+        for (w, h, y_size) in [(7, 4, 0), (7, 4, 15 * 4), (5, 3, 10 * 3)] {
+            isp.set(ISP_OUT_H_SIZE, w);
+            isp.set(ISP_OUT_V_SIZE, h);
+            isp.set(MI_MP_Y_SIZE_SHD, y_size);
+            ram.fill(0);
+            isp.write_frame(&mut ram, 1.0);
+            let stride = if y_size as usize >= h as usize { (y_size / h).max(2 * w) } else { 2 * w } as usize;
+            assert!(ram[0x1000..0x1000 + 2 * w as usize].iter().any(|&b| b != 0), "{w}x{h}: the first line");
+            assert!(ram[0x1000 + 2 * w as usize..0x1000 + stride].iter().all(|&b| b == 0), "{w}x{h}: only 2w bytes a line");
+        }
+        isp.set(ISP_OUT_H_SIZE, u32::MAX);
+        isp.set(ISP_OUT_V_SIZE, u32::MAX);
+        isp.set(MI_MP_Y_SIZE_SHD, 0);
+        assert_eq!((isp.geometry().0, isp.geometry().1), (MAX_W, MAX_H));
+        isp.write_frame(&mut ram, 1.0);
+    }
 
     /// The driver's stream-on for NV12 1280x720 from 1920x1080 (the spec's register values), two
     /// frames through an identity-mapped IOMMU: V_START, then the frame written at the shadow

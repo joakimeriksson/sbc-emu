@@ -122,26 +122,28 @@ pub fn connect(spec: &str) -> Result<Feeds, String> {
     }
     let feeds = Feeds::default();
     let out = feeds.clone();
-    // the way back: the face LEDs, whenever they change, on whichever connection is up
-    let writer: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::default();
+    // the way back: the face LEDs, whenever they change, on whichever connection is up. The
+    // connection is numbered, so a new one hears the LEDs as they are; the writer writes on a
+    // clone of it with the lock released, so a reconnect never waits behind a stalled socket.
+    let writer: Arc<Mutex<(u64, Option<std::net::TcpStream>)>> = Arc::default();
     {
         let (writer, leds) = (writer.clone(), feeds.leds.clone());
         std::thread::Builder::new()
             .name("camera-feed-out".into())
             .spawn(move || {
                 use std::io::Write;
-                let mut sent = None;
+                let mut sent: Option<(u64, u64)> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(30));
                     let (changes, levels) = *leds.lock().unwrap();
-                    let mut w = writer.lock().unwrap();
-                    let Some(s) = w.as_mut() else {
-                        sent = None;
-                        continue;
+                    let (conn, s) = {
+                        let w = writer.lock().unwrap();
+                        if w.1.is_none() || sent == Some((w.0, changes)) {
+                            continue;
+                        }
+                        (w.0, w.1.as_ref().and_then(|s| s.try_clone().ok()))
                     };
-                    if sent == Some(changes) {
-                        continue;
-                    }
+                    let Some(mut s) = s else { continue };
                     let mut msg = Vec::with_capacity(28);
                     msg.extend_from_slice(b"DKLS");
                     msg.extend_from_slice(&12u16.to_le_bytes());
@@ -150,9 +152,14 @@ pub fn connect(spec: &str) -> Result<Feeds, String> {
                     msg.extend_from_slice(&12u32.to_le_bytes());
                     msg.extend_from_slice(&levels);
                     if s.write_all(&msg).is_ok() {
-                        sent = Some(changes);
+                        sent = Some((conn, changes));
                     } else {
-                        *w = None;
+                        // a stalled or closed peer: drop this connection's writer (the reader
+                        // reconnects when the peer is gone; a newer connection stays)
+                        let mut w = writer.lock().unwrap();
+                        if w.0 == conn {
+                            w.1 = None;
+                        }
                     }
                 }
             })
@@ -173,7 +180,12 @@ pub fn connect(spec: &str) -> Result<Feeds, String> {
                 };
                 eprintln!("[camera] the camera feed on {addr} is connected");
                 said = false;
-                *writer.lock().unwrap() = s.try_clone().ok();
+                {
+                    // a write that the peer doesn't take in a second fails, and frees the writer
+                    let out = s.try_clone().ok().filter(|o| o.set_write_timeout(Some(std::time::Duration::from_secs(1))).is_ok());
+                    let mut w = writer.lock().unwrap();
+                    *w = (w.0 + 1, out);
+                }
                 loop {
                     let mut h = [0u8; 16];
                     if s.read_exact(&mut h).is_err() {
@@ -228,6 +240,34 @@ pub fn connect(spec: &str) -> Result<Feeds, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The face LEDs go back to the world on each change, and a new connection hears them as they
+    /// are; a peer that stopped reading doesn't keep the next connection from getting them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_leds_go_back_on_each_change_and_to_a_new_connection() {
+        use std::io::Read;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feeds = connect(&server.local_addr().unwrap().to_string()).unwrap();
+        let read_leds = |s: &mut std::net::TcpStream| {
+            let mut m = [0u8; 28];
+            s.read_exact(&mut m).unwrap();
+            assert_eq!(&m[..4], b"DKLS");
+            (u32::from_le_bytes(m[8..12].try_into().unwrap()), m[16..28].to_vec())
+        };
+        let (mut a, _) = server.accept().unwrap();
+        a.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        *feeds.leds.lock().unwrap() = (1, [1; 12]);
+        assert_eq!(read_leds(&mut a), (1, vec![1; 12]));
+        *feeds.leds.lock().unwrap() = (2, [255; 12]);
+        assert_eq!(read_leds(&mut a), (2, vec![255; 12]), "the second change goes too");
+        // the world goes away: the next connection hears the LEDs as they are now
+        drop(a);
+        let (mut b, _) = server.accept().unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        *feeds.leds.lock().unwrap() = (3, [7; 12]);
+        assert_eq!(read_leds(&mut b), (3, vec![7; 12]));
+    }
 
     #[test]
     fn header_is_checked() {

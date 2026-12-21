@@ -327,17 +327,20 @@ impl Wq9201s {
         while sum < addr && pos + 8 <= data.len() {
             let len = le32(data, pos);
             let vqid = le32(data, pos + 4);
-            if len < 4 || pos + 4 + len as usize > data.len() {
-                break;
-            }
-            let payload = &data[pos + 8..pos + 4 + len as usize];
+            // `len` counts the vqid word and the payload (so 4 is an empty payload). It is the
+            // guest's: checked, since on wasm32 `pos + 4 + len` could wrap past the bounds check
+            let end = match (pos + 4).checked_add(len as usize) {
+                Some(end) if len >= 4 && end <= data.len() => end,
+                _ => break,
+            };
+            let payload = &data[pos + 8..end];
             match (func, vqid) {
                 (1, 7) => self.bmi(payload),
                 (2 | 3, _) => self.hif_in(payload),
                 _ => {}
             }
-            pos += 4 + len as usize;
-            sum += len;
+            pos = end;
+            sum = sum.saturating_add(len);
         }
     }
 
@@ -1070,6 +1073,20 @@ mod tests {
             c.vendor_write(REG_ACCU_LEN_SET, 1 << f);
         }
         c
+    }
+
+    /// TX records whose lengths are the guest's to get wrong: an empty payload (len 4), a length
+    /// short of its vqid, and one that would wrap `pos + 4 + len` on a 32-bit host, all end the
+    /// burst (or carry nothing) without a panic.
+    #[test]
+    fn bad_record_lengths_end_the_burst() {
+        let mut c = booted();
+        for len in [4u32, 3, 0, u32::MAX - 3, u32::MAX] {
+            let mut d = len.to_le_bytes().to_vec();
+            d.extend_from_slice(&7u32.to_le_bytes());
+            d.extend_from_slice(&[0; 8]);
+            c.tx_burst(1, u32::MAX, &d);
+        }
     }
 
     #[test]

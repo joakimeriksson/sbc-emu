@@ -393,8 +393,10 @@ impl Encoder {
         let (mbw, mbh) = (src.w / 16, src.h / 16);
         let qp = Self::coded_qp(s.qp);
         let mut bw = BitWriter::default();
-        self.slice_header(&mut bw, s, qp);
+        // a P job with no reference of this size is coded as an I slice, header and macroblocks
+        // alike (a P header over I macroblock syntax is a broken stream)
         let p = s.p && reference.is_some_and(|r| r.w == src.w && r.h == src.h);
+        self.slice_header(&mut bw, s, qp, p);
         let reference = match reference { Some(r) if p => r.clone(), _ => Picture::new(src.w, src.h) };
         // skipped macroblocks keep the reference's samples, as the decoder copies them
         self.recon = reference.clone();
@@ -459,9 +461,10 @@ impl Encoder {
         nal(s.nal_ref_idc, if s.idr { 5 } else { 1 }, &bw.finish())
     }
 
-    fn slice_header(&self, bw: &mut BitWriter, s: &Slice, qp: i32) {
+    /// The slice header; `p`: a P slice (the job's `s.p`, when it has its reference).
+    fn slice_header(&self, bw: &mut BitWriter, s: &Slice, qp: i32, p: bool) {
         bw.ue(0); // first_mb_in_slice
-        bw.ue(if s.p { 5 } else { 7 });
+        bw.ue(if p { 5 } else { 7 });
         bw.ue(s.pps_id);
         bw.u(s.log2_max_frame_num, s.frame_num & ((1 << s.log2_max_frame_num) - 1));
         if s.idr {
@@ -483,7 +486,7 @@ impl Encoder {
         if s.redundant_pic_cnt_present {
             bw.ue(0);
         }
-        if s.p {
+        if p {
             match s.num_ref_idx_override {
                 Some(n) => {
                     bw.bit(true);
@@ -853,6 +856,23 @@ mod tests {
             pic_init_qp: 26, chroma_qp_offset: 0, deblocking_control_present: true, disable_deblocking: 1,
             constrained_intra_pred: false, ..Default::default()
         }
+    }
+
+    /// A P job codes a P slice only with a reference of its size; without one, the header says I
+    /// (slice_type 7) as the macroblocks are I. The payload's first bits: first_mb_in_slice ue(0) =
+    /// 1, then slice_type ue(5) = 00110 or ue(7) = 0001000.
+    #[test]
+    fn a_p_job_without_its_reference_is_an_i_slice_header_and_all() {
+        let (w, h) = (64, 48);
+        let src = test_picture(w, h, 0);
+        let mut enc = Encoder::new(w, h);
+        let none = enc.encode_with(&src, &slice(false, 1, 28), None);
+        let small = enc.encode_with(&src, &slice(false, 1, 28), Some(&Picture::new(32, 32)));
+        let with = enc.encode_with(&src, &slice(false, 1, 28), Some(&test_picture(w, h, 1)));
+        assert_eq!(&none[..4], &[0, 0, 0, 1]);
+        assert_eq!(none[5], 0b1000_1000, "no reference: slice_type 7");
+        assert_eq!(small[5], 0b1000_1000, "a reference of another size: slice_type 7");
+        assert_eq!(with[5] >> 2, 0b10_0110, "its reference: slice_type 5");
     }
 
     /// The parameter sets MPP writes for constrained-baseline 1280x720 (its software SPS and PPS:
