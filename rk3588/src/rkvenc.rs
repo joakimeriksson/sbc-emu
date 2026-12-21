@@ -13,7 +13,12 @@
 //! buffer, and found again by the reference buffer's address; the FBC buffers in guest memory stay
 //! untouched (nothing reads them). A P picture whose reference is not known is coded all intra.
 //!
-//! Timing: the job completes 3 ms of virtual time after START (the real block does 1080p60).
+//! Timing: the job completes 16 ms of virtual time after START: one frame at the real block's rated
+//! 1080p60, inside a 30 fps camera's 33 ms. The picture is read at START and encoded on a thread of
+//! its own meanwhile (a whole intra frame is ~25 ms of host time); the end, when the slice reaches
+//! guest memory and the interrupt rises, waits for that thread if it has not finished. So the
+//! stream and its timing are the same on every run, and the emulated CPU keeps running while the
+//! block works, as beside the real one. Without threads (the browser) it encodes at START.
 use crate::rk_iommu::RkIommu;
 use peripherals::h264::{self, Picture, Slice};
 use std::collections::VecDeque;
@@ -25,7 +30,7 @@ pub const SIZE: u64 = 0x1000;
 pub const IRQ: usize = 32 + 140;
 pub const MMU_IRQS: [usize; 2] = [32 + 141, 32 + 142];
 pub const MMU: u64 = BASE + 0xf00;
-const JOB_NS: u64 = 3_000_000;
+const JOB_NS: u64 = 16_000_000;
 /// Reference reconstructions kept (MPP cycles two or three recon buffers)
 const KEPT: usize = 4;
 
@@ -49,6 +54,30 @@ pub struct JobLog {
     pub last: String,
 }
 
+/// A job's slice and picture geometry, read at its start, for its end.
+struct Prepared {
+    slice: Slice,
+    cw: usize,
+    ch: usize,
+    w: usize,
+    h: usize,
+    idr: bool,
+    p: bool,
+    pic: u32,
+}
+
+/// A job's encode, between its start and its end.
+enum Encoding {
+    /// refused at its start: the status to raise at its end
+    Refused(u32),
+    /// on its own thread
+    #[cfg(not(target_arch = "wasm32"))]
+    Running(Prepared, std::thread::JoinHandle<(h264::Encoder, Vec<u8>)>),
+    /// done already (without threads)
+    #[cfg(target_arch = "wasm32")]
+    Done(Prepared, h264::Encoder, Vec<u8>),
+}
+
 pub struct Rkvenc {
     regs: Vec<u32>,
     l2: Vec<u32>,
@@ -57,12 +86,14 @@ pub struct Rkvenc {
     job: Option<(u64, Vec<u32>)>,
     refs: VecDeque<(u32, Picture)>,
     enc: Option<h264::Encoder>,
+    /// the running job's encode, from the first service after START to the job's end
+    encoding: Option<Encoding>,
     pub log: JobLog,
 }
 
 impl Default for Rkvenc {
     fn default() -> Self {
-        Self { regs: vec![0; 0x400 / 4], l2: vec![0; 0x400], mmu: RkIommu::new(2), job: None, refs: VecDeque::new(), enc: None, log: JobLog::default() }
+        Self { regs: vec![0; 0x400 / 4], l2: vec![0; 0x400], mmu: RkIommu::new(2), job: None, refs: VecDeque::new(), enc: None, encoding: None, log: JobLog::default() }
     }
 }
 
@@ -112,6 +143,7 @@ impl Rkvenc {
             ENC_CLR => {
                 if v & 3 != 0 {
                     self.job = None;
+                    self.encoding = None; // a thread still encoding finishes on its own, unheard
                     self.regs[INT_STA] |= 1 << 2;
                 }
             }
@@ -139,38 +171,82 @@ impl Rkvenc {
         [(IRQ, self.irq()), (MMU_IRQS[0], m), (MMU_IRQS[1], m)]
     }
 
+    /// The job's start (now, if its picture has not been read yet), then its end.
     pub fn next_event(&self) -> Option<u64> {
-        self.job.as_ref().map(|j| j.0)
+        self.job.as_ref().map(|j| if self.encoding.is_none() { j.0 - JOB_NS } else { j.0 })
     }
 
     pub fn service(&mut self, now: u64, ram: &mut [u8]) {
+        // a job has started: read its picture, and encode it while the CPU runs on
+        if self.encoding.is_none() && self.job.is_some() {
+            let r = self.job.as_ref().unwrap().1.clone();
+            let encoding = match self.prepare(&r, ram) {
+                Err(status) => Encoding::Refused(status),
+                Ok((prep, enc, src, reference)) => self.encode(prep, enc, src, reference),
+            };
+            self.encoding = Some(encoding);
+        }
         if self.job.as_ref().is_some_and(|j| now >= j.0) {
             let (_, r) = self.job.take().unwrap();
-            let status = self.run(&r, ram);
+            let status = match self.encoding.take() {
+                Some(Encoding::Refused(status)) => status,
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(Encoding::Running(prep, handle)) => match handle.join() {
+                    Ok((enc, out)) => self.finish(&r, ram, prep, enc, out),
+                    Err(_) => self.refused("the encoder thread panicked".into()),
+                },
+                #[cfg(target_arch = "wasm32")]
+                Some(Encoding::Done(prep, enc, out)) => self.finish(&r, ram, prep, enc, out),
+                None => 0,
+            };
             self.regs[INT_STA] |= status;
         }
     }
 
-    /// One job: the picture at the source registers to a slice at the stream start register.
-    /// Returns the interrupt status.
-    fn run(&mut self, r: &[u32], ram: &mut [u8]) -> u32 {
+    /// The encode, on its own thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn encode(&mut self, prep: Prepared, mut enc: h264::Encoder, src: Picture, reference: Option<Picture>) -> Encoding {
+        let slice = prep.slice.clone();
+        let work = std::thread::Builder::new().name("rkvenc".into()).spawn(move || {
+            let out = enc.encode_with(&src, &slice, reference.as_ref());
+            (enc, out)
+        });
+        match work {
+            Ok(handle) => Encoding::Running(prep, handle),
+            Err(e) => Encoding::Refused(self.refused(format!("no encoder thread: {e}"))),
+        }
+    }
+
+    /// The encode, at once (no threads).
+    #[cfg(target_arch = "wasm32")]
+    fn encode(&mut self, prep: Prepared, mut enc: h264::Encoder, src: Picture, reference: Option<Picture>) -> Encoding {
+        let out = enc.encode_with(&src, &prep.slice, reference.as_ref());
+        Encoding::Done(prep, enc, out)
+    }
+
+    /// A refused job: its reason kept, the status block cleared. Returns the interrupt status.
+    fn refused(&mut self, why: String) -> u32 {
+        self.log.refused += 1;
+        self.log.last = why;
+        for x in &mut self.regs[0x84..=0xd0] {
+            *x = 0;
+        }
+        1 << 4 // STREAM_OVERFLOW: the kernel resets the block, MPP drops the frame
+    }
+
+    /// A job's start: the picture at the source registers and the slice from the syntax registers,
+    /// with the encoder and the reference picture to code it with; or the status of a refusal.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, r: &[u32], ram: &mut [u8]) -> Result<(Prepared, h264::Encoder, Picture, Option<Picture>), u32> {
         self.log.jobs += 1;
         let reg = |off: usize| r[off / 4];
         let pic = reg(0x034);
-        let refuse = |s: &mut Self, why: String| {
-            s.log.refused += 1;
-            s.log.last = why;
-            for x in &mut s.regs[0x84..=0xd0] {
-                *x = 0;
-            }
-            1 << 4 // STREAM_OVERFLOW: the kernel resets the block, MPP drops the frame
-        };
         if pic & 1 != 0 {
-            return refuse(self, "HEVC job (enc_stnd 1): only H.264 is modelled".into());
+            return Err(self.refused("HEVC job (enc_stnd 1): only H.264 is modelled".into()));
         }
         let pps = reg(0x1a4);
         if pps & 3 != 0 {
-            return refuse(self, format!("CABAC or 8x8 transform asked (SYNT_PPS {pps:#x}): only CAVLC baseline is modelled"));
+            return Err(self.refused(format!("CABAC or 8x8 transform asked (SYNT_PPS {pps:#x}): only CAVLC baseline is modelled")));
         }
         let rsl = reg(0x030);
         let (w, h) = (((bits(rsl, 0, 9) + 1) * 8) as usize, ((bits(rsl, 16, 9) + 1) * 8) as usize);
@@ -181,7 +257,7 @@ impl Rkvenc {
         let mut src = Picture::new(cw, ch);
         match fmt {
             6 | 8 | 9 => {}
-            f => return refuse(self, format!("source format {f} (NV12 6, YUYV 8 and UYVY 9 are modelled)")),
+            f => return Err(self.refused(format!("source format {f} (NV12 6, YUYV 8 and UYVY 9 are modelled)"))),
         }
         // the picture, through the IOMMU, edges repeated out to the macroblock size
         let rows = h.min(ch);
@@ -285,12 +361,17 @@ impl Rkvenc {
         if p && reference.is_none() {
             self.log.intra_only_p += 1;
         }
-        let enc = self.enc.get_or_insert_with(|| h264::Encoder::new(cw, ch));
-        if enc.recon.w != cw || enc.recon.h != ch {
-            *enc = h264::Encoder::new(cw, ch);
-        }
-        let mut out = enc.encode_with(&src, &slice, reference.as_ref());
+        let enc = self.enc.take().filter(|e| e.recon.w == cw && e.recon.h == ch).unwrap_or_else(|| h264::Encoder::new(cw, ch));
+        Ok((Prepared { slice, cw, ch, w, h, idr, p, pic }, enc, src, reference))
+    }
+
+    /// A job's end: the slice into guest memory, the reconstruction kept for the pictures that
+    /// refer to it, the status block. Returns the interrupt status.
+    fn finish(&mut self, r: &[u32], ram: &mut [u8], prep: Prepared, enc: h264::Encoder, mut out: Vec<u8>) -> u32 {
+        let Prepared { slice, cw, ch, w, h, idr, p, pic } = prep;
+        let reg = |off: usize| r[off / 4];
         let recon = enc.recon.clone();
+        self.enc = Some(enc);
         if bits(pic, 4, 1) == 0 {
             out.drain(..4); // bs_scp 0: no start code
         }
@@ -306,7 +387,7 @@ impl Rkvenc {
         let top = reg(0x14c);
         let room = top.wrapping_sub(start) as usize + 1;
         if out.len() > room {
-            return refuse(self, format!("slice of {} bytes, {} bytes of room", out.len(), room));
+            return self.refused(format!("slice of {} bytes, {} bytes of room", out.len(), room));
         }
         self.mmu.write_bytes(ram, start, &out);
         let mbs = ((cw / 16) * (ch / 16)) as u32;
@@ -342,6 +423,7 @@ impl emu_core::snap::Snap for Rkvenc {
             *x = r.u32()?;
         }
         self.job = None;
+        self.encoding = None;
         self.refs.clear();
         self.mmu.load(r)
     }
