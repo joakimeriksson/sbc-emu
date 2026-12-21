@@ -1093,22 +1093,29 @@ impl State {
     /// An L1 miss for `line` asked of the L2 at cycle `start`: the cycles until its data is there.
     fn lower(&mut self, cl: &mut Cluster, line: u64, start: u64, now_ns: u64) -> u64 {
         self.stats.l2_access += 1;
-        if let Some(s) = cl.l2.find(line) {
-            cl.l2.touch(s);
-            return self.p.l2_hit;
-        }
-        // a line another core holds modified comes from that core (about an L2 hit)
+        // a line another core holds modified comes from that core (about an L2 hit), which keeps
+        // a clean copy: its next store then takes the line from this core again (`line`). Looked
+        // at before the L2, which usually holds the line too (every fill goes through it)
         let id = self.id;
         for (j, c) in cl.l1d.iter_mut().enumerate() {
             if j == id { continue; }
             if let Some(s) = c.find(line) {
                 if c.flags[s] & DIRTY != 0 {
                     c.flags[s] &= !DIRTY;
-                    let (_, ev) = cl.l2.insert(line, 0, DIRTY);
-                    if let Some(_e) = ev { self.writeback(cl, start, now_ns); }
+                    if let Some(s) = cl.l2.find(line) {
+                        cl.l2.touch(s);
+                        cl.l2.flags[s] |= DIRTY;
+                    } else {
+                        let (_, ev) = cl.l2.insert(line, 0, DIRTY);
+                        if ev.is_some() { self.writeback(cl, start, now_ns); }
+                    }
                     return self.p.l2_hit;
                 }
             }
+        }
+        if let Some(s) = cl.l2.find(line) {
+            cl.l2.touch(s);
+            return self.p.l2_hit;
         }
         self.stats.l2_miss += 1;
         self.stats.dram_bytes += LINE;
@@ -1163,7 +1170,10 @@ impl State {
             s.used = clock;
             let (stride, conf) = (s.stride, s.conf);
             if conf >= 2 {
-                for k in 1..=self.p.prefetch_depth as i64 { self.prefetch(cl, line.wrapping_add((stride * k) as u64), t, now_ns); }
+                for k in 1..=self.p.prefetch_depth as i64 {
+                    // a descending stream stops at address 0
+                    if let Some(next) = line.checked_add_signed(stride * k) { self.prefetch(cl, next, t, now_ns); }
+                }
             }
             return;
         }
@@ -1187,8 +1197,7 @@ impl State {
         }) {
             s.last = line;
             s.used = self.stats.l1d_miss.max(1);
-            let next = line.wrapping_add((s.stride * depth) as u64);
-            self.prefetch(cl, next, t, now_ns);
+            if let Some(next) = line.checked_add_signed(s.stride * depth) { self.prefetch(cl, next, t, now_ns); }
         }
     }
 
@@ -1450,6 +1459,8 @@ impl Cpu {
     /// Give this core a timing model (core `id` of `cluster`): from now on the interpreter runs
     /// it (the JIT is bypassed) and charges every instruction its modelled time.
     pub fn enable_timing(&mut self, id: usize, cluster: Shared) {
+        // the cluster is shared without a lock: its cores must take turns on one thread
+        assert!(!self.mt, "the timing model needs the cores on one thread");
         self.timing = Some(Core::new(id, cluster));
     }
 
@@ -1560,6 +1571,31 @@ mod tests {
         for _ in 0..3 { assert_eq!(d.request(10, 64), 0); }
         // the bucket is full: the next line waits for the next one
         assert_eq!(d.request(10, 64), BUCKET_NS - 10);
+    }
+
+    #[test]
+    fn a_store_takes_the_line_back_from_a_core_that_read_it() {
+        let cl = Cluster::new(Params::cortex_a53(1000), 2);
+        let (mut a, mut b) = (Core::new(0, cl.clone()), Core::new(1, cl.clone()));
+        // SAFETY: one thread, and this is the only borrow
+        let c = unsafe { cl.get() };
+        let x = 0x40;
+        a.st.line(c, x, 0, true, 0); // A writes the line: modified in A's L1 (and in the L2)
+        b.st.line(c, x, 1000, false, 0); // B reads it: from A, which keeps a clean copy
+        a.st.line(c, x, 2000, true, 0); // A writes again: B's copy goes
+        let misses = b.st.stats.l1d_miss;
+        b.st.line(c, x, 3000, false, 0);
+        assert_eq!(b.st.stats.l1d_miss, misses + 1, "B reads the line again, not its stale copy");
+    }
+
+    #[test]
+    fn a_descending_stream_stops_at_address_zero() {
+        let cl = Cluster::new(Params::cortex_a53(1000), 1);
+        let mut a = Core::new(0, cl.clone());
+        // SAFETY: one thread, and this is the only borrow
+        let c = unsafe { cl.get() };
+        for (k, line) in (0..8u64).rev().enumerate() { a.st.line(c, line, 1000 * k as u64, false, 0); }
+        assert!(a.st.stats.prefetches > 0, "the stream was seen");
     }
 
     #[test]

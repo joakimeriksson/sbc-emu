@@ -863,7 +863,8 @@ impl Machine {
     /// `Machine::run`: rounds of 20 µs while several cores run, one core alone without rounds).
     pub fn run(&mut self, budget: u64) -> Stop {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.multi && self.breakpoints.at.is_empty() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty() || c.timing.is_some()) {
+        // a timing model, on or parked, keeps the cores on one thread (its cluster has no lock)
+        if self.multi && self.breakpoints.at.is_empty() && !self.has_timing() && !self.cpus.iter().any(|c| c.jit_off || !c.watch.is_empty()) {
             return self.run_threaded(std::time::Duration::from_millis(10));
         }
         if self.cpus[0].mt {
