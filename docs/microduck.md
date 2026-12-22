@@ -132,6 +132,10 @@ instructions a second, more than one thread can run. The world follows the board
 duck walks in slow motion instead of missing ticks. Running each core on its own thread is what
 would bring it to real time.
 
+After `reboot` the browser builds a new machine on the same disk. Its RK809 clock starts at the
+page's boot time plus the old machine's uptime, so a time the guest set with `hwclock -w` before
+the reboot doesn't carry over.
+
 What the browser can't reach: Pollen's console page and SSH (no host sockets for
 `--wifi-fwd`), and the image itself, which the page serves from the user's own copy.
 

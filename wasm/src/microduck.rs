@@ -65,8 +65,11 @@ const ANSWER_CAP: usize = 65_536;
 struct JsBus {
     /// answers not yet due: (virtual time they have all arrived, bytes)
     inbox: VecDeque<(u64, Vec<u8>)>,
-    /// due bytes the receive FIFO had no room for yet
+    /// due bytes the receive FIFO had no room for yet; past `ANSWER_CAP` the newest are dropped
+    /// (`overrun`), as a FIFO overruns when Linux doesn't read, and as natively
+    /// (`rk3566::ClockedPort`)
     pending: VecDeque<u8>,
+    overrun: u64,
     /// the burst Linux is still writing, and the time of its latest byte: one exchange per burst
     outbuf: Vec<u8>,
     out_at: u64,
@@ -81,7 +84,7 @@ struct JsBus {
 
 impl JsBus {
     fn new() -> Self {
-        JsBus { inbox: VecDeque::new(), pending: VecDeque::new(), outbuf: Vec::new(), out_at: 0, last_sent: 0, answer: vec![0; ANSWER_CAP],
+        JsBus { inbox: VecDeque::new(), pending: VecDeque::new(), overrun: 0, outbuf: Vec::new(), out_at: 0, last_sent: 0, answer: vec![0; ANSWER_CAP],
             exchanges: 0, sent: 0, received: 0, unanswered: 0 }
     }
 }
@@ -90,7 +93,9 @@ impl rk3588::rk3566::Port for JsBus {
     fn pump(&mut self, uart: &mut Uart, now: u64) {
         while self.inbox.front().is_some_and(|(t, _)| *t <= now) {
             let (_, bytes) = self.inbox.pop_front().unwrap();
-            self.pending.extend(bytes);
+            let room = ANSWER_CAP.saturating_sub(self.pending.len());
+            self.overrun += bytes.len().saturating_sub(room) as u64;
+            self.pending.extend(&bytes[..bytes.len().min(room)]);
         }
         while uart.rx_room() {
             let Some(b) = self.pending.pop_front() else { break };
@@ -120,7 +125,8 @@ impl rk3588::rk3566::Port for JsBus {
         }
     }
     fn report(&self) -> String {
-        format!("UART3 (Dynamixel bus) <-> the page's world, clocked: {} exchanges, {} bytes sent, {} received{}", self.exchanges, self.sent, self.received,
+        format!("UART3 (Dynamixel bus) <-> the page's world, clocked: {} exchanges, {} bytes sent, {} received{}{}", self.exchanges, self.sent, self.received,
+            if self.overrun > 0 { format!(" ({} dropped: Linux wasn't reading)", self.overrun) } else { String::new() },
             if self.unanswered > 0 { format!(", {} with no world there", self.unanswered) } else { String::new() })
     }
 }
@@ -158,22 +164,41 @@ pub extern "C" fn sbc_duck_buf(len: usize) -> *mut u8 {
 fn feeds() -> rk3588::camera_feed::Feeds { FEEDS.with(|f| f.borrow_mut().get_or_insert_with(Default::default).clone()) }
 
 /// A Microduck with `disk` as its eMMC and `bus` on its servo bus, booted from RAUC slot A.
-fn machine(ram: usize, how: &DuckBoot, disk: Box<dyn Disk>, bus: Option<Box<dyn rk3588::rk3566::Port>>) -> Result<rk3588::Machine, String> {
-    let mut m = rk3588::Machine::with_cpus(ram, smp().min(rk3588::rk3566::MAX_CPUS))?;
+/// The disk and the bus `machine` was given, back from a boot that failed: the disk holds the
+/// guest's writes, so a failed reboot mustn't lose it.
+type Returned = (Box<dyn Disk>, Option<Box<dyn rk3588::rk3566::Port>>);
+
+fn machine(ram: usize, how: &DuckBoot, disk: Box<dyn Disk>, bus: Option<Box<dyn rk3588::rk3566::Port>>) -> Result<rk3588::Machine, (String, Returned)> {
+    let mut m = match rk3588::Machine::with_cpus(ram, smp().min(rk3588::rk3566::MAX_CPUS)) {
+        Ok(m) => m,
+        Err(e) => return Err((e, (disk, bus))),
+    };
+    let (mut disk, mut bus) = (Some(disk), bus);
+    match setup(&mut m, how, &mut disk, &mut bus) {
+        Ok(()) => Ok(m),
+        // each is wherever the setup had got to: still here, or in the machine
+        Err(e) => {
+            let disk = disk.or_else(|| m.soc.mmc.card.disk.take()).expect("the disk is here or in the machine");
+            Err((e, (disk, bus.or_else(|| m.soc.bus.take()))))
+        }
+    }
+}
+
+fn setup(m: &mut rk3588::Machine, how: &DuckBoot, disk: &mut Option<Box<dyn Disk>>, bus: &mut Option<Box<dyn rk3588::rk3566::Port>>) -> Result<(), String> {
     // the RK809's clock from the page's (the board's own reads the host's, which wasm has not)
     m.soc.duck_audio = Some(Box::new(rk3588::duck_audio::DuckAudio::new(how.unix0 as i64)));
     m.set_board(rk3588::BoardModel::Microduck)?;
     if let Some(id) = how.identity.clone() { m.set_identity(id); }
     m.set_world_feeds(feeds());
-    if let Some(bus) = bus { m.attach_uart2(bus); }
+    if let Some(bus) = bus.take() { m.attach_uart2(bus); }
     if how.flags & USB != 0 { m.plug_usb_pc()?; }
     if how.flags & WIFI != 0 { m.attach_wifi_isolated(WIFI_SPEC)?; }
     if how.flags & AUDIO != 0 { if let Some(a) = m.soc.duck_audio.as_mut() { a.capture(); } }
-    m.soc.mmc.card.disk = Some(disk);
+    m.soc.mmc.card.disk = disk.take();
     let card = rk3588::boot::read_rauc_slot(m.soc.mmc.card.disk.as_mut().unwrap().as_mut(), 'A')?;
     let cmdline = match how.append.trim() { "" => card.cmdline, extra => format!("{} {extra}", card.cmdline) };
-    rk3588::boot::boot_linux(&mut m, &card.kernel, None, &cmdline)?;
-    Ok(m)
+    rk3588::boot::boot_linux(m, &card.kernel, None, &cmdline)?;
+    Ok(())
 }
 
 /// Boot the Microduck from the page's eMMC image (`sectors` long, read through `sbc_disk_read`)
@@ -200,15 +225,25 @@ pub unsafe extern "C" fn sbc_boot_microduck(ram_mb: u32, sectors: f64, unix: f64
 }
 
 /// Start the Microduck again after `reboot`: the same disk (its writes kept), the same bus,
-/// identity and feeds; its clock where the old one's is now.
+/// identity and feeds; its clock where the old one's is now (the page's boot time plus the old
+/// machine's uptime: a time the guest set with `hwclock -w` doesn't carry over). If the new one
+/// fails to boot, the disk and the bus go back to the old machine and `how` is as it was.
 pub(crate) fn restart(old: &mut rk3588::Machine, how: &mut DuckBoot) -> Option<Board> {
     let disk = old.soc.mmc.card.disk.take()?;
     let bus = old.soc.bus.take();
-    let how = DuckBoot { flags: how.flags, identity: how.identity.take(), append: std::mem::take(&mut how.append), unix0: how.unix0 + old.now() as f64 / 1e9 };
+    let new = DuckBoot { flags: how.flags, identity: how.identity.clone(), append: how.append.clone(), unix0: how.unix0 + old.now() as f64 / 1e9 };
     let jit = old.cpus.iter().any(|c| c.jit.is_some());
-    let mut m = machine(old.soc.ram.len(), &how, disk, bus).ok()?;
-    if jit { m.enable_jit(); }
-    Some(Board::Microduck(Box::new(m), how))
+    match machine(old.soc.ram.len(), &new, disk, bus) {
+        Ok(mut m) => {
+            if jit { m.enable_jit(); }
+            Some(Board::Microduck(Box::new(m), new))
+        }
+        Err((_, (disk, bus))) => {
+            old.soc.mmc.card.disk = Some(disk);
+            old.soc.bus = bus;
+            None
+        }
+    }
 }
 
 fn duck<R>(f: impl FnOnce(&mut rk3588::Machine) -> R) -> Option<R> {
@@ -279,3 +314,23 @@ pub extern "C" fn sbc_duck_report() -> usize {
 }
 #[no_mangle]
 pub extern "C" fn sbc_duck_report_ptr() -> *const u8 { REPORT.with(|s| s.borrow().as_ptr()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A boot that fails (here: an image with no RAUC slot A) gives back the disk, with the
+    /// guest's writes, and the bus: a reboot that fails doesn't lose the eMMC.
+    #[test]
+    fn a_failed_boot_gives_the_disk_and_the_bus_back() {
+        let how = DuckBoot { flags: BUS, identity: None, append: String::new(), unix0: 0.0 };
+        let mut disk = emu_core::disk::MemDisk::new(2048);
+        disk.write(8, &[0xa5; 512]); // a sector the guest wrote
+        let bus: Option<Box<dyn rk3588::rk3566::Port>> = Some(Box::new(JsBus::new()));
+        let Err((_, (mut back, bus))) = machine(64 << 20, &how, Box::new(disk), bus) else { panic!("an empty image booted") };
+        let mut sector = [0u8; 512];
+        back.read(8, &mut sector);
+        assert_eq!(sector, [0xa5; 512], "the same disk, its writes kept");
+        assert!(bus.is_some(), "and the bus");
+    }
+}

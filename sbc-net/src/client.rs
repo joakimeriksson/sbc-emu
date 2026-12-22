@@ -117,7 +117,9 @@ impl Client {
     /// A UDP datagram from this host's port `sport` to the board's port `dport`, sent at the next
     /// `poll` once the link has a lease and the board's MAC is known: the way in for a host with
     /// no sockets to forward (the browser, where duck-sim's page is a gamepad on the Microduck's
-    /// `netpadd`). The oldest is dropped past `OUTBOX` waiting; false when this one was.
+    /// `netpadd`). It waits while the lease is being taken; past `OUTBOX` waiting, the oldest is
+    /// dropped and this one kept. False only when it wasn't queued: the link is down, or the
+    /// payload is over 1472 bytes (one Ethernet frame).
     pub fn send_udp(&mut self, sport: u16, dport: u16, payload: &[u8]) -> bool {
         if self.dhcp == Dhcp::Down || payload.len() > 1472 {
             return false;

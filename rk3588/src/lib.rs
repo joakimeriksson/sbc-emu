@@ -552,8 +552,9 @@ impl Machine {
         Ok(())
     }
     /// The Microduck: a datagram from the USB-C PC's port `sport` to the board's `dport` on
-    /// 192.168.42.1, sent once the PC has its lease; false when it was dropped (no cable, no
-    /// lease yet, too many waiting).
+    /// 192.168.42.1, sent once the PC has its lease (`sbc_net::client::Client::send_udp`: past
+    /// its `OUTBOX` waiting, the oldest goes). False when it wasn't queued: no cable or no link,
+    /// or over 1472 bytes.
     pub fn usb_send_udp(&mut self, sport: u16, dport: u16, payload: &[u8]) -> bool {
         let Some(otg) = self.soc.usb_otg.as_mut() else { return false };
         self.soc.dirty = true;
