@@ -381,20 +381,22 @@ impl Rkisp {
         };
         let (in_w, in_h) = (in_w.max(1), in_h.max(1));
         let ctrl = self.r(MRSZ_CTRL);
-        let size = |input: u32, scale: u32, down: bool, up: bool| -> u32 {
+        // in u64 and at least 1: a guest's scale and size can make the result pass 32 bits
+        let size = |input: u32, scale: u32, down: bool, up: bool| -> u64 {
             if down && scale > 1 {
-                (u64::from(scale - 1) * u64::from(input - 1)).div_ceil(65536) as u32 + 1
+                (u64::from(scale - 1) * u64::from(input - 1)).div_ceil(65536) + 1
             } else if up && scale > 0 {
-                (u64::from(input - 1) * 65536 / u64::from(scale)) as u32 + 1
+                u64::from(input - 1) * 65536 / u64::from(scale) + 1
             } else {
-                input
+                u64::from(input)
             }
         };
         let w = size(in_w, self.r(MRSZ_SCALE_HY), ctrl & 1 != 0, ctrl & (1 << 4) != 0);
         let h = size(in_h, self.r(MRSZ_SCALE_VY), ctrl & (1 << 2) != 0, ctrl & (1 << 6) != 0);
         let fmt = (self.r(MI_CTRL) >> 22) & 3;
-        // the guest's registers set the size: bounded, so a bad value can't ask for gigabytes
-        ((w as usize).min(MAX_W), (h as usize).min(MAX_H), fmt, self.r(MI_XTD_FORMAT_CTRL) & 1 != 0)
+        // the guest's registers set the size: bounded before narrowing, so a bad value can't ask
+        // for gigabytes or wrap to 0
+        (w.min(MAX_W as u64) as usize, h.min(MAX_H as u64) as usize, fmt, self.r(MI_XTD_FORMAT_CTRL) & 1 != 0)
     }
 
     fn source(&mut self) -> Arc<Rgb> {
@@ -457,9 +459,10 @@ impl Rkisp {
         match fmt {
             2 => {
                 // UYVY
+                // the guest's Y size sets the stride, which only spaces the lines: the line is
+                // 2w bytes, plus room for the last pair's four when the width is odd (not written out)
                 let stride = if y_size >= h { (y_size / h).max(2 * w) } else { 2 * w };
-                // room for the last pair's four bytes when the width is odd (they aren't written out)
-                let mut line = vec![0u8; stride.max(2 * w.next_multiple_of(2))];
+                let mut line = vec![0u8; 2 * w.next_multiple_of(2)];
                 for y in 0..h {
                     for x in (0..w).step_by(2) {
                         let o = 2 * x;
@@ -469,7 +472,7 @@ impl Rkisp {
                         line[o + 2] = ((u16::from(v[y * w + x]) + u16::from(v[y * w + x1]) + 1) / 2) as u8;
                         line[o + 3] = yp[y * w + x1];
                     }
-                    self.mmu.write_bytes(ram, ybase.wrapping_add((y * stride) as u32), &line[..(2 * w).min(stride)]);
+                    self.mmu.write_bytes(ram, ybase.wrapping_add((y * stride) as u32), &line[..2 * w]);
                 }
             }
             1 => {
@@ -734,6 +737,31 @@ mod tests {
         isp.set(MI_MP_Y_SIZE_SHD, 0);
         assert_eq!((isp.geometry().0, isp.geometry().1), (MAX_W, MAX_H));
         isp.write_frame(&mut ram, 1.0);
+    }
+
+    /// A guest's downscale that works out at 2^32 - 1 rows (input 0x10002, scale 0xffff0001) is
+    /// clamped, not narrowed to 0xffffffff and then 0: no overflow, no division by zero, and with a
+    /// one-row picture and a Y size near 4 GB, one 2w-byte line written rather than 4 GB allocated.
+    #[test]
+    fn a_guest_scale_past_32_bits_is_clamped() {
+        let mut isp = Rkisp::new(None);
+        isp.set(MRSZ_CTRL, 0b101); // horizontal and vertical downscale
+        isp.set(ISP_OUT_H_SIZE, 0x10002);
+        isp.set(ISP_OUT_V_SIZE, 0x10002);
+        isp.set(MRSZ_SCALE_HY, 0xffff_0001);
+        isp.set(MRSZ_SCALE_VY, 0xffff_0001);
+        assert_eq!((isp.geometry().0, isp.geometry().1), (MAX_W, MAX_H));
+
+        let mut ram = vec![0u8; 1 << 20];
+        isp.set(MRSZ_CTRL, 0);
+        isp.set(MI_CTRL, 2 << 22); // UYVY
+        isp.set(MI_MP_Y_BASE_AD_SHD, 0x1000);
+        isp.set(ISP_OUT_H_SIZE, 8);
+        isp.set(ISP_OUT_V_SIZE, 1);
+        isp.set(MI_MP_Y_SIZE_SHD, 0xffff_fff0);
+        isp.write_frame(&mut ram, 1.0);
+        assert!(ram[0x1000..0x1000 + 16].iter().any(|&b| b != 0), "the line");
+        assert!(ram[0x1000 + 16..].iter().all(|&b| b == 0), "and nothing past it");
     }
 
     /// The driver's stream-on for NV12 1280x720 from 1920x1080 (the spec's register values), two
