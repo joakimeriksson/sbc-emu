@@ -90,6 +90,55 @@ All of these were measured on microduck-os 1.5.0 with daemon 0.24.2:
   fallback intends: 211 ms a look at 2 Hz. `robotd` keeps its 50 Hz, but the emulated machine
   slows to 0.79× the wall clock. Both detectors are off by default, as Pollen ships them.
 
+## In the browser
+
+The WebAssembly build boots the same image in a browser tab (`wasm/src/microduck.rs`,
+`sbc_boot_microduck`). duck-sim's `web/` pages run it in a worker, with the world on MuJoCo's
+WebAssembly build. The links are the native ones, carried by calls instead of sockets:
+
+- **Servo bus:** `sbc_bus_exchange`, an import the page provides. Each burst goes out with its
+  virtual time; the page steps its physics to that time and answers before the call returns.
+  The same clocked exchange as `--dynamixel clocked:`.
+- **Senses:** `sbc_duck_feed` takes duck-sim's `--camera-feed` messages
+  (`rk3588::camera_feed::apply`, shared with the socket thread). `sbc_duck_leds` returns the face
+  LEDs and `sbc_audio_take` the speaker.
+- **Gamepad:** `sbc_duck_pad` sends a datagram from the USB-C PC to `netpadd` on
+  192.168.42.1:4210 (`sbc_net::client::Client::send_udp`), and `sbc_duck_pad_take` returns the
+  board's replies.
+- **Wi-Fi:** the access point `duck-sim` with DHCP, DNS and SNTP, and nothing behind it
+  (`Machine::attach_wifi_isolated`).
+- **Pacing:** the `REAL_TIME` flag is `--no-catch-up`, so systemd's timers pass in real time as on
+  the native board.
+
+Build it with the `microduck` feature (`SBC_WASM_FEATURES=microduck tools/wasm-build.sh`), then
+`node tools/wasm-smoke-microduck.mjs [seconds] IMAGE` boots it headless. The feature adds the
+import `env.sbc_bus_exchange`, which only duck-sim's page provides; without it the build loads with
+the imports every other page gives, and the Microduck's bus is silent.
+
+Call `sbc_jit(1)` after `sbc_boot_microduck`: before it there is no machine, and the CPUs stay
+interpreted.
+
+Measured on an M-series Mac, microduck-os 1.5.0, one WebAssembly thread:
+
+| | Node | Chrome |
+|---|---|---|
+| Speed (JIT) | 60–90 MIPS | 40–80 MIPS |
+| Boot to `netpadd` driving | about 7 min (94 s of board time) | about 17.5 min, with a Node run competing |
+| `robotd` | 50.0 of 50.0 Hz, 0 missed | 50.0 of 50.0 Hz, 0 missed |
+| World while walking | 0.32× real time | about 0.3× real time |
+
+The booted board is about 93% idle, but its four cores still execute about 260 million
+instructions a second, more than one thread can run. The world follows the board's clock, so the
+duck walks in slow motion instead of missing ticks. Running each core on its own thread is what
+would bring it to real time.
+
+After `reboot` the browser builds a new machine on the same disk. Its RK809 clock starts at the
+page's boot time plus the old machine's uptime, so a time the guest set with `hwclock -w` before
+the reboot doesn't carry over.
+
+What the browser can't reach: Pollen's console page and SSH (no host sockets for
+`--wifi-fwd`), and the image itself, which the page serves from the user's own copy.
+
 ## Not modelled
 
 - **The NPU.** There is no `/dev/rknpu`, so the detectors run on the CPU, slowly (above).

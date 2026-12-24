@@ -288,6 +288,7 @@ dependencies = [
  "rk3588",
  "rockchip-rk3288",
  "ruzstd",
+ "sbc-net",
  "simd-jit",
  "starfive-jh7110",
  "tegra210",

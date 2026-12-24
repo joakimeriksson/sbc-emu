@@ -34,6 +34,9 @@ struct Layout {
     /// the register with the power-off bits, and those bits
     devctrl: usize,
     dev_off: u8,
+    /// the devctrl register's sleep-pin function field and its power-down value, where the
+    /// variant powers off that way (the RK817 family: `RK817_SLPPIN_FUNC_MSK`, `SLPPIN_DN_FUN`)
+    sleep_pin_off: Option<(u8, u8)>,
     /// write-1-to-clear interrupt status registers
     int_sts: &'static [usize],
     /// November's days in the RTC's calendar: 31 on the RK808 (its bug, which Linux converts
@@ -41,15 +44,22 @@ struct Layout {
     november: i64,
 }
 
-const RK808: Layout = Layout { rtc_ctrl: 0x10, rtc_status: 0x11, devctrl: 0x4b, dev_off: DEV_OFF | DEV_OFF_RST, int_sts: &[0x4c, 0x4e], november: 31 };
-/// RK817_RTC_CTRL_REG, RK817_RTC_STATUS_REG, RK817_SYS_CFG(3), RK817_INT_STS_REG0..2
-const RK817: Layout = Layout { rtc_ctrl: 0x0d, rtc_status: 0x0e, devctrl: 0xf4, dev_off: DEV_OFF, int_sts: &[0xf8, 0xfa, 0xfc], november: 30 };
+const RK808: Layout = Layout { rtc_ctrl: 0x10, rtc_status: 0x11, devctrl: 0x4b, dev_off: DEV_OFF | DEV_OFF_RST, sleep_pin_off: None, int_sts: &[0x4c, 0x4e], november: 31 };
+/// RK817_RTC_CTRL_REG, RK817_RTC_STATUS_REG, RK817_SYS_CFG(3), RK817_INT_STS_REG0..2. Rockchip's
+/// 6.1 kernel powers the RK809 off by its sleep pin, never by DEV_OFF: its sys-off handler sets
+/// SYS_CFG(3)'s pin function to power-down (`rk817_shutdown_prepare`) and the pin's assertion
+/// then cuts the supplies. The pin is not modelled, so that function is the power-off here (Linux
+/// sets it nowhere else: suspend and resume take the sleep and reset functions).
+const RK817: Layout = Layout { rtc_ctrl: 0x0d, rtc_status: 0x0e, devctrl: 0xf4, dev_off: DEV_OFF, sleep_pin_off: Some((SLPPIN_FUNC, SLPPIN_DN)), int_sts: &[0xf8, 0xfa, 0xfc], november: 30 };
 // RTC_CTRL
 const STOP_RTC: u8 = 1 << 0;
 const GET_TIME: u8 = 1 << 6;
 // DEVCTRL
 const DEV_OFF: u8 = 1 << 0;
 const DEV_OFF_RST: u8 = 1 << 3;
+// RK817_SYS_CFG(3): the sleep pin's function, and its power-down value
+const SLPPIN_FUNC: u8 = 0x3 << 3;
+const SLPPIN_DN: u8 = 0x2 << 3;
 
 pub struct Rk808 {
     regs: [u8; 256],
@@ -64,7 +74,8 @@ pub struct Rk808 {
     rtc_epoch_ns: u64,
     /// Virtual time of the current access.
     now_ns: u64,
-    /// Linux wrote DEV_OFF or DEV_OFF_RST: the board turns off.
+    /// Linux wrote DEV_OFF or DEV_OFF_RST, or (the RK809) the sleep pin's power-down function:
+    /// the board turns off.
     pub power_off: bool,
 }
 
@@ -168,7 +179,7 @@ impl Rk808 {
             r if r == l.rtc_status || l.int_sts.contains(&r) => self.regs[reg] &= !value,
             r if r == l.devctrl => {
                 self.regs[reg] = value;
-                if value & l.dev_off != 0 {
+                if value & l.dev_off != 0 || l.sleep_pin_off.is_some_and(|(mask, off)| value & mask == off) {
                     self.power_off = true;
                 }
             }
@@ -397,6 +408,21 @@ mod tests {
         pmic.write(RK808.devctrl as u8);
         pmic.write(DEV_OFF_RST);
         assert!(pmic.power_off);
+    }
+
+    /// Rockchip's kernel powers the RK809 off by the sleep pin's function (SYS_CFG(3) bits 4:3 =
+    /// 2, `SLPPIN_DN_FUN`); the sleep and reset functions leave it on.
+    #[test]
+    fn rk809_powers_off_by_its_sleep_pin_function() {
+        let mut pmic = Rk808::rk809(0);
+        for (value, off) in [(SLPPIN_FUNC & (1 << 3), false), (SLPPIN_FUNC, false), (0x24 | SLPPIN_DN, true)] {
+            pmic.power_off = false;
+            pmic.write_reg(0xf4, value);
+            assert_eq!(pmic.power_off, off, "SYS_CFG(3) = {value:#04x}");
+        }
+        let mut pmic = Rk808::new(0);
+        pmic.write_reg(RK808.devctrl, SLPPIN_DN);
+        assert!(!pmic.power_off, "the RK808 has no such function there");
     }
 
     /// The RK809 keeps the Gregorian calendar: 2026-12-20 12:34:56 UTC reads back as itself.

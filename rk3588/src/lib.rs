@@ -545,6 +545,26 @@ impl Machine {
         otg.set_attached(true);
         Ok(())
     }
+    /// The Microduck: plug the USB-C cable from a PC with no host sockets in (the browser's): it
+    /// leases an address all the same, and `usb_send_udp` is its way onto the board.
+    pub fn plug_usb_pc(&mut self) -> Result<(), String> {
+        self.soc.usb_otg.as_mut().ok_or("this board has no USB device-mode port")?.set_attached(true);
+        Ok(())
+    }
+    /// The Microduck: a datagram from the USB-C PC's port `sport` to the board's `dport` on
+    /// 192.168.42.1, sent once the PC has its lease (`sbc_net::client::Client::send_udp`: past
+    /// its `OUTBOX` waiting, the oldest goes). False when it wasn't queued: no cable or no link,
+    /// or over 1472 bytes.
+    pub fn usb_send_udp(&mut self, sport: u16, dport: u16, payload: &[u8]) -> bool {
+        let Some(otg) = self.soc.usb_otg.as_mut() else { return false };
+        self.soc.dirty = true;
+        otg.pc.net.send_udp(sport, dport, payload)
+    }
+    /// The Microduck: the oldest datagram the board sent back to the USB-C PC, to a port
+    /// `usb_send_udp` sent from: (the PC's port, the board's port, payload).
+    pub fn usb_recv_udp(&mut self) -> Option<(u16, u16, Vec<u8>)> {
+        self.soc.usb_otg.as_mut()?.pc.net.recv_udp()
+    }
     /// The Microduck: the access point's network, 192.168.4.0/24 (the duck gets .15).
     pub const fn wifi_gateway() -> [u8; 4] { WIFI_GATEWAY }
     /// The Microduck: an access point in the WQ9201S's range (`spec`: `ssid=NAME[,psk=PASS][,chan=N]`),
@@ -568,6 +588,19 @@ impl Machine {
             for (l, p) in tcp { nat.add_forward_listener(l, p).map_err(|e| format!("Wi-Fi forward to port {p}: {e}"))?; }
             net.nat = Some(nat);
         }
+        chip.attach_ap(cfg, net);
+        Ok(())
+    }
+    /// The Microduck: an access point in range (`spec` as for `attach_wifi`) with its network
+    /// (DHCP, DNS, SNTP from the host's clock) and nothing behind it: no forwards, no NAT. The
+    /// browser's Wi-Fi, which has no host sockets.
+    pub fn attach_wifi_isolated(&mut self, spec: &str) -> Result<(), String> {
+        let cfg = sbc_net::wifi::ApConfig::parse(spec)?;
+        let chip = self.soc.wifi_chip().ok_or("this board has no Wi-Fi chip")?;
+        let mut net = sbc_net::net::VirtualNet::new(false);
+        net.gw_ip = WIFI_GATEWAY;
+        net.dns_ip = [WIFI_GATEWAY[0], WIFI_GATEWAY[1], WIFI_GATEWAY[2], 3];
+        net.sta_ip = [WIFI_GATEWAY[0], WIFI_GATEWAY[1], WIFI_GATEWAY[2], 15];
         chip.attach_ap(cfg, net);
         Ok(())
     }
@@ -746,6 +779,9 @@ impl Machine {
             if total>=end || steps==0 {break Stop::Budget;}
             self.update();
             if self.now>=self.horizon {break Stop::Budget;}
+            // the Microduck's RK809 has cut the supplies (Rockchip's kernel powers off through it,
+            // not through PSCI)
+            if self.soc.pmic_off() {break Stop::PowerOff;}
             if self.state.contains(&CoreState::Run) { for s in self.state.iter_mut() { if *s==CoreState::Wfe {*s=CoreState::Run;} } }
             let runnable=(0..self.cpus.len()).filter(|&k|self.state[k]==CoreState::Run && self.breakpoints.may_run(k)).count();
             if runnable==0 {

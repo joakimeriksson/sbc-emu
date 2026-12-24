@@ -453,6 +453,11 @@ impl Soc {
         if let Some(f) = self.duck_face.as_ref() { for (irq, level) in f.lines() { self.gic.set_line(irq, level); } }
         for (k, &(_, irq)) in GPIO_BANKS.iter().enumerate() { self.gic.set_line(irq, self.gpio[k].irq()); }
     }
+    /// The Microduck's RK809 has powered the board off (`peripherals::rk808`: Linux set its
+    /// sleep pin's power-down function, or DEV_OFF).
+    pub fn pmic_off(&mut self) -> bool {
+        self.duck_audio.as_mut().is_some_and(|a| a.pmic().power_off)
+    }
     pub(crate) fn rk3566_service(&mut self, now: u64) {
         if let Some(bus) = self.bus.as_mut() { bus.pump(&mut self.uart_bus, now); } else { self.uart_bus.out.clear(); }
         if let Some(remote) = self.remote.as_mut() { remote.pump(&mut self.uart_remote, now); }
