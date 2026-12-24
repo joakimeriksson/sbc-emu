@@ -1297,10 +1297,27 @@ impl Cpu {
         let addr = self.xsp(rn);
         let size = 1u32 << size_log;
         if o2 && o1 {
-            return Err(self.unimpl()); // CAS (LSE): not advertised
+            // CAS{A,L,AL}{B,H}: Xs is compared with memory and gets what memory held
+            if !self.profile.v81_atomics || rt2 != 31 { return Err(self.undefined()); }
+            if addr % size as u64 != 0 { return Err(self.abort(addr, true, 0b100001, false)); }
+            let mask = if size == 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
+            let (expected, new) = (self.xr(rs) & mask, self.xr(rt) & mask);
+            let old = self.rmw(bus, addr, size, |old| (old as u64 & mask == expected).then_some(new as u128))? as u64 & mask;
+            self.set_x(rs, old);
+            return Ok(());
         }
         if o1 && !o2 && size_log < 2 {
-            return Err(self.undefined()); // CASP (LSE): not advertised
+            // CASP{A,L,AL}: the even pairs Xs:Xs+1 and Xt:Xt+1, two words or two doublewords
+            if !self.profile.v81_atomics || rt2 != 31 || rs % 2 == 1 || rt % 2 == 1 { return Err(self.undefined()); }
+            let half = 4u32 << size_log;
+            if addr % (2 * half) as u64 != 0 { return Err(self.abort(addr, true, 0b100001, false)); }
+            let m = if half == 8 { u64::MAX } else { 0xffff_ffff };
+            let pack = |lo: u64, hi: u64| (lo & m) as u128 | (((hi & m) as u128) << (8 * half));
+            let (expected, new) = (pack(self.xr(rs), self.xr(rs + 1)), pack(self.xr(rt), self.xr(rt + 1)));
+            let old = self.rmw(bus, addr, 2 * half, |old| (old == expected).then_some(new))?;
+            self.set_x(rs, old as u64 & m);
+            self.set_x(rs + 1, (old >> (8 * half)) as u64 & m);
+            return Ok(());
         }
         // exclusives (atomic) and acquire/release (ordered) accesses must be aligned to their
         // whole size, whatever SCTLR.A says (no FEAT_LSE2): an Alignment fault, before any
@@ -1358,6 +1375,74 @@ impl Cpu {
             }
         }
         Ok(())
+    }
+
+    /// The atomic memory operations (LSE: LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX,
+    /// LDUMIN, SWP; their ST<op> aliases have Rt = XZR) and RCpc's LDAPR{B,H}. Rt gets what memory
+    /// held, zero-extended. Aligned to their size, as the exclusives (no LSE2).
+    fn ldst_atomic(&mut self, bus: &mut dyn Bus, i: u32) -> Result<(), Trap> {
+        let size = 1u32 << bits(i, 31, 30);
+        let (a, r, o3, opc) = (bit(i, 23), bit(i, 22), bit(i, 15), bits(i, 14, 12));
+        let (rs, rn, rt) = (bits(i, 20, 16), bits(i, 9, 5), bits(i, 4, 0));
+        if !self.profile.v81_atomics { return Err(self.undefined()); }
+        let addr = self.xsp(rn);
+        if o3 && opc == 0b100 {
+            // LDAPR: an acquire load (RCpc); the encoding has A = 1, R = 0, Rs = 31
+            if !(a && !r && rs == 31) { return Err(self.undefined()); }
+            if addr % size as u64 != 0 { return Err(self.abort(addr, false, 0b100001, false)); }
+            let v = self.load(bus, addr, size, false)?;
+            if self.mt { std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst); }
+            self.set_x(rt, v as u64);
+            return Ok(());
+        }
+        if o3 && opc != 0 { return Err(self.undefined()); }
+        if addr % size as u64 != 0 { return Err(self.abort(addr, true, 0b100001, false)); }
+        let mask = if size == 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
+        let x = self.xr(rs) & mask;
+        let sx = |v: u64| ((v << (64 - 8 * size)) as i64) >> (64 - 8 * size);
+        let old = self.rmw(bus, addr, size, |old| {
+            let old = old as u64 & mask;
+            Some((match (o3, opc) {
+                (true, _) => x,                                     // SWP
+                (_, 0) => old.wrapping_add(x),                      // LDADD
+                (_, 1) => old & !x,                                 // LDCLR
+                (_, 2) => old ^ x,                                  // LDEOR
+                (_, 3) => old | x,                                  // LDSET
+                (_, 4) => if sx(old) >= sx(x) { old } else { x },   // LDSMAX
+                (_, 5) => if sx(old) <= sx(x) { old } else { x },   // LDSMIN
+                (_, 6) => old.max(x),                               // LDUMAX
+                _ => old.min(x),                                    // LDUMIN
+            } & mask) as u128)
+        })?;
+        self.set_x(rt, old as u64 & mask);
+        Ok(())
+    }
+
+    /// A read-modify-write of `size` bytes (1..16) at `va`, atomic against the other cores when
+    /// they run in parallel: `f` maps what memory holds to what to store, or None to store
+    /// nothing (a CAS that compares unequal). Returns what memory held. Ordered as SeqCst both
+    /// ways, which covers the acquire and release forms; a store that faults (a read-only page:
+    /// copy-on-write) leaves memory and the registers as they were.
+    fn rmw(&mut self, bus: &mut dyn Bus, va: u64, size: u32, f: impl Fn(u128) -> Option<u128>) -> Result<u128, Trap> {
+        use std::sync::atomic::{fence, Ordering::SeqCst};
+        if self.mt { fence(SeqCst); }
+        let load = |cpu: &mut Self, bus: &mut dyn Bus| -> Result<u128, Trap> {
+            if size <= 8 { return cpu.load(bus, va, size, false); }
+            let (lo, hi) = (cpu.load(bus, va, 8, false)?, cpu.load(bus, va + 8, 8, false)?);
+            Ok(lo | (hi << 64))
+        };
+        let old = loop {
+            let old = load(self, bus)?;
+            let Some(new) = f(old) else { break old };
+            if !self.mt {
+                if size <= 8 { self.store(bus, va, size, new, false)?; }
+                else { self.pa(bus, va + 8, Access::Write)?; self.store(bus, va, 8, new & u64::MAX as u128, false)?; self.store(bus, va + 8, 8, new >> 64, false)?; }
+                break old;
+            }
+            if self.store_cas(bus, va, size, old, new)? { break old; }
+        };
+        if self.mt { fence(SeqCst); }
+        Ok(old)
     }
 
     /// Store-exclusive with other cores running at the same time: the store happens only if
@@ -1458,6 +1543,11 @@ impl Cpu {
     }
 
     fn ldst_reg(&mut self, bus: &mut dyn Bus, i: u32) -> Result<(), Trap> {
+        // the atomic memory operations (bit 21 set, bits 11:10 = 00, no immediate): their A and R
+        // bits sit where the size/opc decode below has unallocated combinations
+        if !bit(i, 26) && bits(i, 25, 24) == 0 && bit(i, 21) && bits(i, 11, 10) == 0b00 {
+            return self.ldst_atomic(bus, i);
+        }
         let size_log = bits(i, 31, 30);
         let vec = bit(i, 26);
         let opc = bits(i, 23, 22);
@@ -1494,7 +1584,7 @@ impl Cpu {
         } else if bit(i, 21) {
             if bits(i, 11, 10) != 0b10 {
                 return Err(self.unimpl());
-            } // atomic memory ops (LSE)
+            }
             let option = bits(i, 15, 13);
             if option & 2 == 0 {
                 return Err(self.undefined());

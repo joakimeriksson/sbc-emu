@@ -639,7 +639,7 @@ impl Xudc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usb_pc::tests::l4t_config;
+    use crate::usb_pc::fixtures::l4t_config;
 
     const RAM: u64 = 0x8000_0000;
     const ERST0: u64 = RAM + 0x1000;

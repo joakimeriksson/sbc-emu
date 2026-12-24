@@ -26,9 +26,14 @@
 //! controller model (an SoC's) drives START, bytes and STOP.
 
 pub mod act8846;
+pub mod awinic;
 pub mod bcm43455;
 pub mod bcm4350;
 pub mod dma;
+pub mod dwc3;
+pub mod h264;
+pub mod hci;
+pub mod wq9201s;
 pub mod dw_hdmi;
 pub mod gic;
 pub mod hym8563;
@@ -43,9 +48,12 @@ pub mod rtl8168;
 pub mod sdio;
 pub mod spi;
 pub mod syr82x;
+pub mod st25r100;
 pub mod tegra_i2c;
 pub mod timebase;
 pub mod uart;
+pub mod usb_pc;
+pub mod vl53l8cx;
 pub mod xhci;
 
 pub use gic::{Gic, NCPU, SPURIOUS};

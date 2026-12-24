@@ -299,3 +299,50 @@ fn a_forward_listener_keeps_working_in_the_next_nat() {
     assert_eq!(syn[0][34 + 13] & SYN, SYN);
     assert_eq!(u16::from_be_bytes([syn[0][36], syn[0][37]]), 22);
 }
+
+/// With `outbound` off the guest's new connections and UDP flows are refused before any host
+/// socket is made (the forwards still come in).
+#[test]
+fn no_outbound_refuses_new_flows_without_connecting() {
+    let mut nat = Nat::new(false);
+    nat.outbound = false;
+    let mut syn = vec![0u8; 20];
+    syn[0..2].copy_from_slice(&40000u16.to_be_bytes());
+    syn[2..4].copy_from_slice(&80u16.to_be_bytes());
+    syn[12] = 5 << 4;
+    syn[13] = SYN;
+    let guest = [192, 168, 4, 15];
+    let out = nat.tcp_in_with_connect(&[2; 6], &guest, &[203, 0, 113, 1], &syn, 0, |_| panic!("no connection may be made"));
+    assert!(out.is_empty());
+    assert_eq!(nat.tcp_refused, 1);
+    nat.udp_out(&[2; 6], &guest, 40000, &[203, 0, 113, 1], &[203, 0, 113, 1], 53, b"q", 0);
+    assert_eq!(nat.udp_flows, 0);
+}
+
+/// `auto_udp_forwards`: a guest port gets host 127.0.0.1 of the same number, once, and what the host
+/// sends there reaches the guest from the gateway's port of that number.
+#[test]
+fn auto_udp_forward_binds_the_same_loopback_port_once() {
+    let mut nat = Nat::new(false);
+    nat.auto_udp_forwards = true;
+    // a free port number for the guest's socket
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    nat.auto_udp_forward(port);
+    nat.auto_udp_forward(port);
+    assert_eq!(nat.udp_forwards.iter().filter(|f| f.guest_port == port).count(), 1);
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.send_to(b"stun", ("127.0.0.1", port)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let out = nat.poll(0, Some(([2; 6], [192, 168, 4, 15])), [192, 168, 4, 1]);
+    assert_eq!(out.len(), 1);
+    let frame = &out[0];
+    // UDP source port = the forward's port, destination = the guest's port
+    let udp = &frame[14 + 20..];
+    assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), port);
+    assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), port);
+    assert!(nat.udp_forward_reply(port, b"answer"));
+    let mut buf = [0u8; 16];
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+    let (n, _) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"answer");
+}

@@ -202,6 +202,12 @@ impl Client {
         let to_us = Some(dip) == self.ip;
         match p[9] {
             17 if body.len() >= 8 && be16(&body[2..4]) == 68 => self.on_dhcp(&body[8..], src, now_us),
+            // an answer to a UDP forward's client (the board's side of `Nat::add_udp_forward`)
+            17 if to_us && body.len() >= 8 => {
+                let len = usize::from(be16(&body[4..6])).clamp(8, body.len());
+                self.nat.udp_forward_reply(be16(&body[2..4]), &body[8..len]);
+                Vec::new()
+            }
             1 if to_us && body.len() >= 8 && body[0] == 8 => {
                 let mut icmp = body.to_vec();
                 icmp[0] = 0;

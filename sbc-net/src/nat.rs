@@ -17,6 +17,8 @@ const RETRANSMIT_US: u64 = 300_000;
 const IDLE_CLOSE_US: u64 = 120_000_000;
 const TIME_WAIT_US: u64 = 30_000_000;
 const MAX_FLOWS: usize = 64;
+/// The most automatic UDP forwards (`auto_udp_forwards`) kept at once.
+const MAX_AUTO_UDP: usize = 32;
 const MAX_CONNECTS: usize = 8;
 const UDP_BATCH: usize = 16;
 const FIN: u8 = 0x01;
@@ -185,9 +187,20 @@ struct Forward {
     guest_port: u16,
 }
 
+/// A host UDP port relayed to a guest UDP port: each datagram the host port receives goes to the
+/// guest from the gateway's `local_port` (the host port's own number), and what the guest sends
+/// back to that port goes to whoever sent last (one client at a time, as a gamepad has).
+struct UdpForward {
+    sock: UdpSocket,
+    guest_port: u16,
+    local_port: u16,
+    peer: Option<SocketAddr>,
+}
+
 pub struct Nat {
     tcp: Vec<Tcp>,
     forwards: Vec<Forward>,
+    udp_forwards: Vec<UdpForward>,
     /// source ports for forwarded connections (as seen by the guest, from the gateway)
     next_fwd_port: u16,
     udp: Vec<Udp>,
@@ -196,24 +209,43 @@ pub struct Nat {
     /// the host resolver left a query unanswered: no waiting for replies until then
     dns_quiet_until: Option<std::time::Instant>,
     pub log: bool,
+    /// The guest may open connections and UDP flows to the host's network (true by default);
+    /// false keeps only the forwards, into the guest.
+    pub outbound: bool,
+    /// A guest UDP port that sends to the gateway gets a host port of the same number on loopback,
+    /// forwarded to it (false by default): how a WebRTC peer on the host reaches a guest whose ICE
+    /// candidates it was handed with the guest's addresses rewritten to 127.0.0.1, after the
+    /// host peer's own candidates were rewritten to the gateway's address.
+    pub auto_udp_forwards: bool,
+    auto_forwarded: Vec<u16>,
     pub tcp_opened: u64, pub tcp_refused: u64, pub udp_flows: u64,
     pub udp_evicted: u64, pub udp_send_errors: u64,
     pub bytes_to_host: u64, pub bytes_to_guest: u64,
+    /// when the host sockets were last polled, host time and the caller's (see `HOST_POLL_EVERY`)
+    last_poll: Option<(std::time::Instant, u64)>,
 }
+
+/// The NAT polls at most this often, by host time or by the caller's clock (whichever has moved
+/// on that far: its timers run on the caller's). A machine services its devices far more often
+/// than that, and every poll costs a syscall per socket and listener: unthrottled, polling took a
+/// third of an emulated Microduck's main thread with its camera streaming.
+const HOST_POLL_EVERY: std::time::Duration = std::time::Duration::from_micros(500);
 
 impl Nat {
     pub fn new(log: bool) -> Self {
-        Self { tcp: Vec::new(), forwards: Vec::new(), next_fwd_port: 49152, udp: Vec::new(), isn: 0x1000, resolver: host_resolver(), dns_quiet_until: None, log,
-            tcp_opened: 0, tcp_refused: 0, udp_flows: 0, udp_evicted: 0, udp_send_errors: 0, bytes_to_host: 0, bytes_to_guest: 0 }
+        Self { tcp: Vec::new(), forwards: Vec::new(), udp_forwards: Vec::new(), next_fwd_port: 49152, udp: Vec::new(), isn: 0x1000, resolver: host_resolver(), dns_quiet_until: None, log, outbound: true, auto_udp_forwards: false, auto_forwarded: Vec::new(),
+            tcp_opened: 0, tcp_refused: 0, udp_flows: 0, udp_evicted: 0, udp_send_errors: 0, bytes_to_host: 0, bytes_to_guest: 0, last_poll: None }
     }
 
     /// Forward a UDP datagram through a connected socket, which accepts replies only from its peer.
     #[allow(clippy::too_many_arguments, reason = "packet fields stay explicit at the protocol boundary")]
     pub fn udp_out(&mut self, gmac: &[u8; 6], gip: &[u8; 4], sport: u16, dip: &[u8; 4], reply_src: &[u8; 4],
                    dport: u16, payload: &[u8], now_us: u64) {
+        self.last_poll = None; // the guest sent: the next poll acts on it at once
         let idx = self.udp.iter().position(|f| f.guest_ip == *gip && f.guest_port == sport && f.dst_ip == *dip && f.dst_port == dport);
         let idx = match idx {
             Some(i) => i,
+            None if !self.outbound => return,
             None => {
                 let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return };
                 if sock.connect(address(dip, dport)).is_err() || sock.set_nonblocking(true).is_err() { return; }
@@ -257,7 +289,51 @@ impl Nat {
     }
 
     /// Port forwards are configured (the network must find the guest to deliver them).
-    pub fn has_forwards(&self) -> bool { !self.forwards.is_empty() }
+    pub fn has_forwards(&self) -> bool { !self.forwards.is_empty() || !self.udp_forwards.is_empty() }
+
+    /// Relay datagrams received on `host` to the guest's UDP `guest_port`, and the guest's
+    /// answers back (QEMU's `hostfwd=udp:`).
+    pub fn add_udp_forward(&mut self, host: SocketAddr, guest_port: u16) -> io::Result<()> {
+        self.add_udp_forward_socket(UdpSocket::bind(host)?, guest_port)
+    }
+
+    /// `add_udp_forward` on an already bound socket (a `try_clone` of one bound for the whole run,
+    /// as `add_forward_listener`).
+    pub fn add_udp_forward_socket(&mut self, sock: UdpSocket, guest_port: u16) -> io::Result<()> {
+        sock.set_nonblocking(true)?;
+        let local_port = sock.local_addr()?.port();
+        self.udp_forwards.push(UdpForward { sock, guest_port, local_port, peer: None });
+        Ok(())
+    }
+
+    /// `auto_udp_forwards`: forward host 127.0.0.1:`guest_port` to the guest's `guest_port`, once.
+    /// The oldest automatic forward goes when there are too many; a port the host has taken is
+    /// skipped (the peer that was told about it then cannot reach it).
+    pub fn auto_udp_forward(&mut self, guest_port: u16) {
+        if self.udp_forwards.iter().any(|f| f.guest_port == guest_port) { return; }
+        if self.auto_forwarded.len() >= MAX_AUTO_UDP {
+            let old = self.auto_forwarded.remove(0);
+            self.udp_forwards.retain(|f| f.guest_port != old);
+        }
+        match UdpSocket::bind(("127.0.0.1", guest_port)).and_then(|sock| self.add_udp_forward_socket(sock, guest_port)) {
+            Ok(()) => {
+                self.auto_forwarded.push(guest_port);
+                if self.log { eprintln!("[nat] UDP 127.0.0.1:{guest_port} -> guest port {guest_port} (automatic)"); }
+            }
+            Err(e) => if self.log { eprintln!("[nat] UDP 127.0.0.1:{guest_port}: {e}; not forwarded"); },
+        }
+    }
+
+    /// A datagram the guest sent to the gateway's `local_port`: an answer for a UDP forward's
+    /// client. False when no forward has that port (the caller drops it).
+    pub fn udp_forward_reply(&mut self, local_port: u16, payload: &[u8]) -> bool {
+        self.last_poll = None; // the guest sent: the next poll acts on it at once
+        let Some(f) = self.udp_forwards.iter().find(|f| f.local_port == local_port) else { return false };
+        if let Some(peer) = f.peer {
+            if f.sock.send_to(payload, peer).is_ok() { self.bytes_to_host += payload.len() as u64; }
+        }
+        true
+    }
 
     /// Accept connections on `host` and relay them to the guest's TCP `guest_port`.
     pub fn add_forward(&mut self, host: SocketAddr, guest_port: u16) -> io::Result<()> {
@@ -295,6 +371,7 @@ impl Nat {
     }
 
     pub fn tcp_in(&mut self, gmac: &[u8; 6], gip: &[u8; 4], dip: &[u8; 4], seg: &[u8], now_us: u64) -> Vec<Vec<u8>> {
+        self.last_poll = None; // the guest sent: the next poll acts on it at once
         self.tcp_in_with_connect(gmac, gip, dip, seg, now_us, connect)
     }
 
@@ -313,6 +390,7 @@ impl Nat {
         let window = u16::from_be_bytes([seg[14], seg[15]]);
         let idx = self.tcp.iter().position(|c| c.guest_ip == *gip && c.guest_port == sport && c.dst_port == dport && c.dst_ip == *dip);
         if flags & (SYN | ACK | RST) == SYN && idx.is_none() {
+            if !self.outbound { self.tcp_refused += 1; return Vec::new(); }
             let evict = if self.tcp.len() >= MAX_FLOWS {
                 // Finished flows remember final ACKs only while their bounded slots are spare.
                 let Some(i) = self.tcp.iter().position(|c| matches!(c.transport, Transport::TimeWait | Transport::Closed)) else { return Vec::new() };
@@ -361,8 +439,24 @@ impl Nat {
     /// Pump a bounded amount of host traffic, then retransmit and expire flows. `guest` (MAC
     /// and IP, once known) is where forwarded connections go; `gw_ip` is where they come from.
     pub fn poll(&mut self, now_us: u64, guest: Option<([u8; 6], [u8; 4])>, gw_ip: [u8; 4]) -> Vec<Vec<u8>> {
+        if self.last_poll.is_some_and(|(t, us)| t.elapsed() < HOST_POLL_EVERY
+            && now_us < us.saturating_add(HOST_POLL_EVERY.as_micros() as u64)) { return Vec::new(); }
+        self.last_poll = Some((std::time::Instant::now(), now_us));
         let mut out = Vec::new();
         if let Some(g) = guest { self.accept_forwards(g, gw_ip, now_us, &mut out); }
+        if let Some((gmac, gip)) = guest {
+            let mut buf = [0; 2048];
+            for f in &mut self.udp_forwards {
+                for _ in 0..UDP_BATCH {
+                    let Ok((n, peer)) = f.sock.recv_from(&mut buf) else { break };
+                    if self.log && f.peer != Some(peer) { eprintln!("[nat] UDP forward {peer} -> guest port {}", f.guest_port); }
+                    f.peer = Some(peer);
+                    self.bytes_to_guest += n as u64;
+                    let udp = udp_packet(&gw_ip, &gip, f.local_port, f.guest_port, &buf[..n]);
+                    out.push(ethernet(&gmac, &GATEWAY_MAC, 0x0800, &ip_packet(17, &gw_ip, &gip, &udp)));
+                }
+            }
+        }
         for c in &mut self.tcp {
             if c.closed() { continue; }
             if c.host_closed && c.guest_write == GuestWrite::Closed && c.unacked.is_empty()

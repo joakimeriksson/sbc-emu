@@ -99,9 +99,20 @@ impl VirtualNet {
         let mut dip = [0u8; 4]; dip.copy_from_slice(&p[16..20]);
         match proto {
             17 if body.len() >= 8 && be16(&body[2..4]) == 67 => self.dhcp(&body[8..], src),
+            // UDP to the gateway itself: an answer to a UDP forward's client, or (with
+            // `auto_udp_forwards`) an ICE check from a guest port the host should reach
+            17 if body.len() >= 8 && self.nat.is_some() && dip == self.gw_ip => {
+                let (sport, dport) = (be16(&body[0..2]), be16(&body[2..4]));
+                let nat = self.nat.as_mut().unwrap();
+                if !nat.udp_forward_reply(dport, &body[8..]) && nat.auto_udp_forwards {
+                    nat.auto_udp_forward(sport);
+                }
+                Vec::new()
+            }
             // with NAT the flow goes out through a host socket; DNS is redirected to the host's own
-            // resolver but still looks like it came from the emulated one
-            17 if body.len() >= 8 && self.nat.is_some() => {
+            // resolver but still looks like it came from the emulated one (a NAT that lets nothing
+            // out leaves DNS to the emulated resolver below, so names fail fast rather than time out)
+            17 if body.len() >= 8 && self.nat.as_ref().is_some_and(|n| n.outbound || be16(&body[2..4]) != 53) => {
                 let (sport, dport) = (be16(&body[0..2]), be16(&body[2..4]));
                 let (host_dst, reply_src) = if dport == 53 { (self.nat.as_ref().unwrap().resolver, dip) } else { (dip, dip) };
                 let now = self.now_us;

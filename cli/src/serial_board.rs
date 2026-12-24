@@ -183,15 +183,25 @@ impl std::fmt::Display for GpioEvent {
     }
 }
 
-/// Where `--audio-out` goes: a WAV file, or raw 16-bit little-endian stereo for any other
-/// path (a named pipe for a live player such as `ffplay -f s16le -ar RATE -ch_layout stereo`).
+/// Where `--audio-out` goes: a WAV file, raw 16-bit little-endian stereo for any other
+/// path (a named pipe for a live player such as `ffplay -f s16le -ar RATE -ch_layout stereo`),
+/// or, for `tcp:HOST:PORT`, a TCP connection to a listener that plays it live: each chunk is
+/// its sample rate and sample count (u32 little-endian) and then the samples. A listener that
+/// falls behind loses chunks rather than slowing the board.
 enum AudioOut {
     Wav(crate::wav::Wav),
     Raw(std::fs::File),
+    Tcp(std::net::TcpStream),
 }
 
 impl AudioOut {
     fn open(path: &str) -> std::io::Result<Self> {
+        if let Some(addr) = path.strip_prefix("tcp:") {
+            let s = std::net::TcpStream::connect(addr)?;
+            s.set_nodelay(true)?;
+            s.set_nonblocking(true)?;
+            return Ok(AudioOut::Tcp(s));
+        }
         Ok(if path.ends_with(".wav") {
             AudioOut::Wav(crate::wav::Wav::create(path)?)
         } else {
@@ -206,6 +216,23 @@ impl AudioOut {
                 let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
                 let _ = f.write_all(&bytes);
             }
+            AudioOut::Tcp(s) if !samples.is_empty() => {
+                let mut chunk = Vec::with_capacity(8 + samples.len() * 2);
+                chunk.extend_from_slice(&rate.to_le_bytes());
+                chunk.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+                chunk.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+                // a whole chunk or none: a partial write would leave the stream out of step
+                let mut sent = 0;
+                while sent < chunk.len() {
+                    match s.write(&chunk[sent..]) {
+                        Ok(0) => break,
+                        Ok(n) => sent += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && sent > 0 => std::thread::yield_now(),
+                        Err(_) => break,
+                    }
+                }
+            }
+            AudioOut::Tcp(_) => {}
         }
     }
 }
@@ -261,7 +288,7 @@ pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), St
     while index < args.len() {
         let a = args[index].as_str();
         // flags; a board's own (--can-log) only where it offers them
-        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time") || a == "--can-log" && extra.contains(&a) {
+        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time" | "--no-catch-up") || a == "--can-log" && extra.contains(&a) {
             index += 1;
             continue;
         }
@@ -304,6 +331,9 @@ pub(crate) struct RunConfig {
     /// `--fast-time` (or `SBC_IDLE=fast-time`): an idle wait does not sleep off the guest's lead
     /// over the wall clock (`crate::pacing`).
     pub fast_time: bool,
+    /// `--no-catch-up` (or `SBC_IDLE=no-catch-up`): idle time passes one for one with the wall
+    /// clock and lost time is never raced back (`crate::pacing`).
+    pub no_catch_up: bool,
     /// `--can-log`: print the CAN buses' traffic (boards with CAN)
     pub can_log: bool,
     /// `--cosim HOST:PORT`, `--can-record FILE`, `--can-replay FILE` (`crate::cosim`)
@@ -346,6 +376,7 @@ impl RunConfig {
         let restore = arg(args, "--restore").map(str::to_owned);
         let snapshot = arg(args, "--snapshot").map_or_else(|| format!("{tag}.snap"), str::to_owned);
         let fast_time = crate::pacing::fast_time(args);
+        let no_catch_up = crate::pacing::no_catch_up(args);
         let can_log = args.iter().any(|a| a == "--can-log");
         let events = arg(args, "--events").map(str::to_owned);
         let lockstep = lockstep::Options { connect: arg(args, "--lockstep").map(str::to_owned), record: arg(args, "--lockstep-record").map(str::to_owned), replay: arg(args, "--lockstep-replay").map(str::to_owned) };
@@ -358,7 +389,7 @@ impl RunConfig {
                 return Err("wait-idle cannot be used with lock-step: it waits on wall time".into());
             }
         }
-        Ok(Self { lockstep, tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, can_log, events, cosim: arg(args, "--cosim").map(str::to_owned), can_record: arg(args, "--can-record").map(str::to_owned), can_replay: arg(args, "--can-replay").map(str::to_owned) })
+        Ok(Self { lockstep, tag, script, timeout, max_insns, screenshot, vnc, audio_out, hdmi_audio_out, gdb, gdb_wait, restore, snapshot, fast_time, no_catch_up, can_log, events, cosim: arg(args, "--cosim").map(str::to_owned), can_record: arg(args, "--can-record").map(str::to_owned), can_replay: arg(args, "--can-replay").map(str::to_owned) })
     }
 }
 
@@ -951,6 +982,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                 // --fast-time: a lead the guest built up while it computed counts as passed
                 if config.fast_time {
                     anchor = crate::pacing::without_lead(anchor, Instant::now(), m.now());
+                }
+                if config.no_catch_up {
+                    anchor = crate::pacing::without_lag(anchor, Instant::now(), m.now());
                 }
                 // Virtual time never runs ahead of the wall clock while idle: sleep until the
                 // deadline's wall time. (Not only while the guest is ahead: after each turn its

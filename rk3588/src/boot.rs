@@ -1,9 +1,23 @@
 //! Linux arm64 direct boot with a reduced RK3588S DT, not the vendor firmware chain.
 //! The DT follows the board (`BoardModel`): the Orange Pi 5's devices, or the Radxa CM5's.
 use emu_core::fdt::Fdt;
-use crate::{BoardModel, Machine};
+use crate::{BoardModel, Chip, Machine};
 
 pub const DEFAULT_CMDLINE:&str="console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfeb50000 8250.nr_uarts=3 rdinit=/init loglevel=7";
+/// The RK3566's (Radxa Zero 3W): its UART2, or UART3 when UART2 is the servo bus.
+pub const DEFAULT_CMDLINE_RK3566:&str="console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfe660000 8250.nr_uarts=10 rdinit=/init loglevel=7";
+pub const DEFAULT_CMDLINE_RK3566_BUS:&str="console=ttyS3,1500000n8 earlycon=uart8250,mmio32,0xfe670000 8250.nr_uarts=10 rdinit=/init loglevel=7";
+/// The console part of the command line the emulated firmware gives an Armbian image.
+fn console_args(board:BoardModel,uart2_bus:bool)->String {
+    // the Microduck's own board: UART2 is only the console, `ttyS3` by its alias swap (the image
+    // itself names `ttyFIQ0`, Rockchip's FIQ debugger, which the emulator does not have)
+    if board==BoardModel::Microduck {return format!("console=ttyS3,1500000 earlycon=uart8250,mmio32,{:#x} 8250.nr_uarts=10",crate::rk3566::UART2);}
+    match (board.chip(),uart2_bus) {
+        (Chip::Rk3566,true)=>format!("console=ttyS3,1500000 earlycon=uart8250,mmio32,{:#x} 8250.nr_uarts=10",crate::rk3566::UART3),
+        (Chip::Rk3566,false)=>format!("console=ttyS2,1500000 earlycon=uart8250,mmio32,{:#x} 8250.nr_uarts=10",crate::rk3566::UART2),
+        _=>"console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 8250.nr_uarts=3".into(),
+    }
+}
 pub const DTB:u64=0x03f0_0000;
 /// Phandles of the cpu nodes (core k: CPU_PHANDLE + k).
 const CPU_PHANDLE:u32=0x10;
@@ -28,11 +42,15 @@ pub struct Hardware {
     pub spi_cs_gpio: [[Option<(usize, u32)>; crate::spi::CHIP_SELECTS]; 3],
     /// the GPIOs SPI devices interrupt on (`Soc::spi_irq_gpio`)
     pub spi_irq_gpio: [[Option<(usize, u32)>; crate::spi::CHIP_SELECTS]; 3],
+    /// RK3566: UART2 is wired to a bus (the Microduck's servos), the console is UART3
+    pub uart2_bus: bool,
+    /// RK3566: UART4 is attached (`Machine::attach_uart4`)
+    pub uart4: bool,
 }
 impl Hardware {
     pub fn of(m:&Machine)->Self {
         let spi=std::array::from_fn(|k|std::array::from_fn(|n|m.soc.spi[k].devices[n].as_ref().map(|d|d.of_node())));
-        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout,spi,spi_cs_gpio:m.soc.spi_cs_gpio,spi_irq_gpio:m.soc.spi_irq_gpio}
+        Self{board:m.board,sd:m.soc.mmc.card.present(),gpu:m.gpu_probe,cpus:m.cpus.len(),framebuffer:m.soc.display.scanout,spi,spi_cs_gpio:m.soc.spi_cs_gpio,spi_irq_gpio:m.soc.spi_irq_gpio,uart2_bus:m.soc.bus.is_some(),uart4:m.soc.remote.is_some()}
     }
 }
 
@@ -40,6 +58,7 @@ pub fn device_tree(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>, sd:bool)->Vec<
     device_tree_for(ram,cmdline,initrd,&Hardware{sd,cpus:1,..Default::default()})
 }
 pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardware)->Vec<u8> {
+    if hw.board.chip()==Chip::Rk3566 { return device_tree_rk3566(ram,cmdline,initrd,hw); }
     let (sd,gpu,cpus)=(hw.sd,hw.gpu,hw.cpus);
     let mut f=Fdt::default();
     f.begin("");
@@ -51,6 +70,7 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         BoardModel::RadxaCm5=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Radxa CM5 (sbc-emu reduced RK3588S DT)");}
         // the carrier is an overlay on the module's DT (mcb-io.dts): the compatible stays the CM5's
         BoardModel::AsimovMcb=>{f.strs("compatible", &["radxa,cm5","rockchip,rk3588s"]);f.str("model","Asimov 1 motion control board, Radxa CM5 (sbc-emu reduced RK3588S DT)");}
+        BoardModel::RadxaZero3|BoardModel::Microduck=>unreachable!("the RK3566's tree is device_tree_rk3566"),
     }
     f.cells("#address-cells",&[2]); f.cells("#size-cells",&[2]); f.cells("interrupt-parent",&[1]);
     f.begin("aliases");f.str("serial2","/serial@feb50000");
@@ -184,6 +204,315 @@ pub fn device_tree_for(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardwar
         sd_node(&mut f);
     }
     f.end();f.finish()
+}
+
+/// The Radxa Zero 3W's reduced RK3566 DT: four Cortex-A55 in one cluster, the GIC-600, UART2 (and
+/// UART3 when UART2 is the servo bus) and the microSD slot, at the addresses of mainline's
+/// `rk356x-base.dtsi`. Clocks are the firmware's, fixed: no CRU, PMU or pin controller, as on the
+/// RK3588 boards.
+fn device_tree_rk3566(ram:u64,cmdline:&str,initrd:Option<(u64,u64)>,hw:&Hardware)->Vec<u8> {
+    use crate::rk3566::*;
+    let mut f=Fdt::default();
+    f.begin("");
+    let duck=hw.board==BoardModel::Microduck;
+    if duck {
+        // the root compatible and model of Pollen's rk3566-microduck-face-board-v1.dtb
+        // (microduck_yocto): robotd-params reads the first string as `face-board-v1`
+        f.strs("compatible",&["pollen,microduck-face-board-v1","pollen,microduck-beta","rockchip,rk3566"]);
+        f.str("model","Pollen Robotics microduck beta, face board V1.0 (sbc-emu reduced RK3566 DT)");
+    } else {
+        // the root compatible of Armbian's own rk3566-radxa-zero3.dtb (vendor 6.1): the board as
+        // robotd's `Board::detect` and the image's userland know it
+        f.strs("compatible",&["radxa,zero3-aic8800ds2","rockchip,rk3566"]);f.str("model","Radxa ZERO 3 (sbc-emu reduced RK3566 DT)");
+    }
+    f.cells("#address-cells",&[2]);f.cells("#size-cells",&[2]);f.cells("interrupt-parent",&[1]);
+    // the UARTs' numbers. The Zero 3W: ttyS2 is UART2 whatever else is there, as on the board.
+    // The Microduck's board: Pollen's alias swap, the bus UART3 is ttyS2 and the console UART2 is
+    // ttyS3; and the eMMC is mmc0 (the image's disk is mmcblk0 whichever host carries it here)
+    f.begin("aliases");
+    if duck {
+        f.str("serial2",&format!("/serial@{UART3:x}"));f.str("serial3",&format!("/serial@{UART2:x}"));
+        if hw.sd {f.str("mmc0",&format!("/mmc@{SDMMC0:x}"));}
+        // rk3x-i2c (the BSP's) numbers its adapters by alias only, and refuses a bus without one
+        f.str("i2c0",&format!("/i2c@{:x}",crate::duck_audio::I2C0));
+        f.str("i2c1",&format!("/i2c@{:x}",crate::duck_board::I2C1));
+        f.str("i2c2",&format!("/i2c@{:x}",crate::duck_camera::I2C2));
+        f.str("i2c3",&format!("/i2c@{:x}",crate::duck_face::I2C3));
+        // gpio-rockchip numbers its banks by alias
+        for (k,(base,_)) in crate::rk3566::GPIO_BANKS.iter().enumerate() {f.str(&format!("gpio{k}"),&format!("/pinctrl/gpio@{base:x}"));}
+        f.str("csi2dphy0","/csi2-dphy0");
+        // spidev names its devices after the bus alias: /dev/spidev1.0 (NFC), /dev/spidev3.0 (ToF)
+        f.str("spi1",&format!("/spi@{:x}",crate::duck_spi::SPI1));f.str("spi3",&format!("/spi@{:x}",crate::duck_spi::SPI3));
+        f.str("serial1",&format!("/serial@{UART1:x}"));
+        f.str("mmc2",&format!("/mmc@{SDMMC1:x}"));
+    } else {
+        f.str("serial2",&format!("/serial@{UART2:x}"));
+        if hw.uart2_bus {f.str("serial3",&format!("/serial@{UART3:x}"));}
+    }
+    if hw.uart4 {f.str("serial4",&format!("/serial@{UART4:x}"));}
+    f.end();
+    f.begin("chosen");f.str("bootargs",cmdline);f.str("stdout-path",if duck || hw.uart2_bus {"serial3:1500000n8"} else {"serial2:1500000n8"});
+    if let Some((a,b))=initrd {f.cells("linux,initrd-start",&[(a>>32) as u32,a as u32]);f.cells("linux,initrd-end",&[(b>>32) as u32,b as u32]);}
+    f.end();
+    f.begin("memory@0");f.str("device_type","memory");f.cells("reg",&[0,0,(ram>>32) as u32,ram as u32]);f.end();
+    f.begin("cpus");f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    for k in 0..hw.cpus {
+        let reg=crate::gic::affinity(k) as u32;
+        f.begin(&format!("cpu@{reg:x}"));f.str("device_type","cpu");f.str("compatible","arm,cortex-a55");
+        f.cells("reg",&[reg]);f.str("enable-method","psci");f.cells("clocks",&[6]);f.cells("phandle",&[CPU_PHANDLE+k as u32]);f.end();
+    }
+    f.begin("cpu-map");f.begin("cluster0");
+    for k in 0..hw.cpus {f.begin(&format!("core{k}"));f.cells("cpu",&[CPU_PHANDLE+k as u32]);f.end();}
+    f.end();f.end();
+    f.end();
+    // the Zero 3W's top OPP
+    f.begin("cpu-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[1_800_000_000]);f.cells("phandle",&[6]);f.end();
+    f.begin("psci");f.strs("compatible",&["arm,psci-1.0","arm,psci-0.2"]);f.str("method","smc");f.end();
+    f.begin("timer");f.str("compatible","arm,armv8-timer");f.empty("always-on");
+    f.cells("interrupts",&[1,13,4,1,14,4,1,11,4,1,10,4]);f.end();
+    f.begin(&format!("interrupt-controller@{GICD:x}"));f.str("compatible","arm,gic-v3");
+    f.cells("reg",&[0,GICD as u32,0,0x10000,0,GICR as u32,0,GICR_SIZE as u32]);
+    f.empty("interrupt-controller");f.cells("#interrupt-cells",&[3]);f.cells("#address-cells",&[2]);f.cells("#size-cells",&[2]);f.empty("ranges");f.cells("phandle",&[1]);f.end();
+    f.begin("uart-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[24_000_000]);f.cells("phandle",&[2]);f.end();
+    let mut uarts=vec![(UART2,UART2_IRQ)];
+    if duck || hw.uart2_bus {uarts.push((UART3,UART3_IRQ));}
+    if duck {uarts.push((UART1,UART1_IRQ));}
+    if hw.uart4 {uarts.push((UART4,UART4_IRQ));}
+    for (base,irq) in uarts {
+        f.begin(&format!("serial@{base:x}"));f.strs("compatible",&["rockchip,rk3568-uart","snps,dw-apb-uart"]);
+        reg(&mut f,base,0x100);f.cells("interrupts",&[0,(irq-32) as u32,4]);
+        f.cells("reg-shift",&[2]);f.cells("reg-io-width",&[4]);f.cells("clocks",&[2,2]);f.strs("clock-names",&["baudclk","apb_pclk"]);f.end();
+    }
+    if duck {
+        // the USB-C port: the OTG controller as a device (the board's DT says `otg`, with the
+        // role from its Type-C extcon; the emulator has no Type-C controller)
+        f.begin(&format!("usb@{USB_OTG:x}"));f.str("compatible","snps,dwc3");
+        reg(&mut f,USB_OTG,peripherals::dwc3::SIZE);f.cells("interrupts",&[0,(USB_OTG_IRQ-32) as u32,4]);
+        f.str("dr_mode","peripheral");f.str("maximum-speed","high-speed");f.str("phy_type","utmi_wide");
+        f.empty("snps,dis_u2_susphy_quirk");f.empty("snps,dis_enblslpm_quirk");f.empty("snps,usb2-lpm-disable");f.end();
+    }
+    if duck {
+        duck_audio_nodes(&mut f);
+        duck_board_nodes(&mut f);
+        duck_camera_nodes(&mut f);
+        duck_spi_nodes(&mut f);
+        duck_face_nodes(&mut f);
+        duck_pin_nodes(&mut f);
+        // SDMMC1 with the WQ9201S soldered to it, as Pollen's DT has it (the power sequence and
+        // the UHS modes left out: the chip is on from the start, at high speed)
+        f.begin(&format!("mmc@{SDMMC1:x}"));f.strs("compatible",&["rockchip,rk3568-dw-mshc","rockchip,rk3288-dw-mshc"]);
+        reg(&mut f,SDMMC1,0x4000);f.cells("interrupts",&[0,(SDMMC1_IRQ-32) as u32,4]);
+        f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
+        f.cells("max-frequency",&[50000000]);f.empty("supports-sdio");f.cells("bus-width",&[4]);f.empty("disable-wp");
+        f.empty("cap-sd-highspeed");f.empty("cap-sdio-irq");f.empty("keep-power-in-suspend");f.empty("non-removable");
+        f.empty("no-sd");f.empty("no-mmc");f.end();
+    }
+    if hw.sd {
+        f.begin(&format!("mmc@{SDMMC0:x}"));f.strs("compatible",&["rockchip,rk3568-dw-mshc","rockchip,rk3288-dw-mshc"]);
+        reg(&mut f,SDMMC0,0x4000);f.cells("interrupts",&[0,(SDMMC0_IRQ-32) as u32,4]);
+        f.cells("clocks",&[2,2]);f.strs("clock-names",&["biu","ciu"]);f.cells("fifo-depth",&[256]);
+        f.cells("bus-width",&[4]);f.cells("max-frequency",&[24000000]);f.empty("disable-wp");f.end();
+    }
+    f.end();f.finish()
+}
+
+const PH_DUCK_MCLK:u32=0x60; const PH_DUCK_CODEC_MCLK:u32=0x61; const PH_DUCK_DMAC1:u32=0x62; const PH_DUCK_I2S1:u32=0x63;
+const PH_DUCK_PDM:u32=0x64; const PH_DUCK_CODEC:u32=0x65; const PH_DUCK_DMIC:u32=0x66;
+const PH_OTP_ID:u32=0x67; const PH_OTP_CPU_VERSION:u32=0x68; const PH_OTP_CPU_CODE:u32=0x69;
+
+/// The Microduck's identity (`duck_board`), as Pollen's face-board DT has it: the OTP with the
+/// cells `rockchip-cpuinfo` reads (its `id` is what `/proc/cpuinfo`'s Serial comes from), and I2C1
+/// with the ID EEPROM (`atmel,24c32` at 0x50, read-only), which the at24 driver exposes as
+/// `/sys/bus/i2c/devices/1-0050/eeprom`.
+fn duck_board_nodes(f:&mut Fdt) {
+    use crate::duck_board::*;
+    f.begin(&format!("otp@{OTP:x}"));f.str("compatible","rockchip,rk3568-otp");reg(f,OTP,OTP_SIZE);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[1]);
+    f.cells("clocks",&[2,2,2,2]);f.strs("clock-names",&["usr","sbpi","apb","phy"]);
+    f.begin("cpu-code@2");f.cells("reg",&[2,2]);f.cells("phandle",&[PH_OTP_CPU_CODE]);f.end();
+    f.begin("cpu-version@8");f.cells("reg",&[8,1]);f.cells("bits",&[3,3]);f.cells("phandle",&[PH_OTP_CPU_VERSION]);f.end();
+    f.begin("id@a");f.cells("reg",&[0xa,0x10]);f.cells("phandle",&[PH_OTP_ID]);f.end();
+    f.end();
+    f.begin("cpuinfo");f.str("compatible","rockchip,cpuinfo");
+    f.cells("nvmem-cells",&[PH_OTP_ID,PH_OTP_CPU_VERSION,PH_OTP_CPU_CODE]);f.strs("nvmem-cell-names",&["id","cpu-version","cpu-code"]);f.end();
+    f.begin(&format!("i2c@{I2C1:x}"));f.strs("compatible",&["rockchip,rk3568-i2c","rockchip,rk3399-i2c"]);reg(f,I2C1,0x1000);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["i2c","pclk"]);f.cells("interrupts",&[0,(I2C1_IRQ-32) as u32,4]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin(&format!("eeprom@{EEPROM_ADDRESS:x}"));f.str("compatible","atmel,24c32");f.cells("reg",&[u32::from(EEPROM_ADDRESS)]);
+    f.cells("pagesize",&[32]);f.empty("read-only");f.end();
+    f.end();
+}
+
+const PH_CAM_XVCLK:u32=0x70; const PH_CAM_ISPCLK:u32=0x71; const PH_CAM_GRF:u32=0x72; const PH_CAM_DPHY_HW:u32=0x73;
+const PH_CAM_SENSOR_EP:u32=0x74; const PH_CAM_DPHY_IN:u32=0x75; const PH_CAM_DPHY_OUT:u32=0x76; const PH_CAM_ISP_IN:u32=0x77;
+const PH_CAM_ISP:u32=0x78; const PH_CAM_ISP_MMU:u32=0x79; const PH_MPP_SRV:u32=0x7a; const PH_VENC_MMU:u32=0x7b; const PH_VENC_CLK:u32=0x7c; const PH_DUCK_SPICLK:u32=0x7d;
+
+/// The Microduck's head camera and encoder (`duck_camera`), as Pollen's face-board DT has them:
+/// the GC2093 on I2C2 (its module properties, which the driver requires and rkaiq names its tuning
+/// file by), the CSI-2 D-PHY (`rockchip,hw` its register block, with SYS_GRF as its syscon), the ISP
+/// with its IOMMU (the IOMMU's window inside the ISP's, as on the chip) and the virtual ISP the
+/// media graph hangs on; then MPP's service node and the encoder with its two-bank IOMMU. The clocks
+/// are fixed (the drivers' rate changes are not checked), and the power domains, resets and the
+/// encoder's regulator and OPPs are left out: none is needed to run, and the regulator and the PMU
+/// idle handshake would hold the probe.
+/// The beta board's SPI1 (the ST25R100 NFC reader) and SPI3 (the VL53L8CX), spidev each, as
+/// Pollen's tree has them less the DMA channels (the model is PIO) and the reader's GPIO chip
+/// select, interrupt and reset (see `duck_spi`).
+fn duck_spi_nodes(f:&mut Fdt) {
+    use crate::duck_spi::*;
+    f.begin("duck-spi-clock");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[crate::spi::SPICLK_HZ]);f.cells("phandle",&[PH_DUCK_SPICLK]);f.end();
+    for (base,irq,hz,label) in [(SPI1,SPI1_IRQ,5_000_000u32,"nfc_reader"),(SPI3,SPI3_IRQ,8_000_000,"tof_spi")] {
+        f.begin(&format!("spi@{base:x}"));f.strs("compatible",&["rockchip,rk3568-spi","rockchip,rk3066-spi"]);
+        f.cells("reg",&[0,base as u32,0,crate::spi::SIZE as u32]);f.cells("interrupts",&[0,(irq-32) as u32,4]);
+        f.cells("clocks",&[PH_DUCK_SPICLK,PH_DUCK_SPICLK]);f.strs("clock-names",&["spiclk","apb_pclk"]);
+        f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);f.cells("num-cs",&[2]);
+        f.begin("spidev@0");f.str("compatible","rockchip,spidev");f.cells("reg",&[0]);f.cells("spi-max-frequency",&[hz]);f.str("label",label);f.end();
+        f.end();
+    }
+}
+
+/// The face board V1.0's I2C3, as `rk3566-microduck-face-board-v1.dts` has it: the AW21009's nine
+/// indicator LEDs and the AW2023's RGB flashlight, named as Pollen's udev rule and `robotctl led`
+/// expect (the head IMU on the same bus is opened from user space and needs no node).
+fn duck_face_nodes(f:&mut Fdt) {
+    use crate::duck_face::*;
+    f.begin(&format!("i2c@{I2C3:x}"));f.strs("compatible",&["rockchip,rk3568-i2c","rockchip,rk3399-i2c"]);
+    f.cells("reg",&[0,I2C3 as u32,0,0x1000]);f.cells("clocks",&[2,2]);f.strs("clock-names",&["i2c","pclk"]);
+    f.cells("interrupts",&[0,(I2C3_IRQ-32) as u32,4]);f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin("led-controller@20");f.str("compatible","awinic,aw21009");f.cells("reg",&[0x20]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    for (n,label) in [(1,"face:gr1:red"),(2,"face:gr1:green"),(3,"face:green2:green"),(4,"face:green1:green"),(5,"face:gb:green"),
+                      (6,"face:gb:blue"),(7,"face:gr2:green"),(8,"face:gr2:red"),(9,"face:cam:red")] {
+        f.begin(&format!("led@{n}"));f.cells("reg",&[n]);f.str("label",label);
+        if n==7 {f.str("linux,default-trigger","heartbeat");}
+        f.end();
+    }
+    f.end();
+    f.begin("led-controller@45");f.str("compatible","awinic,aw2023");f.cells("reg",&[0x45]);f.cells("awinic,imax",&[1]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    for (n,label) in [(0,"face:rgb:blue"),(1,"face:rgb:green"),(2,"face:rgb:red")] {
+        f.begin(&format!("led@{n}"));f.cells("reg",&[n]);f.str("label",label);f.end();
+    }
+    f.end();
+    f.end();
+}
+
+/// The RK3566's pin controller and its five GPIO banks, as `rk356x.dtsi` has them (no pin groups:
+/// the firmware's multiplexing stands), and the face board's button on GPIO4_D0 as Pollen's
+/// `rk3566-microduck-face-board-v1.dts` declares it: gpio-keys `face-keys`, KEY_ENTER, active
+/// low — `/dev/input/by-path/platform-face-keys-event` for configd's 5 s hold.
+fn duck_pin_nodes(f:&mut Fdt) {
+    const PH_PMUGRF:u32=0x7e;
+    f.begin("syscon@fdc20000");f.strs("compatible",&["rockchip,rk3568-pmugrf","syscon","simple-mfd"]);reg(f,0xfdc2_0000,0x10000);f.cells("phandle",&[PH_PMUGRF]);f.end();
+    f.begin("pinctrl");f.str("compatible","rockchip,rk3568-pinctrl");f.cells("rockchip,grf",&[PH_CAM_GRF]);f.cells("rockchip,pmu",&[PH_PMUGRF]);
+    f.empty("ranges");f.cells("#address-cells",&[2]);f.cells("#size-cells",&[2]);f.cells("phandle",&[PH_PINCTRL]);
+    for (k,&(base,irq)) in crate::rk3566::GPIO_BANKS.iter().enumerate() {
+        f.begin(&format!("gpio@{base:x}"));f.str("compatible","rockchip,gpio-bank");reg(f,base,crate::gpio::SIZE);
+        f.cells("interrupts",&[0,(irq-32) as u32,4]);f.cells("clocks",&[2,2]);
+        f.empty("gpio-controller");f.cells("gpio-ranges",&[PH_PINCTRL,0,32*k as u32,32]);
+        f.empty("interrupt-controller");f.cells("#gpio-cells",&[2]);f.cells("#interrupt-cells",&[2]);f.cells("phandle",&[PH_GPIO[k]]);f.end();
+    }
+    f.end();
+    let (bank,pin)=crate::rk3566::FACE_BUTTON;
+    f.begin("face-keys");f.str("compatible","gpio-keys");
+    f.begin("face-button");f.str("label","face-button");f.cells("linux,code",&[28]);f.cells("gpios",&[PH_GPIO[bank],pin,1]);f.end();
+    f.end();
+}
+
+fn duck_camera_nodes(f:&mut Fdt) {
+    use crate::{duck_camera::*,rkisp,rkvenc};
+    let reg=|f:&mut Fdt,base:u64,size:u64|f.cells("reg",&[0,base as u32,0,size as u32]);
+    let clock=|f:&mut Fdt,name:&str,hz:u32,ph:u32|{f.begin(name);f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[hz]);f.cells("phandle",&[ph]);f.end();};
+    clock(f,"cif-out-clock",27_000_000,PH_CAM_XVCLK);
+    clock(f,"isp-clock",300_000_000,PH_CAM_ISPCLK);
+    clock(f,"vcodec-clock",297_000_000,PH_VENC_CLK);
+    f.begin("syscon@fdc60000");f.strs("compatible",&["rockchip,rk3568-grf","syscon","simple-mfd"]);reg(f,0xfdc6_0000,0x10000);f.cells("phandle",&[PH_CAM_GRF]);f.end();
+    f.begin(&format!("i2c@{I2C2:x}"));f.strs("compatible",&["rockchip,rk3568-i2c","rockchip,rk3399-i2c"]);reg(f,I2C2,0x1000);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["i2c","pclk"]);f.cells("interrupts",&[0,(I2C2_IRQ-32) as u32,4]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin(&format!("camera-gc2093@{GC2093_ADDRESS:x}"));f.str("compatible","galaxycore,gc2093");f.cells("reg",&[u32::from(GC2093_ADDRESS)]);
+    f.cells("clocks",&[PH_CAM_XVCLK]);f.str("clock-names","xvclk");
+    f.cells("rockchip,camera-module-index",&[0]);f.str("rockchip,camera-module-facing","back");
+    f.str("rockchip,camera-module-name","SIDB205300385-VA");f.str("rockchip,camera-module-lens-name","default");
+    f.begin("port");f.begin("endpoint");f.cells("remote-endpoint",&[PH_CAM_DPHY_IN]);f.cells("data-lanes",&[1,2]);f.cells("phandle",&[PH_CAM_SENSOR_EP]);f.end();f.end();
+    f.end();f.end();
+    f.begin(&format!("csi2-dphy-hw@{DPHY:x}"));f.str("compatible","rockchip,rk3568-csi2-dphy-hw");reg(f,DPHY,DPHY_SIZE);
+    f.cells("clocks",&[2]);f.str("clock-names","pclk");f.cells("rockchip,grf",&[PH_CAM_GRF]);f.cells("phandle",&[PH_CAM_DPHY_HW]);f.end();
+    f.begin("csi2-dphy0");f.str("compatible","rockchip,rk3568-csi2-dphy");f.cells("rockchip,hw",&[PH_CAM_DPHY_HW]);
+    f.begin("ports");f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin("port@0");f.cells("reg",&[0]);f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin("endpoint@1");f.cells("reg",&[1]);f.cells("remote-endpoint",&[PH_CAM_SENSOR_EP]);f.cells("data-lanes",&[1,2]);f.cells("phandle",&[PH_CAM_DPHY_IN]);f.end();f.end();
+    f.begin("port@1");f.cells("reg",&[1]);f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin("endpoint@1");f.cells("reg",&[1]);f.cells("remote-endpoint",&[PH_CAM_ISP_IN]);f.cells("phandle",&[PH_CAM_DPHY_OUT]);f.end();f.end();
+    f.end();f.end();
+    f.begin(&format!("iommu@{:x}",rkisp::MMU));f.str("compatible","rockchip,iommu-v2");reg(f,rkisp::MMU,rkisp::MMU_SIZE);
+    f.cells("interrupts",&[0,(rkisp::MMU_IRQ-32) as u32,4]);f.str("interrupt-names","isp_mmu");
+    f.cells("clocks",&[PH_CAM_ISPCLK,PH_CAM_ISPCLK]);f.strs("clock-names",&["aclk","iface"]);f.empty("rockchip,disable-mmu-reset");
+    f.cells("#iommu-cells",&[0]);f.cells("phandle",&[PH_CAM_ISP_MMU]);f.end();
+    f.begin(&format!("rkisp@{:x}",rkisp::BASE));f.str("compatible","rockchip,rk3568-rkisp");reg(f,rkisp::BASE,rkisp::SIZE);
+    f.cells("interrupts",&[0,(rkisp::MIPI_IRQ-32) as u32,4,0,(rkisp::MI_IRQ-32) as u32,4,0,(rkisp::ISP_IRQ-32) as u32,4]);
+    f.strs("interrupt-names",&["mipi_irq","mi_irq","isp_irq"]);
+    f.cells("clocks",&[PH_CAM_ISPCLK,PH_CAM_ISPCLK,PH_CAM_ISPCLK]);f.strs("clock-names",&["aclk_isp","hclk_isp","clk_isp"]);
+    f.cells("rockchip,grf",&[PH_CAM_GRF]);f.cells("iommus",&[PH_CAM_ISP_MMU]);f.cells("rockchip,iq-feature",&[0x1bfb,0xf7fe_67ff]);
+    f.cells("phandle",&[PH_CAM_ISP]);f.end();
+    f.begin("rkisp-vir0");f.str("compatible","rockchip,rkisp-vir");f.cells("rockchip,hw",&[PH_CAM_ISP]);
+    f.begin("port");f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin("endpoint@0");f.cells("reg",&[0]);f.cells("remote-endpoint",&[PH_CAM_DPHY_OUT]);f.cells("phandle",&[PH_CAM_ISP_IN]);f.end();
+    f.end();f.end();
+    f.begin("mpp-srv");f.str("compatible","rockchip,mpp-service");f.cells("rockchip,taskqueue-count",&[6]);f.cells("rockchip,resetgroup-count",&[6]);
+    f.cells("phandle",&[PH_MPP_SRV]);f.end();
+    f.begin(&format!("iommu@{:x}",rkvenc::MMU));f.str("compatible","rockchip,iommu-v2");
+    f.cells("reg",&[0,rkvenc::MMU as u32,0,0x40,0,(rkvenc::MMU+0x40) as u32,0,0x40]);
+    f.cells("interrupts",&[0,(rkvenc::MMU_IRQS[0]-32) as u32,4,0,(rkvenc::MMU_IRQS[1]-32) as u32,4]);f.strs("interrupt-names",&["rkvenc_mmu0","rkvenc_mmu1"]);
+    f.cells("clocks",&[PH_VENC_CLK,PH_VENC_CLK]);f.strs("clock-names",&["aclk","iface"]);f.empty("rockchip,disable-mmu-reset");f.empty("rockchip,enable-cmd-retry");
+    f.cells("#iommu-cells",&[0]);f.cells("phandle",&[PH_VENC_MMU]);f.end();
+    f.begin(&format!("rkvenc@{:x}",rkvenc::BASE));f.str("compatible","rockchip,rkv-encoder-v1");reg(f,rkvenc::BASE,0x400);
+    f.cells("interrupts",&[0,(rkvenc::IRQ-32) as u32,4]);f.str("interrupt-names","irq_enc");
+    f.cells("clocks",&[PH_VENC_CLK,PH_VENC_CLK,PH_VENC_CLK]);f.strs("clock-names",&["aclk_vcodec","hclk_vcodec","clk_core"]);
+    f.cells("iommus",&[PH_VENC_MMU]);f.str("node-name","rkvenc");f.cells("rockchip,srv",&[PH_MPP_SRV]);
+    f.cells("rockchip,taskqueue-node",&[3]);f.cells("rockchip,resetgroup-node",&[3]);f.end();
+}
+
+/// The Microduck's sound (`duck_audio`), as Pollen's face-board DT has it: DMAC1, I2S1 to the
+/// RK809's codec (the `rockchip-rk809` multicodecs card), the PDM microphones (`face-mic`), and
+/// the RK809 on I2C0 with its codec. The clocks are fixed; the PMIC has no regulators node (the
+/// regulators stay as the bootloader left them) and its interrupt is a quiet GIC line. I2S1 runs
+/// its transmit and receive clocks separately (no TRCM).
+fn duck_audio_nodes(f:&mut Fdt) {
+    use crate::duck_audio::*;
+    let reg=|f:&mut Fdt,base:u64,size:u64|f.cells("reg",&[0,base as u32,0,size as u32]);
+    f.begin("i2s-mclk");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[MCLK as u32]);f.cells("phandle",&[PH_DUCK_MCLK]);f.end();
+    f.begin("rk809-mclk");f.str("compatible","fixed-clock");f.cells("#clock-cells",&[0]);f.cells("clock-frequency",&[CODEC_MCLK as u32]);f.cells("phandle",&[PH_DUCK_CODEC_MCLK]);f.end();
+    f.begin(&format!("dma-controller@{DMAC1:x}"));f.strs("compatible",&["arm,pl330","arm,primecell"]);reg(f,DMAC1,DMAC_SIZE);
+    f.cells("interrupts",&[0,(DMAC1_IRQS[0]-32) as u32,4,0,(DMAC1_IRQS[1]-32) as u32,4]);f.empty("arm,pl330-periph-burst");
+    f.cells("clocks",&[2]);f.str("clock-names","apb_pclk");f.cells("#dma-cells",&[1]);f.cells("phandle",&[PH_DUCK_DMAC1]);f.end();
+    f.begin(&format!("i2s@{I2S1:x}"));f.str("compatible","rockchip,rk3568-i2s-tdm");reg(f,I2S1,crate::i2s_tdm::SIZE);
+    f.cells("interrupts",&[0,(I2S1_IRQ-32) as u32,4]);f.cells("clocks",&[PH_DUCK_MCLK,PH_DUCK_MCLK,2]);f.strs("clock-names",&["mclk_tx","mclk_rx","hclk"]);
+    f.cells("dmas",&[PH_DUCK_DMAC1,PERI_I2S1_TX as u32,PH_DUCK_DMAC1,PERI_I2S1_RX as u32]);f.strs("dma-names",&["tx","rx"]);
+    // (not Pollen's `rockchip,trcm-sync-tx-only`: in TRCM mode, with no reset controller, the
+    // driver starts a transfer by writing the MCLK's CRU gate itself, and here MCLK is a fixed clock)
+    f.cells("#sound-dai-cells",&[0]);f.str("sound-name-prefix","I2S1");f.cells("phandle",&[PH_DUCK_I2S1]);f.end();
+    f.begin(&format!("pdm@{PDM:x}"));f.str("compatible","rockchip,rk3568-pdm");reg(f,PDM,PDM_SIZE);
+    f.cells("interrupts",&[0,(PDM_IRQ-32) as u32,4]);f.cells("clocks",&[PH_DUCK_MCLK,2]);f.strs("clock-names",&["pdm_clk","pdm_hclk"]);
+    f.cells("dmas",&[PH_DUCK_DMAC1,PERI_PDM_RX as u32]);f.str("dma-names","rx");f.cells("rockchip,path-map",&[1,0,2,3]);
+    f.cells("#sound-dai-cells",&[0]);f.str("sound-name-prefix","PDM");f.cells("phandle",&[PH_DUCK_PDM]);f.end();
+    f.begin(&format!("i2c@{I2C0:x}"));f.strs("compatible",&["rockchip,rk3568-i2c","rockchip,rk3399-i2c"]);reg(f,I2C0,0x1000);
+    f.cells("clocks",&[2,2]);f.strs("clock-names",&["i2c","pclk"]);f.cells("interrupts",&[0,(I2C0_IRQ-32) as u32,4]);
+    f.cells("#address-cells",&[1]);f.cells("#size-cells",&[0]);
+    f.begin(&format!("pmic@{:x}",peripherals::rk808::RK809_ADDRESS));f.str("compatible","rockchip,rk809");f.cells("reg",&[u32::from(peripherals::rk808::RK809_ADDRESS)]);
+    f.cells("interrupt-parent",&[1]);f.cells("interrupts",&[0,(RK809_IRQ-32) as u32,4]);
+    f.empty("rockchip,system-power-controller");f.cells("#clock-cells",&[1]);f.strs("clock-output-names",&["rk808-clkout1","rk808-clkout2"]);
+    f.cells("pmic-reset-func",&[0]);f.cells("not-save-power-en",&[1]);
+    f.begin("codec");f.cells("#sound-dai-cells",&[0]);f.strs("compatible",&["rockchip,rk809-codec","rockchip,rk817-codec"]);
+    f.cells("clocks",&[PH_DUCK_CODEC_MCLK]);f.str("clock-names","mclk");f.empty("use-ext-amplifier");f.cells("hp-volume",&[0x14]);f.cells("spk-volume",&[3]);
+    f.cells("phandle",&[PH_DUCK_CODEC]);f.end();
+    f.end();f.end();
+    f.begin("rk809-sound");f.str("compatible","rockchip,multicodecs-card");f.str("rockchip,card-name","rockchip-rk809");
+    f.str("rockchip,format","i2s");f.cells("rockchip,mclk-fs",&[256]);f.cells("rockchip,cpu",&[PH_DUCK_I2S1]);f.cells("rockchip,codec",&[PH_DUCK_CODEC]);f.end();
+    f.begin("dmic-codec");f.str("compatible","dmic-codec");f.cells("num-channels",&[2]);f.cells("#sound-dai-cells",&[0]);f.cells("phandle",&[PH_DUCK_DMIC]);f.end();
+    f.begin("face-mic-sound");f.str("compatible","simple-audio-card");f.str("simple-audio-card,name","face-mic");f.str("simple-audio-card,format","pdm");
+    f.begin("simple-audio-card,cpu");f.cells("sound-dai",&[PH_DUCK_PDM]);f.end();
+    f.begin("simple-audio-card,codec");f.cells("sound-dai",&[PH_DUCK_DMIC]);f.end();f.end();
 }
 
 /// The clusters' OPP tables: the frequencies of mainline's rk3588-opp.dtsi (Linux 6.11+; the
@@ -409,6 +738,51 @@ pub struct CardBoot {
 /// Implements the relevant Armbian `boot.cmd` inputs. The emulator generates its
 /// reduced DT; neither U-Boot nor DT overlays execute here.
 pub fn read_card(disk: &mut dyn emu_core::disk::Disk) -> Result<CardBoot, String> {
+    read_card_for(disk, BoardModel::OrangePi5, false)
+}
+/// The Microduck's eMMC image (`microduck_yocto`): what its U-Boot `bootcmd` does for RAUC slot
+/// `slot` ('A' or 'B'): `/boot/Image` from the partition labelled `rootfs_a`/`rootfs_b`, booted with
+/// `root=PARTLABEL=rootfs_a rauc.slot=A` and the DT's own `ro rootwait`. The DT is the emulator's,
+/// not the image's `/boot/microduck.dtb` (whose console, Rockchip's FIQ debugger, is not here).
+pub fn read_rauc_slot(disk: &mut dyn emu_core::disk::Disk, slot: char) -> Result<CardBoot, String> {
+    use emu_core::ext4::Ext4;
+    let slot=slot.to_ascii_uppercase();
+    if !matches!(slot,'A'|'B') {return Err(format!("RAUC slot {slot}: A or B"));}
+    let label=format!("rootfs_{}",slot.to_ascii_lowercase());
+    emu_core::gpt::partitions(disk)?;   // a valid GPT, checked
+    let first_lba=gpt_named(disk,&label).ok_or_else(||format!("no GPT partition labelled {label}"))?;
+    let mut fs=Ext4::open(disk,first_lba)?;
+    if !fs.exists("/boot/Image") {return Err(format!("{label} has no /boot/Image"));}
+    let mut notes=vec![format!("RAUC slot {slot}: {label} at LBA {first_lba}; /boot/Image")];
+    if fs.needs_recovery {notes.push("ext4 journal needs recovery; firmware does not replay it".to_string());}
+    let kernel=fs.read_file("/boot/Image")?;
+    let cmdline=format!("root=PARTLABEL={label} rauc.slot={slot} ro rootwait {}",console_args(BoardModel::Microduck,true));
+    Ok(CardBoot{kernel,initrd:None,cmdline,notes})
+}
+
+/// The first LBA of the GPT partition named `name` (UTF-16LE names in the entry array).
+fn gpt_named(disk: &mut dyn emu_core::disk::Disk, name: &str) -> Option<u64> {
+    let mut h=[0u8;512];
+    disk.read(1,&mut h);
+    let entries=u64::from_le_bytes(h[72..80].try_into().ok()?);
+    let count=u32::from_le_bytes(h[80..84].try_into().ok()?) as u64;
+    let size=u32::from_le_bytes(h[84..88].try_into().ok()?) as u64;
+    if !(128..=512).contains(&size) || count>1024 {return None;}
+    let mut sector=[0u8;512];
+    for i in 0..count {
+        let (lba,off)=(entries+i*size/512,(i*size%512) as usize);
+        disk.read(lba,&mut sector);
+        let e=&sector[off..off+size as usize];
+        if e[..16].iter().all(|&b|b==0) {continue;}
+        let units:Vec<u16>=e[56..128].chunks(2).map(|c|u16::from_le_bytes([c[0],c[1]])).take_while(|&u|u!=0).collect();
+        if String::from_utf16_lossy(&units)==name {return Some(u64::from_le_bytes(e[32..40].try_into().ok()?));}
+    }
+    None
+}
+
+/// `read_card` for a board: the console and early console are its (`uart2_bus`: the RK3566's
+/// UART2 is the servo bus, so the console is UART3).
+pub fn read_card_for(disk: &mut dyn emu_core::disk::Disk, board: BoardModel, uart2_bus: bool) -> Result<CardBoot, String> {
     use emu_core::ext4::Ext4;
     let parts=emu_core::gpt::partitions(disk)?;
     for part in parts {
@@ -439,8 +813,8 @@ pub fn read_card(disk: &mut dyn emu_core::disk::Disk) -> Result<CardBoot, String
                 Some(data[64..end].to_vec())
             }else{None};
             let root_default=format!("UUID={}",fs.uuid_string());
-            let cmdline=format!("root={} rootwait rootfstype={} console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 8250.nr_uarts=3 loglevel={} {} {}",
-                get("rootdev",&root_default),get("rootfstype","ext4"),get("verbosity","1"),get("extraargs",""),get("extraboardargs",""));
+            let cmdline=format!("root={} rootwait rootfstype={} {} loglevel={} {} {}",
+                get("rootdev",&root_default),get("rootfstype","ext4"),console_args(board,uart2_bus),get("verbosity","1"),get("extraargs",""),get("extraboardargs",""));
             notes.push(format!("GPT partition {} at LBA {}; {}Image",part.number,part.first_lba,prefix));
             return Ok(CardBoot{kernel,initrd,cmdline,notes});
         }

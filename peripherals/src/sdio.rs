@@ -14,6 +14,18 @@ pub trait SdioFunctions {
     fn functions(&self) -> u8;
     /// SDIO vendor and device ID (the MANFID tuple).
     fn manfid(&self) -> (u16, u16);
+    /// Function `func`'s own vendor and device ID (its CIS's MANFID), where a device's
+    /// functions differ; by default the card's.
+    fn function_id(&self, func: u8) -> (u16, u16) {
+        let _ = func;
+        self.manfid()
+    }
+    /// Function `func`'s standard interface code (FBR byte 0: 0x07 WLAN, 0x02 Bluetooth type A,
+    /// 0 none).
+    fn function_class(&self, func: u8) -> u8 {
+        let _ = func;
+        0
+    }
     /// Largest block size of function `func` (its CIS FUNCE tuple).
     fn max_block_size(&self, func: u8) -> u16 {
         let _ = func;
@@ -46,7 +58,8 @@ pub trait SdioFunctions {
     fn pending(&self) -> u8 {
         0
     }
-    /// Vendor-specific CCCR registers 0xf0-0xff.
+    /// Vendor-specific CCCR registers 0xf0-0xff, and the reserved ones from 0x17 (some
+    /// devices put their own registers there too).
     fn vendor_read(&mut self, addr: u8) -> u8 {
         let _ = addr;
         0
@@ -58,6 +71,9 @@ pub trait SdioFunctions {
     fn reset(&mut self) {}
     /// The device itself, for the board's wiring (out-of-band interrupts, the network).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
 }
@@ -209,11 +225,12 @@ impl SdioCard {
             FN0_BLKSIZE => self.fn0_blksize as u8,
             0x11 => (self.fn0_blksize >> 8) as u8,
             SPEED => SPEED_SHS | self.speed,
-            0xf0..=0xff => self.dev.vendor_read(addr as u8),
+            0x17..=0xff => self.dev.vendor_read(addr as u8),
             0x100..=0x7ff => {
                 let (n, reg) = fbr(addr);
                 let cis = CIS_BASE + 0x100 * n;
                 match reg {
+                    0x00 => self.dev.function_class(n as u8) & 0x0f,
                     0x09 => cis as u8,
                     0x0a => (cis >> 8) as u8,
                     0x0b => (cis >> 16) as u8,
@@ -246,7 +263,7 @@ impl SdioCard {
             FN0_BLKSIZE => self.fn0_blksize = self.fn0_blksize & 0xff00 | value as u16,
             0x11 => self.fn0_blksize = self.fn0_blksize & 0xff | (value as u16) << 8,
             SPEED => self.speed = value & 0x0e,
-            0xf0..=0xff => self.dev.vendor_write(addr as u8, value),
+            0x17..=0xff => self.dev.vendor_write(addr as u8, value),
             0x100..=0x7ff => {
                 let n = (addr >> 8) as usize;
                 match addr & 0xff {
@@ -275,6 +292,9 @@ impl SdioCard {
     /// The device behind the card, as its concrete type.
     pub fn device_mut<T: 'static>(&mut self) -> Option<&mut T> {
         self.dev.as_any_mut()?.downcast_mut::<T>()
+    }
+    pub fn device<T: 'static>(&self) -> Option<&T> {
+        self.dev.as_any()?.downcast_ref::<T>()
     }
 
     /// CMD53 read data (`len` bytes, as the host's byte count gives them).
@@ -327,6 +347,8 @@ fn build_cis(dev: &dyn SdioFunctions) -> Vec<u8> {
     t.extend_from_slice(&[0x22, 4, 0x00, common as u8, (common >> 8) as u8, 0x32, 0xff]);
     cis[..t.len()].copy_from_slice(&t);
     for n in 1..=dev.functions().clamp(1, 7) {
+        let (vendor, device) = dev.function_id(n);
+        let manfid = [0x20, 4, vendor as u8, (vendor >> 8) as u8, device as u8, (device >> 8) as u8];
         let mut funce = [0u8; 42];
         funce[0] = 0x01; // type 1: a function's extension
         let blk = dev.max_block_size(n);
