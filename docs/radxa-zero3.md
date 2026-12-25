@@ -2,7 +2,7 @@
 
 `--board radxa-zero3` is the Radxa Zero 3W, the computer in Pollen Robotics' Microduck biped. It
 boots Armbian's own image for the board, unmodified, from its microSD card. With
-`--dynamixel`, UART2 is the duck's servo bus: duck-sim (the duck's MuJoCo world, a separate project, not yet published)
+`--dynamixel`, UART2 is the duck's servo bus: [duck-sim](https://github.com/joakimeriksson/duck-sim) (the duck's MuJoCo world, a separate project)
 emulates the 15 XL330 servos, the IMU board and the body in MuJoCo, and Pollen's `robotd` runs
 under the guest's systemd and drives them. The duck as it ships, Seeed's RK3566 board running
 Pollen's own image, is `--board microduck`: `docs/microduck.md`.
