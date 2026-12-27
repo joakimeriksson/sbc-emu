@@ -60,6 +60,22 @@ fn hello_is_answered_with_the_ports_and_signals() {
 }
 
 #[test]
+fn a_live_board_says_its_run_does_not_repeat() {
+    let (addr, k) = kernel(vec![r#"{"type":"stop","t":0,"reason":"test"}"#.into()]);
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), live: true, ..Default::default() }, &ports(), &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Stop("test".into()));
+    let seen = k.join().unwrap();
+    assert!(seen[0].ends_with(r#""deterministic":false}"#), "{}", seen[0]);
+}
+
+#[test]
+fn live_needs_a_kernel() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(refused(&args(&["--lockstep-replay", "x.ndjson", "--lockstep-live"])).unwrap_err().contains("--lockstep ADDR"));
+    assert!(refused(&args(&["--lockstep", "tcp:127.0.0.1:1", "--lockstep-live"])).is_ok());
+}
+
+#[test]
 fn a_step_delivers_inputs_at_their_time_and_answers_at_its_end() {
     let (addr, k) = kernel(vec![
         r#"{"type":"step","t":1000000,"in":[{"type":"frame","t":500000,"port":"can_a","kind":"can","can_id":5,"ext":true,"data":"0102"},{"type":"signal","t":0,"name":"imu","value":[0,0,0,0,0,9.81,25]}]}"#.into(),
@@ -214,7 +230,8 @@ fn a_finished_guest_answers_quietly_until_stop() {
 fn inputs_parse_and_bad_ones_are_refused() {
     let j = |s: &str| Json::parse(s).unwrap();
     assert_eq!(parse_input(&j(r#"{"type":"signal","t":3,"name":"speed","value":1.5}"#)), Some((3, Input::Signal { name: "speed".into(), value: vec![1.5] })));
-    assert_eq!(parse_input(&j(r#"{"type":"serial","t":3,"port":"console","data":"0a"}"#)), Some((3, Input::Serial { port: "console".into(), data: vec![10] })));
+    assert_eq!(parse_input(&j(r#"{"type":"serial","t":3,"port":"console","data":"0a"}"#)), Some((3, Input::Serial { port: "console".into(), data: vec![10], t_end: None })));
+    assert_eq!(parse_input(&j(r#"{"type":"serial","t":3,"port":"dynamixel","data":"0a0b","t_end":23}"#)), Some((3, Input::Serial { port: "dynamixel".into(), data: vec![10, 11], t_end: Some(23) })));
     for bad in [r#"{"type":"frame","t":1,"port":"p","kind":"eth","data":""}"#, r#"{"type":"frame","t":1,"port":"p","kind":"eth","data":"0102"}"#, r#"{"type":"frame","t":1,"port":"p","kind":"lin","data":"00"}"#, r#"{"type":"serial","t":1,"port":"p","data":"0"}"#, r#"{"type":"signal","name":"x","value":1}"#, r#"{"type":"tx","t":1}"#] {
         assert_eq!(parse_input(&j(bad)), None, "{bad}");
     }
@@ -272,6 +289,36 @@ fn ethernet_frames_go_both_ways_whole() {
     // an event read back is the same frame
     let j = Json::parse(&eth_event("eth0", 7, &frame)).unwrap();
     assert_eq!(parse_input(&j), Some((7, Input::Eth { port: "eth0".into(), data: frame })));
+}
+
+/// A servo bus's bytes leave one at a time: a burst of them is one `serial` event stamped with
+/// its first byte's time, a gap starts the next, and a burst ends with its step. Bytes the
+/// kernel delivers carry the time their last one is in (`t_end`).
+#[test]
+fn serial_bytes_go_out_as_one_event_per_burst() {
+    let (addr, k) = kernel(vec![
+        r#"{"type":"step","t":1000000,"in":[{"type":"serial","t":100000,"port":"dynamixel","data":"ffff","t_end":120000}]}"#.into(),
+        r#"{"type":"step","t":2000000,"in":[]}"#.into(),
+        r#"{"type":"stop","t":2000000,"reason":"x"}"#.into(),
+    ]);
+    let ports = vec![Port::new("dynamixel", "serial"), Port::new(CONSOLE, "serial")];
+    let mut ls = Lockstep::start(&Options { connect: Some(addr), ..Default::default() }, &ports, &[], &[], 0).unwrap();
+    assert_eq!(ls.exchange(0, None).unwrap(), Next::Run);
+    assert_eq!(ls.due(100_000), vec![(100_000, Input::Serial { port: "dynamixel".into(), data: vec![0xff, 0xff], t_end: Some(120_000) })]);
+    // three bytes 10 µs apart, then a pause past the gap and two more, the last one at T
+    for (i, t) in [300_000u64, 310_000, 320_000].into_iter().enumerate() { ls.serial("dynamixel", t, &[i as u8]); }
+    ls.serial("dynamixel", 400_000, &[0xaa]);
+    ls.serial("dynamixel", 999_000, &[0xbb]);
+    assert_eq!(ls.exchange(1_000_000, None).unwrap(), Next::Run);
+    // a burst still going at the step's end is cut there: what follows is the next step's
+    ls.serial("dynamixel", 1_000_000, &[0xcc]);
+    assert_eq!(ls.exchange(2_000_000, None).unwrap(), Next::Stop("x".into()));
+    let seen = k.join().unwrap();
+    assert_eq!(seen[1], concat!(r#"{"type":"done","t":1000000,"wake":2000000,"out":["#,
+        r#"{"type":"serial","t":300000,"port":"dynamixel","data":"000102"},"#,
+        r#"{"type":"serial","t":400000,"port":"dynamixel","data":"aa"},"#,
+        r#"{"type":"serial","t":999000,"port":"dynamixel","data":"bb"}]}"#));
+    assert_eq!(seen[2], r#"{"type":"done","t":2000000,"wake":3000000,"out":[{"type":"serial","t":1000000,"port":"dynamixel","data":"cc"}]}"#);
 }
 
 /// A kernel's huge slice (or a step near the end of time) saturates the node's `wake` instead
@@ -408,7 +455,7 @@ fn fast_path_records_decode_and_encode() {
     assert_eq!(m, Msg::Step { t: 2_000_000, inputs: vec![
         (1_500_000, Input::Frame { port: "can_a".into(), frame: CanFrame { id: 0x17, extended: true, rtr: false, fd: false, brs: false, data: vec![0xaa, 0xbb] } }),
         (1_000_000, Input::Signal { name: "imu".into(), value: vec![0.5, 9.81] }),
-        (1_200_000, Input::Serial { port: CONSOLE.into(), data: b"ls\r".to_vec() }),
+        (1_200_000, Input::Serial { port: CONSOLE.into(), data: b"ls\r".to_vec(), t_end: None }),
     ] });
     // stop
     let mut stop = Vec::new();

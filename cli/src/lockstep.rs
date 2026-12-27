@@ -35,6 +35,9 @@ impl Port {
 
 /// The board's console as a serial port: guest output out, scheduled input in.
 pub(crate) const CONSOLE: &str = "console";
+/// Serial bytes this close after a port's last ones join their event (`Lockstep::serial`): five
+/// byte times at 1 Mbit/s, under the turnaround between a request and its answer.
+const SERIAL_GAP_NS: u64 = 50_000;
 
 /// A signal a board takes in (or gives out): its name and the layout and units of its value.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,13 +65,31 @@ pub(crate) const HEAD_OUT: [Signal; 3] = [
     Signal { name: "buzzer_hz", layout: &["hz"], units: &["Hz"] },
 ];
 
+/// The Microduck's face board as the world moves it (`--board microduck` with `--lockstep`): its
+/// LSM6DSV16X's orientation (w, x, y, z: chip -> world, z up), angular rate and specific force,
+/// in the chip's own axes (the world applies the mount, as duck-sim's `--camera-feed` does).
+pub(crate) const HEAD_IMU: Signal = Signal {
+    name: "head_imu",
+    layout: &["qw", "qx", "qy", "qz", "gx", "gy", "gz", "ax", "ay", "az"],
+    units: &["1", "1", "1", "1", "rad/s", "rad/s", "rad/s", "m/s2", "m/s2", "m/s2"],
+};
+/// What the Microduck's VL53L8CX measures: 64 zones, row-major as the chip numbers them, in mm
+/// (0: nothing within range).
+pub(crate) const TOF: Signal = Signal {
+    name: "tof",
+    layout: &["z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31", "z32", "z33", "z34", "z35", "z36", "z37", "z38", "z39", "z40", "z41", "z42", "z43", "z44", "z45", "z46", "z47", "z48", "z49", "z50", "z51", "z52", "z53", "z54", "z55", "z56", "z57", "z58", "z59", "z60", "z61", "z62", "z63"],
+    units: &["mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm", "mm"],
+};
+
 /// Something another node sent, for the board when its clock reaches the input's time.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Input {
     Frame { port: String, frame: CanFrame },
     /// a whole Ethernet frame (destination, source, EtherType, payload; no preamble, no FCS)
     Eth { port: String, data: Vec<u8> },
-    Serial { port: String, data: Vec<u8> },
+    /// bytes on a serial wire: `t` (the input's time) is when the first was complete, `t_end`
+    /// when the last was (a paced wire's line rate), machine time once `due` hands it out
+    Serial { port: String, data: Vec<u8>, t_end: Option<u64> },
     Signal { name: String, value: Vec<f64> },
 }
 
@@ -78,6 +99,9 @@ pub(crate) struct Options {
     pub connect: Option<String>,
     pub record: Option<String>,
     pub replay: Option<String>,
+    /// `--lockstep-live`: the board also talks to the host on the wall clock (boards that allow it:
+    /// the Microduck's Wi-Fi forwards and camera feed), so it tells the kernel its run does not repeat
+    pub live: bool,
 }
 
 impl Options {
@@ -128,6 +152,9 @@ pub(crate) struct Lockstep {
     inbox: VecDeque<(u64, Input)>,
     /// the console line being written
     line: Vec<u8>,
+    /// bytes on a serial port not yet made an event: (port, machine time of the first byte and
+    /// of the last, the bytes); see `serial`
+    burst: Option<(String, u64, u64, Vec<u8>)>,
     pub(crate) steps: u64,
     pub(crate) delivered: u64,
     /// inputs the board did not take (a CAN controller not up or full, a port it cannot feed)
@@ -165,7 +192,7 @@ impl Lockstep {
         }
         let mut ls = Self {
             peer, record, slice, off: t as i128 - now as i128, t_prev: t, boundary: t, answered: false,
-            out: Vec::new(), want_fast: false, pending_fast: None, fast: None, fast_buf: Vec::new(), inbox: VecDeque::new(), line: Vec::new(),
+            out: Vec::new(), want_fast: false, pending_fast: None, fast: None, fast_buf: Vec::new(), inbox: VecDeque::new(), line: Vec::new(), burst: None,
             steps: 0, delivered: 0, dropped: 0, late: 0, frames_out: 0, diverged: None, stopped: None,
         };
         // the fast path: when the kernel offers layout 1 over shared memory and we talk over a
@@ -176,7 +203,7 @@ impl Lockstep {
         });
         ls.want_fast = cfg!(unix) && offered && matches!(ls.peer, Peer::Stream { .. }) && std::env::var("SBC_LOCKSTEP_FAST").map_or(true, |v| v != "0");
         // the guest has only just started: it is busy
-        let done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out);
+        let done = hello_done(t, t.saturating_add(slice), ports, signals_in, signals_out, !opts.live);
         if ls.want_fast {
             // a recording keeps the done without `fast`, as the kernel's session.ndjson does: a
             // replay (which never asks for the fast path) then answers the same
@@ -233,6 +260,33 @@ impl Lockstep {
         self.out.push((t, OutEv::Text(format!(r#"{{"type":"signal","t":{t},"name":{},"value":{value}}}"#, quote(name)))));
     }
 
+    /// Bytes the guest sent at machine time `t` on a serial port other than the console (the
+    /// Microduck's servo bus): a `serial` event on that port.
+    ///
+    /// A UART hands its bytes over as they leave, one every 10 µs at 1 Mbit/s: bytes that follow
+    /// the port's last ones within `SERIAL_GAP_NS` join their event, stamped with the first
+    /// byte's time, so a packet is one event and not one per byte. The kernel paces an event's
+    /// bytes at the wire's baud from that time, as the line would. A burst ends with the step.
+    pub(crate) fn serial(&mut self, port: &str, t: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(b) = self.burst.as_mut().filter(|b| b.0 == port && t.saturating_sub(b.2) <= SERIAL_GAP_NS) {
+            b.2 = b.2.max(t);
+            b.3.extend_from_slice(bytes);
+            return;
+        }
+        self.end_burst();
+        self.burst = Some((port.to_owned(), t, t, bytes.to_vec()));
+    }
+
+    fn end_burst(&mut self) {
+        if let Some((port, t, _, bytes)) = self.burst.take() {
+            let t = self.stamp(t);
+            self.out.push((t, OutEv::Text(format!(r#"{{"type":"serial","t":{t},"port":{},"data":"{}"}}"#, quote(&port), hex(&bytes)))));
+        }
+    }
+
     /// Console bytes the guest wrote, collected at machine time `now`: a `serial` event on the
     /// console port and a `log` event per completed line.
     pub(crate) fn console(&mut self, now: u64, bytes: &[u8]) {
@@ -265,6 +319,7 @@ impl Lockstep {
     /// The machine is made afresh (a guest reset, the script's `reset`); `now` is the old
     /// machine's clock at the end. The kernel's time goes on: the new machine's 0 is here.
     pub(crate) fn reset(&mut self, now: u64, cause: &str) {
+        self.end_burst();
         let t = self.stamp(now);
         let line = std::mem::take(&mut self.line);
         if !line.is_empty() {
@@ -279,7 +334,10 @@ impl Lockstep {
         let now = self.kernel(now);
         let mut v = Vec::new();
         while self.inbox.front().is_some_and(|i| i.0 <= now) {
-            let (t, input) = self.inbox.pop_front().unwrap();
+            let (t, mut input) = self.inbox.pop_front().unwrap();
+            if let Input::Serial { t_end: Some(e), .. } = &mut input {
+                *e = self.machine(*e);
+            }
             v.push((self.machine(t), input));
         }
         v
@@ -314,6 +372,7 @@ impl Lockstep {
     /// controller sent it, console bytes when the run loop collected them, so the two
     /// interleave out of order as collected.
     fn take_out(&mut self) -> Vec<(u64, OutEv)> {
+        self.end_burst();
         let mut out = std::mem::take(&mut self.out);
         out.sort_by_key(|o| o.0);
         out
@@ -542,11 +601,11 @@ impl Lockstep {
 }
 
 /// The answer to the kernel's hello: what the board has.
-fn hello_done(t: u64, wake: u64, ports: &[Port], signals_in: &[Signal], signals_out: &[Signal]) -> String {
+fn hello_done(t: u64, wake: u64, ports: &[Port], signals_in: &[Signal], signals_out: &[Signal], deterministic: bool) -> String {
     let ports: Vec<String> = ports.iter().map(|p| format!(r#"{{"name":{},"kind":{}}}"#, quote(&p.name), quote(p.kind))).collect();
     let list = |v: &[&str]| v.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
     let signals = |v: &[Signal]| v.iter().map(|s| format!(r#"{{"name":{},"layout":[{}],"units":[{}]}}"#, quote(s.name), list(s.layout), list(s.units))).collect::<Vec<_>>().join(",");
-    format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[],"ports":[{}],"signals":{{"in":[{}],"out":[{}]}},"deterministic":true}}"#, ports.join(","), signals(signals_in), signals(signals_out))
+    format!(r#"{{"type":"done","t":{t},"wake":{wake},"out":[],"ports":[{}],"signals":{{"in":[{}],"out":[{}]}},"deterministic":{deterministic}}}"#, ports.join(","), signals(signals_in), signals(signals_out))
 }
 
 const END_OF_RECORDING: &str = "lockstep: end of the recording";
@@ -746,7 +805,13 @@ pub(crate) fn parse_input(j: &Json) -> Option<(u64, Input)> {
             let frame = CanFrame { id: j.get("can_id")?.u64()? as u32, extended: flag("ext"), rtr: flag("rtr"), fd: flag("fd"), brs: flag("brs"), data: unhex(j.get("data").and_then(Json::str).unwrap_or(""))? };
             Input::Frame { port: j.get("port")?.str()?.to_owned(), frame }
         }
-        "serial" => Input::Serial { port: j.get("port")?.str()?.to_owned(), data: unhex(j.get("data")?.str()?)? },
+        "serial" => {
+            let t_end = match j.get("t_end") {
+                Some(e) => Some(e.u64()?),
+                None => None,
+            };
+            Input::Serial { port: j.get("port")?.str()?.to_owned(), data: unhex(j.get("data")?.str()?)?, t_end }
+        }
         "signal" => {
             let value = match j.get("value")? {
                 Json::Array(a) => a.iter().map(Json::f64).collect::<Option<Vec<f64>>>()?,
@@ -780,6 +845,9 @@ pub(crate) fn refused(args: &[String]) -> Result<(), String> {
     if crate::arg(args, "--lockstep-record").is_some() && crate::arg(args, "--lockstep").is_none() {
         return Err("--lockstep-record records a session with a kernel: give --lockstep ADDR too".into());
     }
+    if has("--lockstep-live") && crate::arg(args, "--lockstep").is_none() {
+        return Err("--lockstep-live is for a run with a kernel: give --lockstep ADDR too".into());
+    }
     Ok(())
 }
 
@@ -809,7 +877,10 @@ fn input_json(t: u64, i: &Input) -> String {
     match i {
         Input::Frame { port, frame } => frame_event(port, t, frame),
         Input::Eth { port, data } => eth_event(port, t, data),
-        Input::Serial { port, data } => format!(r#"{{"type":"serial","t":{t},"port":{},"data":"{}"}}"#, quote(port), hex(data)),
+        Input::Serial { port, data, t_end } => {
+            let end = t_end.map_or(String::new(), |e| format!(r#","t_end":{e}"#));
+            format!(r#"{{"type":"serial","t":{t},"port":{},"data":"{}"{end}}}"#, quote(port), hex(data))
+        }
         Input::Signal { name, value } => format!(r#"{{"type":"signal","t":{t},"name":{},"value":[{}]}}"#, quote(name), value.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(",")),
     }
 }

@@ -102,6 +102,9 @@ pub struct Soc {
     pub camera_feed: Option<camera_feed::Feed>,
     /// The Microduck's depth frames and NFC tags from the world (`camera_feed::Feeds`)
     pub world_feeds: Option<camera_feed::Feeds>,
+    /// The Microduck's RTC (in the RK817) at power-on, Unix seconds; `None`: the host's clock.
+    /// A lock-step run sets it, so the guest's wall clock is the same every run.
+    pub rtc_unix: Option<i64>,
     pub duck_spi: Option<Box<duck_spi::DuckSpi>>,
     pub duck_face: Option<Box<duck_face::DuckFace>>,
     pub duck_camera: Option<Box<duck_camera::DuckCamera>>,
@@ -446,7 +449,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), chip:Chip::Rk3588s, uart_bus:Default::default(), bus:None, bus_uart3:false, rk_regs:Default::default(), usb_otg:None, duck_audio:None, duck_board:None, camera_feed:None, world_feeds:None, duck_spi:None, duck_face:None, duck_camera:None, uart_remote:Default::default(), uart_bt:Default::default(), bt:None, sdmmc1:None, remote:None, mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), chip:Chip::Rk3588s, uart_bus:Default::default(), bus:None, bus_uart3:false, rk_regs:Default::default(), usb_otg:None, duck_audio:None, duck_board:None, camera_feed:None, world_feeds:None, rtc_unix:None, duck_spi:None, duck_face:None, duck_camera:None, uart_remote:Default::default(), uart_bt:Default::default(), bt:None, sdmmc1:None, remote:None, mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
@@ -487,10 +490,10 @@ impl Machine {
         }
         if board == BoardModel::Microduck && self.soc.duck_audio.is_none() {
             #[cfg(not(target_arch = "wasm32"))]
-            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let host = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             #[cfg(target_arch = "wasm32")]
-            let unix = 0;
-            let mut audio = duck_audio::DuckAudio::new(unix);
+            let host = || 0;
+            let mut audio = duck_audio::DuckAudio::new(self.soc.rtc_unix.unwrap_or_else(host));
             if let Some(f) = self.soc.world_feeds.as_ref() {
                 audio.set_mic(f.mic.clone());
             }
@@ -611,6 +614,28 @@ impl Machine {
     /// RK3566: UART4 (`ttyS4`) to `port`, and its node in the generated DT.
     pub fn attach_uart4(&mut self, port: Box<dyn rk3566::Port>) {
         self.soc.remote = Some(port);
+    }
+    /// The servo bus is a lock-step kernel's line (`rk3566::LockstepPort`).
+    pub fn bus_is_lockstep(&self) -> bool {
+        self.soc.bus.as_ref().is_some_and(|b| b.is_lockstep())
+    }
+    /// Bytes from the lock-step kernel on the servo bus (`LockstepPort::give`); None when the bus
+    /// is not the kernel's.
+    pub fn bus_give(&mut self, t: u64, t_end: Option<u64>, bytes: &[u8]) -> Option<bool> {
+        Some(self.soc.bus.as_mut()?.lockstep()?.give(t, t_end, bytes))
+    }
+    /// What Linux sent on the lock-step servo bus since the last call, each burst at the virtual
+    /// time the port took it: the UART is pumped first, so bytes written since the last service
+    /// go out now rather than a slice later.
+    pub fn take_bus_sent(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let now = self.now();
+        let soc = &mut self.soc;
+        let Some(bus) = soc.bus.as_mut() else { return Vec::new() };
+        if bus.lockstep().is_none() {
+            return Vec::new();
+        }
+        bus.pump(&mut soc.uart_bus, now);
+        bus.lockstep().map(rk3566::LockstepPort::take).unwrap_or_default()
     }
     /// Core 0, the boot core.
     pub fn cpu(&self) -> &Cpu { &self.cpus[0] }

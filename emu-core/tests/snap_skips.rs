@@ -35,7 +35,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("rk3588", "At24c32", "mem"),                           // the face board's EEPROM, written from --identity when the board is built
     ("rk3588", "DuckBoard", "identity"),                    // --identity, the factory's: read when the board is built
     ("rk3588", "Otp", "data"),                              // the chip id, from --identity when the board is built
-    ("rk3588", "Soc", "spi_cs_gpio spi_irq_gpio wire chip bus bus_uart3 uart_bus remote uart_remote bt uart_bt rk_regs sdmmc1 usb_otg duck_audio duck_board duck_camera duck_spi duck_face camera_feed world_feeds"), // the board's wiring (the GPIOs that are chip selects, and that SPI devices interrupt on), set when it is built; --net lockstep (its frames taken by the run loop at once); the RK3566 boards' chip, links and devices, not in snapshots yet (`docs/microduck.md`)
+    ("rk3588", "Soc", "spi_cs_gpio spi_irq_gpio wire chip bus bus_uart3 uart_bus remote uart_remote bt uart_bt rk_regs sdmmc1 usb_otg duck_audio duck_board duck_camera duck_spi duck_face camera_feed world_feeds rtc_unix"), // the board's wiring (the GPIOs that are chip selects, and that SPI devices interrupt on), set when it is built; --net lockstep (its frames taken by the run loop at once); the RK3566 boards' chip, links and devices, not in snapshots yet (`docs/microduck.md`); the duck's RTC at power-on (`rtc_unix`), a run's setting: the RK817 saves the clock itself
     ("rk3588", "Spi", "now_ns"),                            // virtual time, set by the machine before each access
     ("rk3588", "Tiler", "bytes primitives"),                // totals of its frames, counted again by `after`
     ("rk3588", "Xhci", "trace"),                            // debugging output
