@@ -673,8 +673,12 @@ impl Mcp2518fd {
         self.ram[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
         let mut data = at + 8;
         if self.fifocon(n) & FIFO_RXTSEN != 0 {
-            // a later frame never has an earlier (or the same) timestamp
-            let ts = self.time_base().max(self.last_ts.wrapping_add(1));
+            // a later frame never has an earlier (or the same) timestamp. Frames the board hands
+            // over at one instant get a tick each; otherwise the stamp is the time base, which wraps
+            // every 107 s. (A plain max froze the stamps after a wrap, and Linux 6.12's mcp251xfd,
+            // checking for erratum DS80000789E 6, then dropped every frame as older than the last.)
+            let now = self.time_base();
+            let ts = if self.last_ts.wrapping_sub(now) < 1 << 16 { self.last_ts.wrapping_add(1) } else { now };
             self.last_ts = ts;
             self.ram[data..data + 4].copy_from_slice(&ts.to_le_bytes());
             data += 4;
@@ -954,6 +958,29 @@ mod tests {
         assert!(!c.int_active());
         // the user address of the TX FIFO follows the tail: TEF (8 x 12) + RX (16 x 20) + 1 x 16
         assert_eq!(read(&mut c, FIFO_BASE + 0xc * 2 + 8), 96 + 320 + 16);
+    }
+
+    #[test]
+    fn receive_timestamps_wrap_with_the_time_base() {
+        // 2^32 ticks of 40 MHz: the time base wraps 107.37 s after it starts
+        let mut c = started(MODE_CAN2_0);
+        let mut stamp = |c: &mut Mcp2518fd, at_ns: u64| {
+            c.clock(at_ns);
+            assert!(c.receive(&CanFrame::new(0x7, false, &[])));
+            let ua = read(c, FIFO_BASE + 0xc + 8);
+            let ts = read(c, RAM_START + ua as u16 + 8);
+            write_safe(c, FIFO_BASE + 0xc + 1, 1);
+            ts
+        };
+        let before = stamp(&mut c, 107_000_000_000);
+        assert_eq!(before, 4_280_000_000);
+        // 1 s after the wrap the stamp is the counter's value then, as on the chip: not the
+        // frozen 4_280_000_001 that Linux would take for an old frame
+        let after = stamp(&mut c, 108_374_182_400);
+        assert_eq!(after, 40_000_000, "the time base, wrapped");
+        assert!((after.wrapping_sub(before) as i32) > 0, "later, as a 32-bit counter compares");
+        // and a frame at the same instant still gets the next tick
+        assert_eq!(stamp(&mut c, 108_374_182_400), after + 1);
     }
 
     #[test]
