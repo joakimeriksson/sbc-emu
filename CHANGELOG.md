@@ -149,9 +149,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
 ### Fixed
 
 - The CYW43455 model (Raspberry Pi 3, 4 and 5) keeps the MAC address `brcmfmac` sets with
-  `cur_etheraddr` (a device tree's `local-mac-address`): it sent from, and derived the WPA2
-  keys with, its own address, so a WPA2 join failed on a board whose tree gives the Wi-Fi a
-  different one (the Pi 5's).
+  `cur_etheraddr`: at probe when the device tree has a `local-mac-address`, and whenever the
+  interface's address is changed (`ip link set wlan0 address`, NetworkManager's cloned or
+  randomised MAC). It sent from, and derived the WPA2 keys with, its own address, so a WPA2
+  join failed on the Pi 5 (whose tree gives the Wi-Fi the board's address) and with a changed
+  address on any of them. The Pi 3 and Pi 4 boot as before: their trees give the Wi-Fi no
+  address, and the driver only reads the chip's.
 
 - StarFive JH7110: HDMI audio under StarFive's 6.6 kernel. The I2S controller's COMP_PARAM_1
   named its 32-bit words with the wrong index (5, which Linux's DesignWare I2S driver maps to

@@ -241,11 +241,12 @@ impl Soc {
     }
 
     /// WL_ON (`gio` 28, the `wl-on-reg` regulator the SD host's driver switches as the card's
-    /// vmmc): taken low, the chip loses power, and comes back as after power-on (the driver
-    /// downloads its firmware again).
+    /// vmmc): taken low, the chip loses power; raised again, it is a fresh chip, as after
+    /// power-on (the driver downloads its firmware again). Reset on both edges, so nothing
+    /// written to the unpowered chip survives.
     fn wifi_power(&mut self) {
         let on = self.gio.level(GIO_WL_ON);
-        if self.wl_on && !on {
+        if self.wl_on != on {
             if let Some(c) = self.wifi.sdio.as_mut() {
                 let mut fresh = bcm2711::wifi::Cyw43455::new();
                 fresh.trace = self.wifi_trace;
@@ -313,6 +314,10 @@ impl Soc {
             replies.extend(wnet.poll(now_us));
             if !replies.is_empty() { self.dirty = true; }
             for r in replies { card.deliver(&r); }
+        } else if let Some(card) = self.wifi.sdio.as_mut() {
+            // no network behind the access points (--net none or lockstep): what the chip
+            // sends goes nowhere, as the Ethernet port's frames
+            card.take_tx();
         }
     }
 
@@ -1235,10 +1240,12 @@ mod tests {
         let fresh = window_mid(&mut m);
         cmd(&mut m, 52, 1 << 31 | 1 << 28 | 0x1000b << 9 | 0x12);
         assert_eq!(window_mid(&mut m), 0x12);
-        // WL_ON low and high again: the chip lost what was written
+        // WL_ON low and high again: the chip lost what was written, also what was written
+        // while it had no power
         m.soc.write32(GIO + 0x04, 0).unwrap();
         m.soc.device_lines(1_000);
         assert!(!m.soc.wl_on);
+        cmd(&mut m, 52, 1 << 31 | 1 << 28 | 0x1000b << 9 | 0x34);
         m.soc.write32(GIO + 0x04, wl).unwrap();
         m.soc.device_lines(2_000);
         assert_eq!(window_mid(&mut m), fresh);
@@ -1247,6 +1254,18 @@ mod tests {
         m.soc.device_lines(3_000);
         assert_eq!(m.soc.read32(MAIN_IRQ).unwrap(), 0);
         assert!(!m.soc.main_irq.irq());
+    }
+
+    /// Without a network behind the access points, the frames the chip sends are dropped, not
+    /// kept for the whole run.
+    #[test]
+    fn wifi_frames_without_a_network_are_dropped() {
+        let mut m = Machine::new(64 << 20, 1);
+        let mut card = bcm2711::wifi::Cyw43455::new();
+        card.tx_out.push(vec![0; 60]);
+        m.soc.wifi.sdio = Some(Box::new(card));
+        m.soc.service(1_000);
+        assert!(m.soc.wifi.sdio.as_mut().unwrap().take_tx().is_empty());
     }
 
     /// `--net lockstep`: what the guest sends waits with its time; a frame from the wire goes
