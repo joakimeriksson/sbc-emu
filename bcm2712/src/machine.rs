@@ -312,6 +312,11 @@ impl Soc {
             let mut replies = Vec::new();
             for f in card.take_tx() { replies.extend(wnet.handle(&f, now_us)); }
             replies.extend(wnet.poll(now_us));
+            // the Wi-Fi's own NAT (forwards in, under a live lock-step run): its host sockets are
+            // looked at every millisecond, the schedule the Ethernet's NAT keeps, which it then lacks
+            if wnet.nat.is_some() && self.net.is_none() && now >= self.next_net_poll {
+                self.next_net_poll = now.saturating_add(1_000_000);
+            }
             if !replies.is_empty() { self.dirty = true; }
             for r in replies { card.deliver(&r); }
         } else if let Some(card) = self.wifi.sdio.as_mut() {
@@ -326,7 +331,8 @@ impl Soc {
     pub(crate) fn next_event(&self) -> Option<u64> {
         let rp1 = &self.pcie.rp1;
         let waiting = !rp1.gem.rx_queue.is_empty();
-        let net = (self.net.as_ref().is_some_and(|n| n.nat.is_some() || waiting) || (self.wire.is_some() && waiting)).then_some(self.next_net_poll);
+        let wifi_nat = self.net.is_none() && self.wifi_net.as_ref().is_some_and(|n| n.nat.is_some());
+        let net = (self.net.as_ref().is_some_and(|n| n.nat.is_some() || waiting) || (self.wire.is_some() && waiting) || wifi_nat).then_some(self.next_net_poll);
         // a tone on the HAT's buzzer ends after a silence: time must stop there to say so
         let tone = self.hat.as_ref().and_then(|h| h.buzzer.deadline());
         [self.pm.next_event(), self.systimer.next_event(), net, rp1.usb[0].next_event(), rp1.usb[1].next_event(), tone].into_iter().flatten().min()
@@ -548,6 +554,30 @@ impl Machine {
         self.soc.pcie.rp1.gem.trace = log;
         // the Wi-Fi access point's network (isolated: DHCP, DNS and local services)
         self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
+    }
+
+    /// The Wi-Fi access points' network on its own, the Ethernet port left as it is (a lock-step
+    /// kernel's wire): gateway, DHCP and DNS, and a NAT that carries only host connections in
+    /// (`forward_tcp_wifi`); the guest opens nothing towards the host's network. For a live
+    /// lock-step run (`--lockstep-live`), where the Wi-Fi is how the host reaches the guest.
+    pub fn connect_wifi_network(&mut self, log: bool) {
+        #[allow(unused_mut)]
+        let mut net = sbc_net::net::VirtualNet::new(log);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut nat = sbc_net::nat::Nat::new(log);
+            nat.outbound = false;
+            net.nat = Some(nat);
+        }
+        self.soc.wifi_net = Some(net);
+    }
+
+    /// Relay connections to a bound host TCP `listener` to the guest's `guest_port` over the
+    /// Wi-Fi (the address the access points' DHCP gave it); needs `connect_wifi_network` first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forward_tcp_wifi(&mut self, listener: std::net::TcpListener, guest_port: u16) -> Result<(), String> {
+        let nat = self.soc.wifi_net.as_mut().and_then(|n| n.nat.as_mut()).ok_or("forwarding into the Wi-Fi needs its network (--lockstep-live)")?;
+        nat.add_forward_listener(listener, guest_port).map_err(|e| format!("--hostfwd: {e}"))
     }
 
     /// Wire the Ethernet port to something outside the machine (a lock-step kernel's link): the

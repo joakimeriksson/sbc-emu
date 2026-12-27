@@ -126,7 +126,7 @@ const HEAD: &str = "asimov-head";
 
 fn execute(args: &[String], head: bool) -> Result<(), String> {
     let tag = if head { HEAD } else { "pi5" };
-    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd", "--usb-drive"];
+    let common = ["--sd", "--dtb", "--threads", "--seed", "--restore", "--snapshot", "--net", "--hostfwd", "--usb-drive", "--lockstep-live"];
     if head {
         // (--camera takes no value)
         let valued: Vec<String> = args.iter().filter(|a| *a != "--camera").cloned().collect();
@@ -154,7 +154,12 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
         let spec = args.get(i + 1).map(String::as_str).unwrap_or("");
         specs.push(crate::parse_hostfwd(spec).ok_or(format!("--hostfwd {spec}: expected tcp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT"))?);
     }
-    if !specs.is_empty() && net != "nat" { return Err("--hostfwd needs --net nat".into()); }
+    // --net lockstep --lockstep-live: the Ethernet stays the kernel's, and the Wi-Fi's access
+    // points get a network of their own that --hostfwd reaches (forwards in only, no NAT out);
+    // the board tells the kernel its run does not repeat
+    let live = args.iter().any(|a| a == "--lockstep-live");
+    if live && net != "lockstep" { return Err("--lockstep-live: with --net lockstep (the Wi-Fi then takes --hostfwd)".into()); }
+    if !specs.is_empty() && net != "nat" && !live { return Err("--hostfwd needs --net nat (or, under lock-step, --lockstep-live: into the Wi-Fi)".into()); }
     let trace_net = std::env::var_os("SBC_NET_LOG").is_some();
     let multi = match arg(args, "--threads") {
         None | Some("single") => false,
@@ -231,10 +236,15 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
         match net {
             "none" => {}
             // the RP1's port is a lock-step kernel's eth0 (docs/lockstep.md)
-            "lockstep" => m.connect_wire(),
+            "lockstep" => {
+                m.connect_wire();
+                if live { m.connect_wifi_network(trace_net); }
+            }
             _ => m.connect_network(net == "nat", trace_net),
         }
-        for (listener, guest) in forwards.for_machine()? { m.forward_tcp(listener, guest)?; }
+        for (listener, guest) in forwards.for_machine()? {
+            if live { m.forward_tcp_wifi(listener, guest)?; } else { m.forward_tcp(listener, guest)?; }
+        }
         if !announced.get() {
             let usb = match (head, camera || camera_source.is_some()) {
                 (false, _) => "keyboard, tablet",
@@ -248,7 +258,9 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
                  Wi-Fi (CYW43455 on SDIO: {}); PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Bluetooth or display yet",
                 bcm2712::MODEL, m.revision, crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" }, ram >> 20,
                 if disk.is_some() { "" } else { " (no card)" },
-                if matches!(net, "nat" | "local") { "access points `sbc-emu`, open, and `sbc-emu-wpa2`, on their own local network" } else { "access points, no network behind them" },
+                if matches!(net, "nat" | "local") { "access points `sbc-emu`, open, and `sbc-emu-wpa2`, on their own local network" }
+                else if live { "access points `sbc-emu` and `sbc-emu-wpa2` on a local network of their own, the host's forwards in, nothing out (--lockstep-live)" }
+                else { "access points, no network behind them" },
                 match net { "none" => "no network".to_string(), "lockstep" => "eth0 of the lock-step kernel".to_string(), _ => format!("--net {net}") },
             );
             if head {

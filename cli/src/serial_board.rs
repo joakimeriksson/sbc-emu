@@ -199,6 +199,35 @@ impl std::fmt::Display for GpioEvent {
     }
 }
 
+/// Under lock-step, `--audio-out` as a timeline: the samples written so far (stereo, interleaved),
+/// and silence put in before a sound that starts after a pause of more than 20 ms of virtual time.
+#[derive(Default)]
+struct AudioClock {
+    written: u64,
+}
+
+impl AudioClock {
+    /// `n` samples (interleaved) the board made up to virtual time `now_ns` at `rate` Hz are about
+    /// to be written: first the silence since the last ones, if there was a pause.
+    fn pad(&mut self, out: &mut AudioOut, rate: u32, now_ns: u64, n: usize) {
+        if rate == 0 || n == 0 { return; }
+        let due = (u128::from(now_ns) * u128::from(rate) / 1_000_000_000) as u64 * 2;
+        let start = due.saturating_sub(n as u64);
+        let gap = start.saturating_sub(self.written) & !1;
+        if gap > u64::from(rate) / 50 * 2 {
+            let zeros = vec![0i16; 1 << 16];
+            let mut left = gap;
+            while left > 0 {
+                let k = left.min(zeros.len() as u64) as usize;
+                out.push(rate, &zeros[..k]);
+                left -= k as u64;
+            }
+            self.written += gap;
+        }
+        self.written += n as u64;
+    }
+}
+
 /// Where `--audio-out` goes: a WAV file, raw 16-bit little-endian stereo for any other
 /// path (a named pipe for a live player such as `ffplay -f s16le -ar RATE -ch_layout stereo`),
 /// or, for `tcp:HOST:PORT`, a TCP connection to a listener that plays it live: each chunk is
@@ -452,6 +481,7 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         None => None,
     };
     let mut events = config.events.as_deref().map(Events::create).transpose()?;
+    let mut audio_clock = AudioClock::default();
     let mut gdb = match config.gdb {
         Some(port) => Some(Gdb::listen(port).map_err(|e| format!("--gdb {port}: {e}"))?),
         None => None,
@@ -916,6 +946,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         };
         if let Some(a) = audio.as_mut() {
             let (rate, samples) = m.take_audio();
+            // lock-step: the gaps between sounds are filled with silence, so that the file's
+            // position is the run's virtual time (from 0) and a sound lines up with what caused it
+            if lockstep_mode { audio_clock.pad(a, rate, m.now(), samples.len()); }
             a.push(rate, &samples);
         }
         if let Some(a) = hdmi_audio.as_mut() {
@@ -1103,4 +1136,41 @@ pub(crate) fn run_with_io<B: SerialBoard>(
 fn idle_skip() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SKIP.get_or_init(|| std::env::var("SBC_IDLE").is_ok_and(|v| v == "skip"))
+}
+
+#[cfg(test)]
+mod audio_clock_tests {
+    use super::{AudioClock, AudioOut};
+
+    /// Samples (i16, interleaved) the raw file holds.
+    fn len(path: &std::path::Path) -> u64 {
+        std::fs::metadata(path).unwrap().len() / 2
+    }
+
+    #[test]
+    fn silence_fills_a_pause_so_the_file_keeps_the_run_s_time() {
+        let path = std::env::temp_dir().join(format!("sbc-emu-audio-clock-{}.raw", std::process::id()));
+        let mut out = AudioOut::open(path.to_str().unwrap()).unwrap();
+        let mut clock = AudioClock::default();
+        let rate = 48_000;
+        // a 10 ms sound ending at 10 ms: written as it is, nothing before it
+        let sound = vec![1i16; 960];
+        clock.pad(&mut out, rate, 10_000_000, sound.len());
+        out.push(rate, &sound);
+        // the next one ends at 1.010 s, after a pause of 990 ms: silence first, so it starts at 1 s
+        clock.pad(&mut out, rate, 1_010_000_000, sound.len());
+        out.push(rate, &sound);
+        drop(out);
+        assert_eq!(len(&path), 1_010 * 96, "1.010 s of stereo at 48 kHz");
+        // and a short gap (under 20 ms) is not padded: a stream that runs on keeps its samples
+        let mut out = AudioOut::open(path.to_str().unwrap()).unwrap();
+        let mut clock = AudioClock::default();
+        clock.pad(&mut out, rate, 10_000_000, sound.len());
+        out.push(rate, &sound);
+        clock.pad(&mut out, rate, 25_000_000, sound.len());
+        out.push(rate, &sound);
+        drop(out);
+        assert_eq!(len(&path), 2 * 960);
+        let _ = std::fs::remove_file(&path);
+    }
 }
