@@ -101,6 +101,20 @@ pub(crate) trait SerialBoard: gdb::Target {
     fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
         Vec::new()
     }
+    /// The board's serial lines given to a lock-step kernel besides its console (the Microduck's
+    /// servo bus with `--dynamixel lockstep`), by name; none by default.
+    fn serial_ports(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Bytes from a lock-step kernel on one of them: the first complete at `t`, the last at
+    /// `t_end` (machine ns; None: at the line's own pace). False: the line dropped some.
+    fn serial_send(&mut self, port: &str, _t: u64, _t_end: Option<u64>, _data: &[u8]) -> Result<bool, String> {
+        Err(format!("this board has no serial port {port} given to lock-step"))
+    }
+    /// What the guest sent on them since the last call: (port, machine ns, bytes).
+    fn take_serial_sent(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        Vec::new()
+    }
     /// Virtual time (ns) the next `run` does not go past (a co-simulation's next exchange).
     fn set_horizon(&mut self, _t: u64) {}
     /// The bus of the board's IMU a co-simulator can feed (`imu` in the hello), if it has one.
@@ -110,11 +124,13 @@ pub(crate) trait SerialBoard: gdb::Target {
     /// A sample for the IMU at `t` (ns): angular rate (rad/s), specific force (m/s²), °C.
     fn imu_sample(&mut self, _t: u64, _gyro: [f64; 3], _accel: [f64; 3], _temp: f64) {}
     /// The ports the board offers a lock-step kernel (`--lockstep`, lockstep.rs): its CAN buses,
-    /// its Ethernet ports given to it (`--net lockstep`) and its console.
+    /// its Ethernet ports given to it (`--net lockstep`), its serial lines given to it and its
+    /// console.
     fn lockstep_ports(&self) -> Vec<lockstep::Port> {
         let can = self.can_buses().iter().map(|b| lockstep::Port::new(b, "can"));
         let eth = self.eth_ports().iter().map(|p| lockstep::Port::new(p, "eth"));
-        can.chain(eth).chain([lockstep::Port::new(lockstep::CONSOLE, "serial")]).collect()
+        let serial = self.serial_ports().iter().map(|p| lockstep::Port::new(p, "serial"));
+        can.chain(eth).chain(serial).chain([lockstep::Port::new(lockstep::CONSOLE, "serial")]).collect()
     }
     /// The signals it takes in: its IMU's samples as `imu`, if it has one.
     fn lockstep_signals_in(&self) -> Vec<lockstep::Signal> {
@@ -287,8 +303,8 @@ pub(crate) fn validate_options(args: &[String], extra: &[&str]) -> Result<(), St
     let mut index = 1;
     while index < args.len() {
         let a = args[index].as_str();
-        // flags; a board's own (--can-log) only where it offers them
-        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time" | "--no-catch-up") || a == "--can-log" && extra.contains(&a) {
+        // flags; a board's own (--can-log, --lockstep-live) only where it offers them
+        if a.starts_with("--board=") || matches!(a, "--no-jit" | "--no-display" | "--sd-persist" | "--gdb-wait" | "--fast-time" | "--no-catch-up") || matches!(a, "--can-log" | "--lockstep-live") && extra.contains(&a) {
             index += 1;
             continue;
         }
@@ -379,7 +395,7 @@ impl RunConfig {
         let no_catch_up = crate::pacing::no_catch_up(args);
         let can_log = args.iter().any(|a| a == "--can-log");
         let events = arg(args, "--events").map(str::to_owned);
-        let lockstep = lockstep::Options { connect: arg(args, "--lockstep").map(str::to_owned), record: arg(args, "--lockstep-record").map(str::to_owned), replay: arg(args, "--lockstep-replay").map(str::to_owned) };
+        let lockstep = lockstep::Options { connect: arg(args, "--lockstep").map(str::to_owned), record: arg(args, "--lockstep-record").map(str::to_owned), replay: arg(args, "--lockstep-replay").map(str::to_owned), live: args.iter().any(|a| a == "--lockstep-live") };
         if arg(args, "--net") == Some("lockstep") && !lockstep.active() {
             return Err("--net lockstep gives the Ethernet port to a lock-step kernel: give --lockstep ADDR (or --lockstep-replay FILE) too".into());
         }
@@ -869,11 +885,15 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                         Ok(false) => ls.dropped += 1,
                         Err(e) => break 'run Err(format!("lockstep: {e}")),
                     },
-                    lockstep::Input::Serial { port, data } if port == lockstep::CONSOLE => {
+                    lockstep::Input::Serial { port, data, .. } if port == lockstep::CONSOLE => {
                         pending.extend(data);
                         ls.delivered += 1;
                     }
-                    lockstep::Input::Serial { port, .. } => break 'run Err(format!("lockstep: serial input on {port}: this board feeds only its console from a kernel")),
+                    lockstep::Input::Serial { port, data, t_end } => match m.serial_send(&port, t, t_end, &data) {
+                        Ok(true) => ls.delivered += 1,
+                        Ok(false) => ls.dropped += 1,
+                        Err(e) => break 'run Err(format!("lockstep: {e}")),
+                    },
                     lockstep::Input::Signal { name, value } => match m.signal_in(t, &name, &value) {
                         Ok(()) => ls.delivered += 1,
                         Err(e) => break 'run Err(format!("lockstep: {e}")),
@@ -913,6 +933,9 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         }
         for (port, t, f) in m.take_eth_frames() {
             if let Some(ls) = lockstep.as_mut() { ls.eth_frame(port, t, &f); }
+        }
+        for (port, t, bytes) in m.take_serial_sent() {
+            if let Some(ls) = lockstep.as_mut() { ls.serial(port, t, &bytes); }
         }
         for ev in m.take_gpio_events() {
             let line = ev.to_string();

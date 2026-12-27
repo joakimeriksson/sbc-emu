@@ -91,8 +91,8 @@ Events, each with `t`:
 |---|---|---|
 | `frame` | in, out | CAN: `port, kind:"can", can_id, ext, rtr, fd, brs, data` (hex; false booleans left out; `can_id` is the arbitration ID, 11-bit or 29-bit with `ext`: on the protocol stream `id` is a request's id and events never carry one). In: the board's controller takes it (`can_send`) or it is dropped and counted |
 | `frame` | in, out | Ethernet: `port, kind:"eth", data` (hex of the whole L2 frame: destination, source, EtherType, payload; no preamble, no FCS; at least the 14-byte header). Out: stamped when the MAC sent it. In: the MAC takes it at its `t` (`eth_send`), or, with its receiver off or its queue full, it is dropped and counted |
-| `serial` | in, out | `port, data` (hex). Out: the console's bytes as the guest wrote them. In on `console`: typed into the console as a `--script` `serial` step would |
-| `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`); `button`: the head's button pressed (1) or released (0) |
+| `serial` | in, out | `port, data` (hex), in also `t_end` (when the last byte is in; the kernel paces a wire's bytes at its baud). Out on `console`: the console's bytes as the guest wrote them; on a bus port (the Microduck's `dynamixel`): a burst of bytes, stamped with its first. In on `console`: typed into the console as a `--script` `serial` step would; on a bus port: the UART receives the bytes, spread from `t` to `t_end` |
+| `signal` | in | `name, value` (a number or an array in the declared layout). `imu`: the IMU's next sample (`Soc::imu_sample`); `button`: the head's button pressed (1) or released (0); on the Microduck, `head_imu` (the face board's LSM6DSV16X: orientation w, x, y, z, angular rate, specific force, in the chip's axes), `tof` (the VL53L8CX's 64 zones, mm) and `button` (the face button) |
 | `signal` | out | `name, value` (a number): a declared output changed, stamped when the board saw it. The head's `led`, `buzzer` (a level while no tone sounds) and `buzzer_hz` |
 | `log` | out | `line`: one console line (without the line end), as `--events` has them |
 
@@ -157,6 +157,46 @@ The Asimov 1's two computers on one link, with the MuJoCo world as a third node,
 asimov-twin's `scripts/run-both-lockstep.sh` (`scripts/asimov-both.yaml`): the head pings the
 motion control board and opens a TCP connection to it while the board's stand-still runs.
 
+## A serial bus (`--dynamixel lockstep`, the Microduck)
+
+`--dynamixel lockstep` gives the Microduck's servo bus (UART3, Linux's `/dev/ttyS2`, where
+Pollen's `robotd` talks Dynamixel protocol 2.0 at 1 Mbit/s) to the kernel as the port
+`dynamixel` (kind `serial`). The servos and the body IMU board are then another node's: a
+topology wires the port to the world node that models them,
+
+```yaml
+wires:
+  - [duck.dynamixel, world.duck_bus, {baud: 1000000}]
+signals:
+  - [world.duck_head_imu, duck.head_imu]
+  - [world.duck_tof, duck.tof]
+```
+
+and the face board's senses come as the signals `head_imu`, `tof` and `button` instead of
+duck-sim's `--camera-feed`. The UART hands its bytes over as Linux writes them; the node sends
+a burst (bytes less than 50 µs apart) as one `serial` event stamped with its first byte, and the
+kernel paces it at the wire's baud. Bytes from the kernel reach the receive FIFO spread from
+their `t` to their `t_end`, never before a byte that came earlier; while Linux is not reading,
+up to 64 KiB wait, and past that the newest are dropped and counted in the board's report.
+
+It needs `--lockstep` (or `--lockstep-replay`), and refuses the options that tie the board to
+the host's clock: `--camera-feed`, `--uart4`, `--usb-device-fwd`, `--wifi-fwd` and
+`--wifi-nat`. The camera sees nothing then (its sensor streams and `mediad` runs, with no
+picture). With `--lockstep` the duck's RTC starts at 2027-01-01 00:00 UTC, not at the host's
+time (a guest reboot starts it there again).
+
+`--lockstep-live` lets those options be, for a run that a person drives and that is not meant to
+repeat: the board then says `"deterministic": false` in its answer to the kernel's hello. The
+Wi-Fi forwards reach the duck at whatever virtual time the host's bytes arrive, and with
+`--camera-feed` the camera's picture comes from the feed while the face board's other senses
+stay the kernel's signals. asimov-twin's live runs use it (`LIVE=HOST:PORT`): Pollen's console
+through the duck's gateway, and a camera that sees the shared world. Only the Microduck takes it;
+other boards refuse it as an unknown option.
+
+asimov-twin runs it: `scripts/run-duck-lockstep.sh` boots Pollen's image with its world node
+(`python -m bridge.v1node --duck`), and with `BOTH=1` puts the duck in the same MuJoCo world as
+the Asimov 1 and its two computers (`scripts/asimov-duck.yaml`, four nodes on one clock).
+
 ## Refused with `--lockstep`
 
 Anything that needs the host clock (or a person) to drive the guest, since a run would no
@@ -216,12 +256,16 @@ does not), or the kernel's unpack time moves and every stamp after it.
 
 ## Not there yet
 
-- Named serial ports besides the console (the Orin's `rover-uart` and `usb-serial`, the
-  ESP32-S31's UARTs): a board would offer them through `lockstep_ports` and a serial input/output
-  pair on `SerialBoard`; today a `serial` input on another port is an error.
+- Named serial ports besides the console on other boards (the Orin's `rover-uart` and
+  `usb-serial`, the ESP32-S31's UARTs): a board offers them through `serial_ports`,
+  `serial_send` and `take_serial_sent` on `SerialBoard`, as the Microduck does for its servo bus;
+  elsewhere a `serial` input on another port is an error.
+- The Microduck's camera picture under lock-step: duck-sim's render comes over a wall-clock
+  link, so a lock-step run has none.
 - `--net nat` (and the default `--net`, nat on most boards) still goes to the host network,
   outside the clock: a lock-step run that uses it does not repeat. Use `--net lockstep` or
-  `--net none`.
+  `--net none`. (The Microduck has no Ethernet; its Wi-Fi joins an access point only with
+  `--wifi`.)
 - Ethernet on boards other than the RK3588 and BCM2712 ones: a board offers it by implementing
   `eth_ports`, `eth_send` and `take_eth_frames` and accepting `--net lockstep`.
 - Boards without a horizon (all but the RK3588 ones and the Raspberry Pi 5) cannot stop the guest inside a run slice:

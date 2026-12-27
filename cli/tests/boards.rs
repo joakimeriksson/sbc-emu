@@ -185,6 +185,25 @@ fn net_lockstep_needs_a_lockstep_kernel() {
 }
 
 #[test]
+fn dynamixel_lockstep_needs_a_lockstep_kernel_and_no_host_links() {
+    // the Microduck's servo bus on a lock-step kernel's wire: without a kernel it is refused,
+    // and with one, the options that tie the board to the host's clock are
+    let output = run(&["run", "--board", "microduck", "--kernel", "/dev/null", "--dynamixel", "lockstep"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--dynamixel lockstep gives the servo bus to a lock-step kernel"), "{stderr}");
+    for extra in [&["--camera-feed", "tcp:127.0.0.1:1"][..], &["--uart4", "127.0.0.1:1"], &["--wifi", "ssid=duck", "--wifi-nat", "on"]] {
+        let mut args = vec!["run", "--board", "microduck", "--kernel", "/dev/null", "--dynamixel", "lockstep", "--lockstep-replay", "/dev/null"];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let opt = extra.iter().rev().find(|a| a.starts_with("--")).unwrap();
+        assert!(stderr.contains(opt) && stderr.contains("lock-step"), "{extra:?}: {stderr}");
+    }
+}
+
+#[test]
 fn a_usb_drive_goes_with_net_lockstep_on_the_pi5_boards() {
     // a head booted from a stick on the lock-step wire: --usb-drive is not in the way of
     // --net lockstep (the stick is opened, then the run asks for its kernel)

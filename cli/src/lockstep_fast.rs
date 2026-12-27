@@ -234,8 +234,10 @@ pub(crate) fn decode(b: &[u8], ports: &[String], signals_in: &[String]) -> Resul
                         (t, Input::Signal { name: name(signals_in, nm, "signal")?, value })
                     }
                     SERIAL => {
-                        let (t, _t_end, port, _pad, dlen) = (r.u64()?, r.u64()?, r.u16()?, r.u16()?, r.u32()? as usize);
-                        (t, Input::Serial { port: name(ports, port, "port")?, data: r.take(dlen)?.to_vec() })
+                        let (t, t_end, port, _pad, dlen) = (r.u64()?, r.u64()?, r.u16()?, r.u16()?, r.u32()? as usize);
+                        // u64::MAX: the wire is not paced (no t_end)
+                        let t_end = (t_end != u64::MAX).then_some(t_end);
+                        (t, Input::Serial { port: name(ports, port, "port")?, data: r.take(dlen)?.to_vec(), t_end })
                     }
                     JSON => {
                         let text = std::str::from_utf8(&b[start + 8..start + len]).map_err(|e| format!("lockstep fast path: {e}"))?;

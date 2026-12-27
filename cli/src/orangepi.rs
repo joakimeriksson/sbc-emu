@@ -1,6 +1,6 @@
 //! Native RK3588S adapters: the Orange Pi 5 and the Radxa CM5 (`run_cm5`). Unsupported
 //! options fail explicitly.
-use crate::{arg, serial_board::{self, RunConfig, SerialBoard}, vnc::Screen};
+use crate::{arg, lockstep, serial_board::{self, RunConfig, SerialBoard}, vnc::Screen};
 use sbc_machine::Machine as HostMachine;
 use std::process::ExitCode;
 
@@ -49,6 +49,58 @@ impl SerialBoard for rk3588::Machine {
     }
     fn take_eth_frames(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
         self.take_wire_sent().into_iter().map(|(t, f)| ("eth0", t, f)).collect()
+    }
+    /// `--dynamixel lockstep`: the RK3566's servo bus as `dynamixel`.
+    fn serial_ports(&self) -> &'static [&'static str] {
+        if self.bus_is_lockstep() { &["dynamixel"] } else { &[] }
+    }
+    fn serial_send(&mut self, port: &str, t: u64, t_end: Option<u64>, data: &[u8]) -> Result<bool, String> {
+        if port != "dynamixel" {
+            return Err(format!("no serial port {port} given to lock-step (dynamixel, with --dynamixel lockstep)"));
+        }
+        self.bus_give(t, t_end, data).ok_or_else(|| "the servo bus is not the lock-step kernel's: give --dynamixel lockstep".to_string())
+    }
+    fn take_serial_sent(&mut self) -> Vec<(&'static str, u64, Vec<u8>)> {
+        self.take_bus_sent().into_iter().map(|(t, b)| ("dynamixel", t, b)).collect()
+    }
+    /// The Asimov 1 MCB's IMU as `imu`; the Microduck's world feeds (lock-step gives it empty
+    /// ones) as `head_imu`, `tof` and `button`.
+    fn lockstep_signals_in(&self) -> Vec<lockstep::Signal> {
+        let mut v = Vec::new();
+        if self.imu_bus().is_some() { v.push(lockstep::IMU); }
+        if self.board == rk3588::BoardModel::Microduck && self.soc.world_feeds.is_some() {
+            v.extend([lockstep::HEAD_IMU, lockstep::TOF, lockstep::BUTTON]);
+        }
+        v
+    }
+    fn signal_in(&mut self, t: u64, name: &str, value: &[f64]) -> Result<(), String> {
+        let feeds = self.soc.world_feeds.clone().filter(|_| self.board == rk3588::BoardModel::Microduck);
+        match (name, value, feeds) {
+            ("head_imu", &[qw, qx, qy, qz, gx, gy, gz, ax, ay, az], Some(f)) => {
+                *f.head.lock().unwrap() = Some(rk3588::camera_feed::HeadMotion { quat: [qw, qx, qy, qz], gyro: [gx, gy, gz], accel: [ax, ay, az] });
+                Ok(())
+            }
+            ("tof", v, Some(f)) if v.len() == 64 => {
+                let mut zones = [0u16; 64];
+                for (z, &mm) in zones.iter_mut().zip(v) { *z = mm.clamp(0.0, 65535.0).round() as u16; }
+                *f.depth.lock().unwrap() = Some(zones);
+                Ok(())
+            }
+            ("button", &[pressed], Some(f)) => {
+                f.button.store(pressed != 0.0, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            ("head_imu" | "tof" | "button", v, Some(_)) => {
+                let want = match name { "head_imu" => lockstep::HEAD_IMU.layout.len(), "tof" => 64, _ => 1 };
+                Err(format!("signal {name}: expected {want} values, got {}", v.len()))
+            }
+            ("imu", &[gx, gy, gz, ax, ay, az, ref rest @ ..], _) if self.imu_bus().is_some() && rest.len() <= 1 => {
+                self.imu_sample(t, [gx, gy, gz], [ax, ay, az], rest.first().copied().unwrap_or(25.0));
+                Ok(())
+            }
+            ("imu", v, _) if self.imu_bus().is_some() => Err(format!("signal imu: expected [gx, gy, gz, ax, ay, az, temp], got {} values", v.len())),
+            _ => Err(format!("this board takes no signal {name}")),
+        }
     }
     fn set_horizon(&mut self, t: u64) { self.horizon = t; }
     fn next_wake(&mut self) -> Option<u64> { rk3588::Machine::next_wake(self) }
@@ -173,6 +225,10 @@ fn execute(args:&[String])->Result<(),String> {
     serial_board::run(config, make_machine)
 }
 
+/// The Microduck's RTC at power-on in a lock-step run (`Soc::rtc_unix`): 2027-01-01 00:00 UTC,
+/// after the build time of Pollen's image (systemd will not run its clock before that).
+const LOCKSTEP_RTC_UNIX: i64 = 1_798_761_600;
+
 /// The Radxa Zero 3W (RK3566): Pollen Robotics' Microduck computer. Armbian from the microSD card
 /// (`--sd`: the firmware's kernel, initramfs and armbianEnv.txt, a generated DT), or `--kernel`.
 /// `--dynamixel HOST:PORT` wires UART2 (`/dev/ttyS2`, the robot's servo bus) to a TCP server as
@@ -194,7 +250,7 @@ pub(crate) fn run_microduck(args:&[String])->ExitCode {
 fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     let duck=board==rk3588::BoardModel::Microduck;
     let tag=board.id();
-    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--sd", "--emmc", "--slot", "--smp", "--dynamixel", "--uart4", "--usb-device", "--usb-device-fwd", "--audio-out", "--wifi", "--wifi-fwd", "--wifi-nat", "--identity", "--camera-feed", "--restore", "--snapshot"])?;
+    serial_board::validate_options(args, &["--threads", "--dump-dtb", "--sd", "--emmc", "--slot", "--smp", "--dynamixel", "--lockstep-live", "--uart4", "--usb-device", "--usb-device-fwd", "--audio-out", "--wifi", "--wifi-fwd", "--wifi-nat", "--identity", "--camera-feed", "--restore", "--snapshot"])?;
     // the Microduck's USB-C port: --usb-device on plugs in a PC (it enumerates the gadget, takes an
     // address from the board's DHCP server and drives its NCM link); each --usb-device-fwd
     // tcp:|udp:[HOSTADDR]:HOSTPORT-[GUESTADDR]:GUESTPORT carries a host port to 192.168.42.1
@@ -273,16 +329,35 @@ fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
     // the world on the clocked bus follows this machine's clock: at the wall clock's pace while
     // the guest idles, never in fast-forward to make up a slow boot
     config.no_catch_up|=bus.as_deref().is_some_and(|a|a.starts_with("clocked:"));
+    // --dynamixel lockstep: the servo bus is the lock-step kernel's port `dynamixel`, and the
+    // world's other senses (the face board's IMU, the time of flight, the button) its signals
+    let lockstep_bus=bus.as_deref()==Some("lockstep");
+    let lockstep_on=config.lockstep.active();
+    if lockstep_bus && !config.lockstep.active() {
+        return Err("--dynamixel lockstep gives the servo bus to a lock-step kernel: give --lockstep ADDR (or --lockstep-replay FILE) too".into());
+    }
+    // --lockstep-live lets them be: the board tells the kernel its run does not repeat
+    if config.lockstep.active() && !config.lockstep.live {
+        for o in ["--camera-feed","--uart4","--usb-device-fwd","--wifi-fwd","--wifi-nat"] {
+            if arg(args,o).is_some() || args.iter().any(|a|a==o) {
+                return Err(format!("{o} cannot be used with lock-step: its host connection runs on the wall clock, and the run would not repeat (the world's senses come as the kernel's signals head_imu, tof and button with --dynamixel lockstep; --lockstep-live allows it, in a run that does not repeat)"));
+            }
+        }
+    }
     let persist=args.iter().any(|a|a=="--sd-persist");
     let disk=image.map(|p|SharedDisk::open(p,persist).map_err(|e|format!("{p}: {e}"))).transpose()?;
     let restored=std::cell::Cell::new(false);
     let make_machine=||->Result<rk3588::Machine,String>{
         let mut m=rk3588::Machine::with_cpus(ram,smp)?;
+        // lock-step: the RTC starts at the same time every run, not at the host's (a guest
+        // reboot starts it there again); set_board makes the RK817 that keeps it
+        if lockstep_on { m.soc.rtc_unix=Some(LOCKSTEP_RTC_UNIX); }
         m.set_board(board)?;
         m.multi=multi;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(addr)=bus.as_deref() {
             let port:Box<dyn rk3588::rk3566::Port>=match addr.strip_prefix("clocked:") {
+                _ if addr=="lockstep"=>Box::new(rk3588::rk3566::LockstepPort::new()),
                 Some(a)=>Box::new(rk3588::rk3566::ClockedPort::connect(a)?),
                 None=>Box::new(rk3588::rk3566::TcpPort::connect(addr)?),
             };
@@ -304,7 +379,9 @@ fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id)=identity.clone() { m.set_identity(id); }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(feeds)=camera_feed.clone() { m.set_world_feeds(feeds); }
+        // lock-step: the world's senses come as the kernel's signals, into feeds nothing else fills
+        // (with --lockstep-live, the camera feed's: its picture from the host, the senses still the kernel's)
+        if let Some(feeds)=if lockstep_bus && duck {Some(camera_feed.clone().unwrap_or_default())} else {camera_feed.clone()} { m.set_world_feeds(feeds); }
         m.soc.mmc.card.disk=disk.clone().map(|d|Box::new(d) as Box<dyn emu_core::disk::Disk>);
         let console=if duck || bus.is_some() {rk3588::boot::DEFAULT_CMDLINE_RK3566_BUS} else {rk3588::boot::DEFAULT_CMDLINE_RK3566};
         if restore && !restored.replace(true) {
@@ -327,7 +404,7 @@ fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
         if restore {return Err("--dump-dtb: a restored machine is not booted from a device tree".into());}
         std::fs::write(path,&make_machine()?.dtb).map_err(|e|format!("{path}: {e}"))?;
     }
-    let busname=|a:&str|if a.starts_with("clocked:") {a.to_string()} else {format!("tcp:{a}")};
+    let busname=|a:&str|if a=="lockstep" {"the lock-step kernel (port dynamixel)".to_string()} else if a.starts_with("clocked:") {a.to_string()} else {format!("tcp:{a}")};
     if duck {
         eprintln!("[microduck] experimental Microduck (Seeed RK3566 board, face board V1.0): {smp} Cortex-A55, GICv3, UART2 (console), UART3 = servo bus{}, the eMMC image on the SD host; {} MiB; emulated firmware, reduced DT",
             bus.as_deref().map_or(" (nothing attached)".to_string(),|a|format!(" <-> {}",busname(a))),ram>>20);
@@ -450,5 +527,33 @@ mod tests {
         assert_eq!(super::spi_loopbacks(Some("spi0.0,spi4.1")), Ok(vec![(0, 0), (2, 1)]));
         assert_eq!(super::spi_loopbacks(None), Ok(vec![]));
         for bad in ["spi2.0", "spi0.2", "spi0", "spi1.x"] { assert!(super::spi_loopbacks(Some(bad)).is_err(), "{bad}") }
+    }
+
+    /// The world's senses as lock-step signals reach the Microduck's face board: the head IMU,
+    /// the 8x8 depth zones (clamped to what a zone holds) and the button; a wrong count is refused,
+    /// and so is a sense the board has no feeds for.
+    #[test]
+    fn the_ducks_senses_come_as_signals() {
+        use crate::serial_board::SerialBoard;
+        let mut m = rk3588::Machine::with_cpus(128 << 20, 1).unwrap();
+        m.set_board(rk3588::BoardModel::Microduck).unwrap();
+        assert!(m.signal_in(0, "tof", &[0.0; 64]).is_err(), "no feeds yet");
+        let feeds = rk3588::camera_feed::Feeds::default();
+        m.set_world_feeds(feeds.clone());
+        let names: Vec<_> = m.lockstep_signals_in().iter().map(|s| s.name).collect();
+        assert!(["head_imu", "tof", "button"].iter().all(|n| names.contains(n)), "{names:?}");
+        m.signal_in(5, "head_imu", &[1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 0.0, 0.0, 9.81]).unwrap();
+        let head = feeds.head.lock().unwrap().clone().unwrap();
+        assert_eq!((head.quat, head.gyro, head.accel), ([1.0, 0.0, 0.0, 0.0], [0.1, 0.2, 0.3], [0.0, 0.0, 9.81]));
+        let mut zones = [500.0; 64];
+        zones[0] = -3.0;
+        zones[63] = 1e9;
+        m.signal_in(6, "tof", &zones).unwrap();
+        let depth = feeds.depth.lock().unwrap().unwrap();
+        assert_eq!((depth[0], depth[1], depth[63]), (0, 500, 65535));
+        m.signal_in(7, "button", &[1.0]).unwrap();
+        assert!(feeds.button.load(std::sync::atomic::Ordering::Relaxed));
+        let err = m.signal_in(8, "head_imu", &[1.0; 6]).unwrap_err();
+        assert!(err.contains("expected 10 values"), "{err}");
     }
 }
