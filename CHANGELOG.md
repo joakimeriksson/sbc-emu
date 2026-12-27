@@ -12,6 +12,11 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- Wi-Fi on the Raspberry Pi 5 (docs/raspberry-pi-5.md, `scripts/pi5-wifi.txt`): the CYW43455 on
+  `sdio2` (the Pi 4's chip model) with the SoC's GPIO bank that powers it (WL_ON) and the bank's
+  L2 interrupt controller. Raspberry Pi OS's `brcmfmac` downloads its firmware, `wlan0` has the
+  board's second MAC, and NetworkManager joins the `sbc-emu` (open) and `sbc-emu-wpa2` access
+  points with `--net local` or `nat`. Snapshot layout `pi5-machine-v5`; older ones do not load.
 - A cycle-approximate Cortex-A53 timing model for the Raspberry Pi 3 boards and the Zero 2 W
   (`--timing`, docs/a53-timing.md): in-order dual issue with the A53's latencies, branch
   prediction, the BCM2837's L1 and shared L2 caches, a stride prefetcher, TLBs that walk the
@@ -142,6 +147,11 @@ in an earlier repository whose history was rewritten; it is summarised here with
   "Evaluation").
 
 ### Fixed
+
+- The CYW43455 model (Raspberry Pi 3, 4 and 5) keeps the MAC address `brcmfmac` sets with
+  `cur_etheraddr` (a device tree's `local-mac-address`): it sent from, and derived the WPA2
+  keys with, its own address, so a WPA2 join failed on a board whose tree gives the Wi-Fi a
+  different one (the Pi 5's).
 
 - StarFive JH7110: HDMI audio under StarFive's 6.6 kernel. The I2S controller's COMP_PARAM_1
   named its 32-bit words with the wrong index (5, which Linux's DesignWare I2S driver maps to

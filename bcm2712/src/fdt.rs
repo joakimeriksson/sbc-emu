@@ -2,7 +2,7 @@
 //! one `--dtb` names), adjusted as the Pi 5's firmware adjusts it before Linux starts: the
 //! board's model string, `/memory` (the emulated RAM), `/chosen` (the firmware's base boot
 //! arguments followed by `cmdline.txt`, the initramfs), `/system` (revision code and serial
-//! number), the Ethernet port's MAC address. Every device this machine does not model is marked
+//! number), the Ethernet port's and the Wi-Fi's MAC addresses. Every device this machine does not model is marked
 //! `status = "disabled"` (`UNMODELLED`, and in the RP1 every block but `RP1_MODELLED`), so
 //! Linux does not probe hardware that is not there; each entry says which step of the board's
 //! plan brings it back. `pcie2` loses its reset controllers (`PCIE2`).
@@ -37,13 +37,9 @@ pub const UNMODELLED: &[(&str, &str)] = &[
     ("/cam0_reg", "camera regulators on RP1's GPIO: not planned"),
     ("/cam1_reg", "camera regulators on RP1's GPIO: not planned"),
     ("/soc@107c000000/nvmem", "OTP through the firmware (the MAC address is written into the tree instead): later"),
-    // the SoC's GPIO bank (power button, Wi-Fi and Bluetooth enables) and its interrupt parent
-    ("/soc@107c000000/gpio@7d508500", "the SoC's GPIO bank (WL_ON, BT_ON, the power button): step c"),
-    ("/soc@107c000000/interrupt-controller@7d508400", "the GPIO bank's interrupt controller: step c"),
-    ("/pwr_button", "power button on the SoC's GPIO: step c"),
-    // Wi-Fi and Bluetooth
-    ("/axi/mmc@1100000", "SDIO to the CYW43455 Wi-Fi: step c"),
-    ("/wl-on-reg", "Wi-Fi power: step c"),
+    // the SoC's GPIO bank is modelled (WL_ON powers the Wi-Fi), the button on it is not
+    ("/pwr_button", "power button on the SoC's GPIO (nothing presses it): step c"),
+    // the CYW43455's Wi-Fi is on (`sdio2`, `wl-on-reg`); its Bluetooth is not
     ("/soc@107c000000/serial@7d50c000", "UART to the Bluetooth controller: step c"),
     // the boot EEPROM's SPI: the stock config.txt turns it off too ([pi5] dtoverlay=nospi10)
     ("/soc@107c000000/spi@7d004000", "SPI to the boot EEPROM (config.txt's nospi10 overlay)"),
@@ -94,6 +90,12 @@ pub const RP1_MODELLED: &[&str] = &["clocks@18000", "gpio@d0000", "gpiomem@d0000
 /// `local-mac-address` (the stock tree has zeros); this one has Raspberry Pi Ltd's OUI,
 /// 2c:cf:67.
 pub const MAC: [u8; 6] = [0x2c, 0xcf, 0x67, 0x00, 0x00, 0x05];
+
+/// The CYW43455's Wi-Fi under `sdio2`, and its MAC address: the firmware writes the board's
+/// second address into `local-mac-address` (zeros in the stock tree), the Ethernet port's plus
+/// one, as brcmfmac then uses it in place of the chip's own.
+pub const WIFI: &str = "/axi/mmc@1100000/wifi@1";
+pub const WIFI_MAC: [u8; 6] = [0x2c, 0xcf, 0x67, 0x00, 0x00, 0x06];
 
 /// The node at `path` (`/a@1/b`: exact node names from the root).
 pub fn find_mut<'a>(root: &'a mut Node, path: &str) -> Option<&'a mut Node> {
@@ -171,6 +173,10 @@ pub fn prepare(stock: &[u8], b: &BootInfo) -> Result<(Vec<u8>, Vec<&'static str>
         Some(eth) => eth.set("local-mac-address", MAC.to_vec()),
         None => missing.push(RP1_ETH),
     }
+    match find_mut(&mut root, WIFI) {
+        Some(wifi) => wifi.set("local-mac-address", WIFI_MAC.to_vec()),
+        None => missing.push(WIFI),
+    }
     // the CMA pool's size: the stock tree gives it in one cell under a node of two size cells
     // (Linux: "invalid reg property size in 'linux,cma' - firmware out-of-date?"); the firmware
     // writes it in two
@@ -217,6 +223,7 @@ pub(crate) mod tests {
         f.begin("gpio@7d508500"); f.end();
         f.end();
         f.begin("axi");
+        f.begin("mmc@1100000"); f.str("status", "okay"); f.begin("wifi@1"); f.prop("local-mac-address", &[0; 6]); f.end(); f.end();
         f.begin("pcie@1000120000");
         f.cells("resets", &[0x23, 0x24, 0x2c]);
         f.strs("reset-names", &["rescal", "bridge"]);
@@ -255,9 +262,12 @@ pub(crate) mod tests {
         assert_eq!(find(&t, "/system").unwrap().prop("linux,revision").unwrap(), &[0, 0xc0, 0x41, 0x70][..]);
         // the console stays, what is not modelled goes off (with what hangs below it)
         assert!(enabled(find(&t, "/soc@107c000000/serial@7d001000").unwrap()));
-        for p in ["/soc@107c000000/serial@7d50c000", "/soc@107c000000/gpio@7d508500", "/axi/pcie@1000110000"] {
+        for p in ["/soc@107c000000/serial@7d50c000", "/axi/pcie@1000110000"] {
             assert!(!enabled(find(&t, p).unwrap()), "{p}");
         }
+        // the Wi-Fi: its host, the SoC's GPIO bank (WL_ON) on, the chip with the board's second MAC
+        for p in ["/axi/mmc@1100000", "/soc@107c000000/gpio@7d508500"] { assert!(enabled(find(&t, p).unwrap()), "{p}"); }
+        assert_eq!(find(&t, WIFI).unwrap().prop("local-mac-address").unwrap(), WIFI_MAC);
         assert!(missing.contains(&"/axi/v3d@2000000") && !missing.contains(&PCIE2) && !missing.contains(&RP1_ETH));
         // pcie2 and the RP1's modelled blocks stay on; pcie2 without its resets; the RP1's other
         // blocks go off; the MAC address is the board's

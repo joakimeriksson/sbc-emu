@@ -199,6 +199,9 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
         }
         // SBC_SD_TRACE=1: the SD host's commands and data on stderr
         m.soc.sd.trace = std::env::var("SBC_SD_TRACE").is_ok_and(|v| v == "1");
+        // SBC_WIFI_TRACE=1: the Wi-Fi's SDIO commands and the emulated firmware's ioctls and events
+        let wifi_trace = std::env::var("SBC_WIFI_TRACE").is_ok_and(|v| v == "1");
+        m.trace_wifi(wifi_trace, wifi_trace);
         let (k, d, i, c) = match (&kernel, disk.clone()) {
             (Some(k), _) => (k.clone(), dtb.clone().unwrap_or_default(), initrd.clone(), append.clone().unwrap_or_else(|| boot::DEFAULT_CMDLINE.to_string())),
             (None, Some(mut d)) => {
@@ -242,9 +245,11 @@ fn execute(args: &[String], head: bool) -> Result<(), String> {
             eprintln!(
                 "[{tag}] {} (BCM2712, revision {:x}): {smp} Cortex-A76 core(s) ({}, {}), {} MiB RAM, GIC-400, generic timer at 54 MHz, \
                  debug UART (PL011, ttyAMA10), mailbox, SD card on the SDHCI{}, RNG200, thermal sensor, watchdog; \
-                 PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Wi-Fi, Bluetooth or display yet",
+                 Wi-Fi (CYW43455 on SDIO: {}); PCIe to the RP1: Ethernet ({}), USB ({usb}), GPIO; no RP1 I2C/SPI/UARTs, Bluetooth or display yet",
                 bcm2712::MODEL, m.revision, crate::cpu_backend(jit), if multi { "a host thread each" } else { "one host thread" }, ram >> 20,
-                if disk.is_some() { "" } else { " (no card)" }, match net { "none" => "no network".to_string(), "lockstep" => "eth0 of the lock-step kernel".to_string(), _ => format!("--net {net}") },
+                if disk.is_some() { "" } else { " (no card)" },
+                if matches!(net, "nat" | "local") { "access points `sbc-emu`, open, and `sbc-emu-wpa2`, on their own local network" } else { "access points, no network behind them" },
+                match net { "none" => "no network".to_string(), "lockstep" => "eth0 of the lock-step kernel".to_string(), _ => format!("--net {net}") },
             );
             if head {
                 eprintln!("[{tag}] the Asimov 1 head: the HAT's button (GPIO4, `button press|release`), LED (GPIO17) and buzzer (GPIO27) on the RP1's GPIO; \
