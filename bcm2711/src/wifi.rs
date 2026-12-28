@@ -490,6 +490,10 @@ impl Cyw43455 {
             // keep host-side glomming and flow-control TLVs off (they change the framing)
             "bus:rxglom" | "tlv" => return Err(BCME_UNSUPPORTED),
             "event_msgs" => self.event_mask = val.to_vec(),
+            // the address the driver gives the interface (brcmf_c_preinit_dcmds, when the device
+            // tree has a valid `local-mac-address`): the firmware sends from it and the WPA2
+            // keys are derived with it, so the handshake's MICs agree with the station's
+            "cur_etheraddr" => { if let Some(m) = val.get(..6) { self.mac.copy_from_slice(m); } }
             "join" => {
                 // brcmf_ext_join_params_le: starts with brcmf_ssid_le { u32 len; u8 ssid[32] }
                 let n = val.get(0..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).unwrap_or(0).min(32);
@@ -782,5 +786,21 @@ impl SdioCard for Cyw43455 {
         self.rx_cur = None;
         self.tx_buf.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cur_etheraddr` set by the driver (the device tree's `local-mac-address`) is the chip's
+    /// address from then on: read back, and the source of the frames it sends.
+    #[test]
+    fn the_driver_sets_the_mac_address() {
+        let mut c = Cyw43455::new();
+        let mac = [0x2c, 0xcf, 0x67, 0x00, 0x00, 0x06];
+        c.set_var(&[&b"cur_etheraddr\0"[..], &mac[..]].concat()).unwrap();
+        assert_eq!(c.get_var(b"cur_etheraddr\0", 6).unwrap(), mac);
+        assert_eq!(c.mac, mac);
     }
 }

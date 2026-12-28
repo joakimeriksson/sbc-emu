@@ -1,0 +1,44 @@
+# Raspberry Pi 5 Wi-Fi (step c of the Pi 5 plan): the CYW43455 on sdio2 (SDIO, brcmfmac with the
+# image's own firmware), powered through WL_ON on the SoC's GPIO bank (the wl-on-reg regulator),
+# its address the board's second MAC. Raspberry Pi OS Lite on the debug UART: NetworkManager
+# joins the virtual access point `sbc-emu` (open) and then `sbc-emu-wpa2` (WPA2-PSK, passphrase
+# raspberry-pi), DHCP and ping over Wi-Fi with the Ethernet disconnected. The access points'
+# network is its own (gateway, DHCP, DNS; no NAT), so it needs --net local or nat.
+#   scripts/pi5-fixture.sh
+#   sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --net local --script scripts/pi5-wifi.txt --timeout 1200
+wait-serial Machine model: Raspberry Pi 5 Model B Rev 1.0
+wait-serial raspberrypi login:
+serial pi\r
+wait-serial Password:
+serial raspberry\r
+wait-serial pi@raspberrypi
+# the hosts and what bound to them: the card on sdio1 (mmc0), the Wi-Fi chip on sdio2 (mmc1)
+# (grep without colours, whose escape codes would split the lines waited for)
+serial unalias grep; echo $(cat /sys/bus/mmc/devices/mmc0:*/type /sys/bus/mmc/devices/mmc1:*/type /sys/bus/mmc/devices/mmc1:*/mmc1:*:1/device) HOSTS\r
+wait-serial SD SDIO 0xa9bf HOSTS
+# brcmfmac's download of the image's firmware, and WL_ON as the regulator left it (sudo runs
+# commands on a pty of its own and swallows what is typed meanwhile: each step waits for the
+# previous one's output)
+serial echo raspberry | sudo -S true; sudo dmesg | grep -oE 'brcmfmac: brcmf_fw_alloc_request: using .*'\r
+wait-serial using brcm/brcmfmac43455-sdio for chip BCM4345/6
+serial sudo grep -E 'WL_ON' /sys/kernel/debug/gpio | grep -oE '(in|out) +(hi|lo)' | tr -s ' ' | sed 's/^/WL_ON_/'; echo GPIO$((1))\r
+wait-serial WL_ON_out hi
+wait-serial GPIO1
+# Wi-Fi: rfkill-blocked until the country is set (raspi-config), as on a real board
+serial sudo rfkill unblock wifi; sudo nmcli radio wifi on; sleep 6; sudo nmcli dev disconnect eth0 > /dev/null; sleep 2; nmcli -t dev | grep -E 'wlan0|eth0'\r
+wait-serial wlan0:wifi:disconnected
+serial sudo nmcli dev wifi rescan; sleep 4; nmcli -f SSID,CHAN,SECURITY dev wifi list | grep sbc-emu | sort\r
+wait-serial sbc-emu-wpa2
+serial sudo nmcli dev wifi connect sbc-emu ifname wlan0 && sleep 4 && ip -4 -o addr show wlan0 | awk '{ print $2, $4 }'\r
+wait-serial successfully activated
+wait-serial wlan0 10.0.2.15/24
+serial ping -c 3 -W 2 -I wlan0 10.0.2.2 | tail -2 | head -1\r
+wait-serial 3 received, 0% packet loss
+serial echo $(cat /sys/class/net/wlan0/address) $(iw dev wlan0 info | grep -o 'ssid .*') WIFI_OK$((6 * 7))\r
+wait-serial 2c:cf:67:00:00:06 ssid sbc-emu WIFI_OK42
+# WPA2-PSK: the four-way handshake with the emulated firmware's authenticator
+serial sudo nmcli dev wifi connect sbc-emu-wpa2 password raspberry-pi ifname wlan0 && sleep 4 && ping -c 2 -W 2 -I wlan0 10.0.2.2 | tail -2 | head -1\r
+wait-serial 2 received, 0% packet loss
+serial echo $(iw dev wlan0 info | grep -o 'ssid .*') WPA2_OK$((6 * 7))\r
+wait-serial ssid sbc-emu-wpa2 WPA2_OK42
+quit

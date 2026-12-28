@@ -16,10 +16,12 @@
 //! MSI-X messages go to MIP0 (0x10_0013_0000), which raises GIC SPIs 160..223. The RP1's
 //! Ethernet is connected to sbc-net's virtual network (`connect_network`), its USB hosts carry
 //! the emulated keyboard and tablet, its GPIO lines can be driven from outside (`set_gpio`).
+//! `sdio2` carries the CYW43455's Wi-Fi (the Pi 4's model, `bcm2711::wifi`), powered by the
+//! main GPIO bank's WL_ON line; its access point's network is an isolated sbc-net network.
 //! Only what `crate::fdt` leaves enabled in the stock tree is modelled; the rest of the
 //! peripheral window reads as zero and is logged once.
 use crate::pcie::{self, mip::Mip, Pcie};
-use crate::periph::{BrcmstbGpio, Regs, Thermal};
+use crate::periph::{BrcmstbGpio, L2Intc, Regs, Thermal};
 use arm_a64::{Cpu, CpuProfile};
 use bcm2711::gic::Gic;
 use bcm2711::mailbox::Mailbox;
@@ -47,6 +49,13 @@ pub const PINCTRL: u64 = SOC + 0x7d50_4100;
 pub const PINCTRL_AON: u64 = SOC + 0x7d51_0700;
 /// `gio_aon`, the always-on GPIO bank: SD card detect, SD power and I/O voltage, the status LED
 pub const GIO_AON: u64 = SOC + 0x7d51_7c00;
+/// `gio`, the main GPIO bank (32 and 4 lines): WL_ON, BT_ON, the power button
+pub const GIO: u64 = SOC + 0x7d50_8500;
+/// `main_irq`, the L2 interrupt controller `gio` interrupts through (its input 0)
+pub const MAIN_IRQ: u64 = SOC + 0x7d50_8400;
+/// `sdio2`, the SD host wired to the CYW43455's SDIO (Wi-Fi): the same block as `sdio1`
+pub const SDIO2: u64 = SOC + 0x110_0000;
+pub const SDIO2_CFG: u64 = SOC + 0x110_0400;
 /// the AVS monitor (its temperature register for `brcm,bcm2711-thermal`)
 pub const AVS: u64 = SOC + 0x7d54_2000;
 pub const GICD: u64 = SOC + 0x7fff_9000;
@@ -63,6 +72,8 @@ const SPI_MBOX: usize = 32 + 0x21;
 const SPI_SYSTIMER: usize = 32 + 0x40;
 const SPI_UART10: usize = 32 + 0x79;
 const SPI_SDIO1: usize = 32 + 0x111;
+const SPI_SDIO2: usize = 32 + 0x112;
+const SPI_MAIN_IRQ: usize = 32 + 0xf4;
 /// the interrupt IDs of the BCM2712's GIC-400: the tree's highest SPI is 0x114 (ID 308), so
 /// 320 (the next multiple of 32; the chip's own GICD_TYPER value is not documented)
 pub const GIC_LINES: usize = 320;
@@ -70,6 +81,9 @@ pub const GIC_LINES: usize = 320;
 pub const AON_SD_IOVDD_SEL: usize = 3;
 pub const AON_SD_PWR_ON: usize = 4;
 pub const AON_SD_CDET_N: usize = 5;
+/// lines of the main GPIO bank (`gpio-line-names` of `gio`): the CYW43455's power enables
+pub const GIO_WL_ON: usize = 28;
+pub const GIO_BT_ON: usize = 29;
 
 pub struct Soc {
     pub ram: Vec<u8>,
@@ -85,6 +99,21 @@ pub struct Soc {
     pub sd_cfg: Regs,
     pub sd_cqe: Regs,
     pub gio_aon: BrcmstbGpio,
+    /// `sdio2` with the CYW43455 on it (`bcm2711::wifi::Cyw43455`), its `cfg` and command-queue
+    /// registers
+    pub wifi: Sdhci,
+    pub wifi_cfg: Regs,
+    pub wifi_cqe: Regs,
+    /// the main GPIO bank and its L2 interrupt controller
+    pub gio: BrcmstbGpio,
+    pub main_irq: L2Intc,
+    /// WL_ON as last seen: the chip is powered while it is high
+    pub wl_on: bool,
+    /// the chip's host-interface trace (`--trace-wifi`), kept over a power cycle
+    pub wifi_trace: bool,
+    /// the Wi-Fi access point's network (`Machine::connect_network`): isolated, as on the Pi 4
+    /// (DHCP, DNS, the gateway; no NAT)
+    pub wifi_net: Option<sbc_net::net::VirtualNet>,
     pub pinctrl: Regs,
     pub pinctrl_aon: Regs,
     pub rng: Rng200,
@@ -121,6 +150,11 @@ impl Soc {
             0x10_00ff_f100..=0x10_00ff_f25f => self.sd_cqe.read(a - SDIO1 - 0x100),
             SDIO1_CFG..=0x10_00ff_f5ff => self.sd_cfg.read(a - SDIO1_CFG),
             GIO_AON..=0x10_7d51_7c3f => self.gio_aon.read(a - GIO_AON),
+            SDIO2..=0x10_0110_00ff => self.wifi.read(a - SDIO2),
+            0x10_0110_0100..=0x10_0110_025f => self.wifi_cqe.read(a - SDIO2 - 0x100),
+            SDIO2_CFG..=0x10_0110_05ff => self.wifi_cfg.read(a - SDIO2_CFG),
+            GIO..=0x10_7d50_853f => self.gio.read(a - GIO),
+            MAIN_IRQ..=0x10_7d50_840f => self.main_irq.read(a - MAIN_IRQ),
             PINCTRL..=0x10_7d50_412f => self.pinctrl.read(a - PINCTRL),
             PINCTRL_AON..=0x10_7d51_071f => self.pinctrl_aon.read(a - PINCTRL_AON),
             RNG..=0x10_7d20_8027 => self.rng.read(a - RNG),
@@ -146,6 +180,9 @@ impl Soc {
         if (SDIO1..=0x10_00ff_f0ff).contains(&a) { self.sd.write(a - SDIO1, v, size, &mut self.ram); return Ok(()); }
         if (0x10_00ff_f100..=0x10_00ff_f25f).contains(&a) { self.sd_cqe.write(a - SDIO1 - 0x100, v, size); return Ok(()); }
         if (SDIO1_CFG..=0x10_00ff_f5ff).contains(&a) { self.sd_cfg.write(a - SDIO1_CFG, v, size); return Ok(()); }
+        if (SDIO2..=0x10_0110_00ff).contains(&a) { self.wifi.write(a - SDIO2, v, size, &mut self.ram); return Ok(()); }
+        if (0x10_0110_0100..=0x10_0110_025f).contains(&a) { self.wifi_cqe.write(a - SDIO2 - 0x100, v, size); return Ok(()); }
+        if (SDIO2_CFG..=0x10_0110_05ff).contains(&a) { self.wifi_cfg.write(a - SDIO2_CFG, v, size); return Ok(()); }
         if (PCIE2..PCIE2_END).contains(&a) { self.pcie.write(a - PCIE2, v, size); return Ok(()); }
         if let Some(p) = Pcie::window(a) { self.pcie.mem_write(p, v, size, &mut self.ram); return Ok(()); }
         if (GICD..=0x10_7fff_9fff).contains(&a) && size < 4 {
@@ -161,6 +198,8 @@ impl Soc {
             UART10..=0x10_7d00_11ff => self.uart.write(a - UART10, v),
             MBOX..=0x10_7c01_38bf => self.mbox.write(a - MBOX, v, &mut self.ram),
             GIO_AON..=0x10_7d51_7c3f => self.gio_aon.write(a - GIO_AON, v),
+            GIO..=0x10_7d50_853f => self.gio.write(a - GIO, v),
+            MAIN_IRQ..=0x10_7d50_840f => self.main_irq.write(a - MAIN_IRQ, v),
             PINCTRL..=0x10_7d50_412f => self.pinctrl.write(a - PINCTRL, v, 4),
             PINCTRL_AON..=0x10_7d51_071f => self.pinctrl_aon.write(a - PINCTRL_AON, v, 4),
             RNG..=0x10_7d20_8027 => self.rng.write(a - RNG, v),
@@ -182,6 +221,13 @@ impl Soc {
         self.gic.set_level(SPI_UART10, u);
         let sd = self.sd.irq();
         self.gic.set_level(SPI_SDIO1, sd);
+        self.wifi_power();
+        let w = self.wifi.irq();
+        self.gic.set_level(SPI_SDIO2, w);
+        let g = self.gio.irq();
+        self.main_irq.set_input(0, g);
+        let l2 = self.main_irq.irq();
+        self.gic.set_level(SPI_MAIN_IRQ, l2);
         let mb = self.mbox.irq();
         self.gic.set_level(SPI_MBOX, mb);
         self.pm.now = now;
@@ -192,6 +238,22 @@ impl Soc {
         // so a toggled buzzer's edges are all seen, with one thread or a thread per core
         if let Some(h) = self.hat.as_mut() { h.observe(now, &self.pcie.rp1.gpio); }
         self.dirty = false;
+    }
+
+    /// WL_ON (`gio` 28, the `wl-on-reg` regulator the SD host's driver switches as the card's
+    /// vmmc): taken low, the chip loses power; raised again, it is a fresh chip, as after
+    /// power-on (the driver downloads its firmware again). Reset on both edges, so nothing
+    /// written to the unpowered chip survives.
+    fn wifi_power(&mut self) {
+        let on = self.gio.level(GIO_WL_ON);
+        if self.wl_on != on {
+            if let Some(c) = self.wifi.sdio.as_mut() {
+                let mut fresh = bcm2711::wifi::Cyw43455::new();
+                fresh.trace = self.wifi_trace;
+                *c = Box::new(fresh);
+            }
+        }
+        self.wl_on = on;
     }
 
     /// The RP1's interrupts: its MSI-X messages due now, written where the device tree's
@@ -244,6 +306,19 @@ impl Soc {
             },
         }
         for u in rp1.usb.iter_mut() { u.tick(now, &mut self.ram); }
+        // Wi-Fi: the associated interface's frames go to the access point's network
+        if let (Some(card), Some(wnet)) = (self.wifi.sdio.as_mut(), self.wifi_net.as_mut()) {
+            let now_us = now / 1000;
+            let mut replies = Vec::new();
+            for f in card.take_tx() { replies.extend(wnet.handle(&f, now_us)); }
+            replies.extend(wnet.poll(now_us));
+            if !replies.is_empty() { self.dirty = true; }
+            for r in replies { card.deliver(&r); }
+        } else if let Some(card) = self.wifi.sdio.as_mut() {
+            // no network behind the access points (--net none or lockstep): what the chip
+            // sends goes nowhere, as the Ethernet port's frames
+            card.take_tx();
+        }
     }
 
     /// The next device deadline (the watchdog, the system timer's compares, the network's poll
@@ -381,9 +456,17 @@ impl Machine {
         let mut gio_aon = BrcmstbGpio::new(2);
         // no card until one is attached (`attach_sd`): the card-detect switch is open (high)
         gio_aon.set_input(AON_SD_CDET_N, true);
+        // the main bank: 32 and 4 lines; WL_ON and BT_ON are pulled low (the chip off) until
+        // their drivers drive them
+        let mut gio = BrcmstbGpio::new(2);
+        gio.set_input(GIO_WL_ON, false);
+        gio.set_input(GIO_BT_ON, false);
+        let mut wifi = Sdhci::new(None);
+        wifi.sdio = Some(Box::new(bcm2711::wifi::Cyw43455::new()));
         let soc = Soc {
             ram: vec![0; ram], cur: 0, gic: Gic::with_lines(ncpu, GIC_LINES), uart: Pl011::new(), mbox,
             sd: Sdhci::new(None), sd_cfg: Regs::new(0x200), sd_cqe: Regs::new(0x160), gio_aon,
+            wifi, wifi_cfg: Regs::new(0x200), wifi_cqe: Regs::new(0x160), gio, main_irq: L2Intc::default(), wl_on: false, wifi_trace: false, wifi_net: None,
             pinctrl: Regs::new(0x30), pinctrl_aon: Regs::new(0x20), rng: Rng200::new(), pm: Pm::new(), systimer: SysTimer::new(),
             thermal: Thermal { temp_mc: 45_000 }, pcie: Pcie::new(), mip: Mip::default(), net: None, wire: None, next_net_poll: 0, unknown: Vec::new(), dirty: true, hat: None,
         };
@@ -393,6 +476,13 @@ impl Machine {
         for k in 0..ncpu { let c = m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0] = CoreState::Run;
         m
+    }
+
+    /// The SD hosts' and the Wi-Fi chip's traces (`--trace-sdio`, `--trace-wifi`).
+    pub fn trace_wifi(&mut self, sdio: bool, wifi: bool) {
+        self.soc.wifi.trace = sdio;
+        self.soc.wifi_trace = wifi;
+        if let Some(c) = self.soc.wifi.sdio.as_mut() { c.set_trace(wifi); }
     }
 
     /// Put an SD card into the slot: the SD host has it and the card-detect line (`gio_aon` 5,
@@ -456,6 +546,8 @@ impl Machine {
         let _ = nat;
         self.soc.net = Some(net);
         self.soc.pcie.rp1.gem.trace = log;
+        // the Wi-Fi access point's network (isolated: DHCP, DNS and local services)
+        self.soc.wifi_net = Some(sbc_net::net::VirtualNet::new(log));
     }
 
     /// Wire the Ethernet port to something outside the machine (a lock-step kernel's link): the
@@ -969,8 +1061,9 @@ const SNAP_MAGIC: &[u8; 8] = b"SBCPI5S1";
 /// The layout inside (raise it when what is saved changes). v2: `pcie2`, the RP1, MIP0 and the
 /// network. v3: each USB host's second USB 2.0 root port (and a USB stick on it, `--usb-drive`,
 /// with its copy-on-write overlay). v4: the Asimov 1 head's HAT and its USB sound card (when
-/// the machine has them), and what each core last read from the counter, and its floor.
-const SNAP_TAG: &str = "pi5-machine-v4";
+/// the machine has them), and what each core last read from the counter, and its floor. v5:
+/// `sdio2` with the CYW43455, the main GPIO bank and its L2 controller, the Wi-Fi network.
+const SNAP_TAG: &str = "pi5-machine-v5";
 
 impl Machine {
     /// Serialize the whole machine (deflate-compressed; RAM keeps only non-zero pages).
@@ -995,6 +1088,12 @@ impl Machine {
         self.soc.sd_cfg.save_state(&mut w);
         self.soc.sd_cqe.save_state(&mut w);
         self.soc.gio_aon.save_state(&mut w);
+        self.soc.wifi.save_state(&mut w);
+        self.soc.wifi_cfg.save_state(&mut w);
+        self.soc.wifi_cqe.save_state(&mut w);
+        self.soc.gio.save_state(&mut w);
+        self.soc.main_irq.save_state(&mut w);
+        emu_core::snap::save_fitted(&mut w, &self.soc.wifi_net);
         self.soc.pinctrl.save_state(&mut w);
         self.soc.pinctrl_aon.save_state(&mut w);
         self.soc.rng.save_state(&mut w);
@@ -1053,6 +1152,13 @@ impl Machine {
         self.soc.sd_cfg.load_state(&mut r).map_err(e)?;
         self.soc.sd_cqe.load_state(&mut r).map_err(e)?;
         self.soc.gio_aon.load_state(&mut r).map_err(e)?;
+        self.soc.wifi.load_state(&mut r).map_err(e)?;
+        self.soc.wifi_cfg.load_state(&mut r).map_err(e)?;
+        self.soc.wifi_cqe.load_state(&mut r).map_err(e)?;
+        self.soc.gio.load_state(&mut r).map_err(e)?;
+        self.soc.main_irq.load_state(&mut r).map_err(e)?;
+        self.soc.wl_on = self.soc.gio.level(GIO_WL_ON);
+        emu_core::snap::load_fitted(&mut r, &mut self.soc.wifi_net, "a network (--net local or nat)").map_err(e)?;
         self.soc.pinctrl.load_state(&mut r).map_err(e)?;
         self.soc.pinctrl_aon.load_state(&mut r).map_err(e)?;
         self.soc.rng.load_state(&mut r).map_err(e)?;
@@ -1110,6 +1216,56 @@ mod tests {
             Stop::Idle(until) => assert!(until <= 3_000_000, "idle until {until}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The Wi-Fi on `sdio2`: the CYW43455 answers CMD5 with two I/O functions; its function 1
+    /// registers keep what is written while WL_ON (`gio` 28) is high, and a power cycle through
+    /// WL_ON brings the chip back as after power-on.
+    #[test]
+    fn the_wifi_chip_on_sdio2_and_its_power() {
+        let mut m = Machine::new(64 << 20, 1);
+        let cmd = |m: &mut Machine, idx: u32, arg: u32| -> u32 {
+            m.soc.write32(SDIO2 + 0x08, arg).unwrap();
+            m.soc.write32(SDIO2 + 0x0c, idx << 24 | 2 << 16).unwrap();
+            m.soc.read32(SDIO2 + 0x10).unwrap()
+        };
+        // the regulator's driver: WL_ON an output, high
+        let wl = 1 << GIO_WL_ON;
+        m.soc.write32(GIO + 0x08, !wl).unwrap();
+        m.soc.write32(GIO + 0x04, wl).unwrap();
+        m.soc.device_lines(0);
+        assert!(m.soc.wl_on);
+        assert_eq!(cmd(&mut m, 5, 0) >> 28 & 7, 2, "two I/O functions");
+        let window_mid = |m: &mut Machine| cmd(m, 52, 1 << 28 | 0x1000b << 9) as u8;
+        let fresh = window_mid(&mut m);
+        cmd(&mut m, 52, 1 << 31 | 1 << 28 | 0x1000b << 9 | 0x12);
+        assert_eq!(window_mid(&mut m), 0x12);
+        // WL_ON low and high again: the chip lost what was written, also what was written
+        // while it had no power
+        m.soc.write32(GIO + 0x04, 0).unwrap();
+        m.soc.device_lines(1_000);
+        assert!(!m.soc.wl_on);
+        cmd(&mut m, 52, 1 << 31 | 1 << 28 | 0x1000b << 9 | 0x34);
+        m.soc.write32(GIO + 0x04, wl).unwrap();
+        m.soc.device_lines(2_000);
+        assert_eq!(window_mid(&mut m), fresh);
+        // the main bank has no interrupt pending: the L2 controller's input 0 is low
+        m.soc.write32(MAIN_IRQ + 0xc, 1).unwrap();
+        m.soc.device_lines(3_000);
+        assert_eq!(m.soc.read32(MAIN_IRQ).unwrap(), 0);
+        assert!(!m.soc.main_irq.irq());
+    }
+
+    /// Without a network behind the access points, the frames the chip sends are dropped, not
+    /// kept for the whole run.
+    #[test]
+    fn wifi_frames_without_a_network_are_dropped() {
+        let mut m = Machine::new(64 << 20, 1);
+        let mut card = bcm2711::wifi::Cyw43455::new();
+        card.tx_out.push(vec![0; 60]);
+        m.soc.wifi.sdio = Some(Box::new(card));
+        m.soc.service(1_000);
+        assert!(m.soc.wifi.sdio.as_mut().unwrap().take_tx().is_empty());
     }
 
     /// `--net lockstep`: what the guest sends waits with its time; a frame from the wire goes

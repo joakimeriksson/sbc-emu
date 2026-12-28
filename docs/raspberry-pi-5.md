@@ -4,9 +4,9 @@ An instruction-level BCM2712 that boots **Raspberry Pi OS Lite (trixie, arm64)**
 with the image's own Pi 5 kernel (`kernel_2712.img`, 16 KiB pages) and its own device tree
 (`bcm2712-rpi-5-b.dtb`), to a login and a root shell on the board's debug UART, on four
 Cortex-A76 cores. It is the head computer of the Asimov 1 robot (`asimov-twin`'s plan, phase 8),
-so the steps go headless: **step a** is the board to a shell, **step b** (this far) the PCIe root
-complex and the RP1 I/O chip behind it with its Ethernet, USB and GPIO. The RP1's I2C, SPI and
-PWM, and Wi-Fi, come next. The head computer itself, with the robot's HAT (button, LED, buzzer)
+so the steps go headless: **step a** is the board to a shell, **step b** the PCIe root complex
+and the RP1 I/O chip behind it with its Ethernet, USB and GPIO, **step c** (this far) the
+CYW43455's Wi-Fi. The RP1's I2C, SPI and PWM, and Bluetooth, come next. The head computer itself, with the robot's HAT (button, LED, buzzer)
 and its PCM2900C USB audio codec, is `--board asimov-head` ([asimov-head.md](asimov-head.md)).
 **Experimental.**
 
@@ -15,6 +15,7 @@ scripts/pi5-fixture.sh        # Raspberry Pi OS Lite, cloned with a pi user (mac
 sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img                 # Ethernet behind NAT
 sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --net local     # gateway, DHCP, DNS only
 sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --hostfwd tcp::2222-:22   # ssh -p 2222 pi@localhost
+sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --net local --script scripts/pi5-wifi.txt --timeout 1200   # Wi-Fi
 ```
 
 ## What runs today
@@ -34,6 +35,7 @@ sbc-emu run --board pi5 --sd cache/os/pi5-lite-work.img --hostfwd tcp::2222-:22 
 | Ethernet | the RP1's Cadence GEM (`macb`) with its BCM54213PE PHY: `eth0` with the MAC address in the tree, a 1 Gb/s link, on sbc-net's virtual network: `--net nat` (default: the host's network through NAT, `--hostfwd` for ports into the guest), `local` (gateway, DHCP, DNS) or `none`; or `--net lockstep`: the port is a lock-step kernel's `eth0`, the frames the guest sends go out as `frame` events stamped when the MAC took them, frames in reach the MAC at their time ([lockstep.md](lockstep.md) "Ethernet") | Raspberry Pi OS's NetworkManager takes a DHCP lease by itself and the gateway answers pings (`scripts/pi5-rp1-sd.txt`); under BusyBox `udhcpc`, `ping`, a TCP connection to the gateway (`scripts/pi5-rp1.txt`) |
 | USB | the RP1's two DWC3 hosts (`dwc3`, `xhci-hcd`), each serving one of the board's pairs of USB-A sockets: two USB 2.0 root ports (the black socket, and the high-speed lines of the blue one) and one USB 3.0 port (the blue socket's SuperSpeed lines), as Linux lists them on the board (`xhci-hcd/2p, 480M` and `/1p, 5000M`); the emulated keyboard on the first host, the tablet on the second | `lsusb`: four root hubs, `1209:0001` and `1209:0002`; the hubs' `maxchild` 2, 1, 2, 1 (`scripts/pi5-rp1.txt`) |
 | USB stick | `--usb-drive IMAGE`: `emu_core::usb::Storage`, the other boards' stick (bulk-only transport, a SCSI disk of 512-byte blocks; `usb-storage`, built into the stock kernel, makes it `/dev/sda`), on the first host's second USB 2.0 port next to the keyboard (or the head's camera). Copy-on-write: the guest's writes stay in memory (each boot starts from the image) and are in snapshots; the image file is only read | `scripts/pi5-usb-drive.sh` (below); a Raspberry Pi OS image booted from it ("An OS image on a USB stick") |
+| Wi-Fi | the CYW43455 on `sdio2` (the second SDHCI, `sdhci-brcmstb`; the Pi 4's chip model, `bcm2711::wifi`: SDIO functions 0–2, the backplane, the real `brcmfmac43455-sdio.bin` downloaded from the image, then an emulated FullMAC host interface) powered by WL_ON on the SoC's GPIO bank (`wl-on-reg`, the SD host's vmmc: switched off or on again, the chip is reset); `wlan0` with the board's second MAC (`2c:cf:67:00:00:06`, the Ethernet port's plus one, written into the tree as the firmware does). Two access points on channel 6, `sbc-emu` (open) and `sbc-emu-wpa2` (WPA2-PSK, passphrase `raspberry-pi`), with their own sbc-net network (gateway, DHCP, DNS; no NAT) when the run has `--net local` or `nat`; no radio model. That network has the Ethernet network's addresses (the same subnet, gateway and lease), so with `eth0` and `wlan0` both up the guest has two interfaces in one subnet, as on the Pi 4: the script disconnects `eth0` first. Without a network (`--net none`, `lockstep`) the access points are still there and what the chip sends is dropped | `scripts/pi5-wifi.txt`: rfkill-blocked on the first boot until unblocked (as on the board, until the country is set), then NetworkManager's scan lists both, `nmcli dev wifi connect` joins each, DHCP on `wlan0` and pings to the gateway over both; the whole script from power-on in 60 s of host time (51 s of guest time) on one thread |
 | GPIO | the RP1's 54 lines (`pinctrl-rp1`, `gpiochip0`) with the stock line names; inputs driven from a script (`gpio GPIO17 1\|0\|float`), edge and level interrupts per bank; the power LED (`led-pwr`, RP1 GPIO 44) | `gpioinfo` (54 lines), `gpioget` following the script's `gpio` command; under BusyBox the sysfs GPIO and a rising edge counted in `/proc/interrupts` |
 
 ## An OS image on a USB stick
@@ -124,6 +126,9 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | Debug UART (`uart10`) | `0x10_7d00_1000`, SPI 0x79 | PL011 (`peripherals::pl011`) | `amba-pl011` (ttyAMA10) |
 | SD host (`sdio1`) | `0x10_00ff_f000`, SPI 0x111 | the Pi 4's SDHCI model; `cfg` registers at +0x400 and the CQE's at +0x200 as plain registers | `sdhci-brcmstb` |
 | Always-on GPIO (`gio_aon`) | `0x10_7d51_7c00` | Broadcom STB GPIO, two banks (`bcm2712/src/periph.rs`) | `gpio-brcmstb` |
+| SoC GPIO (`gio`) | `0x10_7d50_8500` | the same model, banks of 32 and 4 lines: WL_ON (28) powers the Wi-Fi chip; its interrupt output goes to `main_irq` (nothing drives an input edge yet) | `gpio-brcmstb` |
+| `main_irq` | `0x10_7d50_8400`, SPI 0xf4 | level L2 interrupt controller: CPU_STATUS, CPU_MASK_STATUS, MASK_SET, MASK_CLEAR; input 0 is `gio` (`periph::L2Intc`) | `irq-brcmstb-l2` (`brcm,bcm7271-l2-intc`) |
+| Wi-Fi host (`sdio2`) | `0x10_0110_0000`, SPI 0x112 | the same SDHCI model as `sdio1` (PIO for SDIO), its `cfg` and CQE registers; the CYW43455 (`bcm2711::wifi::Cyw43455`) on it | `sdhci-brcmstb`, `brcmfmac` |
 | Pin controllers | `0x10_7d50_4100`, `0x10_7d51_0700` | register blocks | `pinctrl-bcm2712` |
 | Mailbox | `0x10_7c01_3880`, SPI 0x21 | `bcm2711::mailbox`: revision, serial, clocks (ARM at 2.4 GHz, core), power, temperature | `raspberrypi-firmware`, `clk-raspberrypi`, `raspberrypi-power` |
 | System timer | `0x10_7c00_3000`, SPIs 0x40–0x43 | `bcm2711::periph::SysTimer` | `bcm2835_timer` |
@@ -145,13 +150,14 @@ above 64 GiB (the tree's `soc@107c000000` maps its addresses 0..2 GiB to `0x10_0
 | Ethernet: PTP timestamps (the extended descriptor words read 0), pause frames, more than one queue; the PHY's reset line (GPIO32) is driven but resets nothing | not planned |
 | USB: nothing on the USB 3.0 root ports (the stick is a USB 2.0 device); the keyboard, the tablet and the stick only (`asimov-head`: the PCM2900C codec in place of the tablet, a UVC webcam with `--camera` in place of the keyboard). The bootloader's USB boot (an image on the stick without `--kernel`) is not emulated | later |
 | The other two PCIe root complexes (`pcie@1000100000`, and `pcie@1000110000`, the FPC connector for an M.2 HAT) | later |
-| The SoC's GPIO bank (power button, Wi-Fi and Bluetooth enables); the OTP (the MAC address is written into the tree instead) | c |
-| Wi-Fi (CYW43455 on `sdio2`) and Bluetooth (on `uarta`) | c |
+| The power button on the SoC's GPIO bank (`pwr_button`: nothing presses it; the bank itself is modelled); the OTP (the MAC addresses are written into the tree instead) | c |
+| Bluetooth (the CYW43455's, on `uarta`; BT_ON on the SoC's GPIO bank) | c, next |
+| Wi-Fi: a radio (signal, other networks, roaming), the 5 GHz band, access point mode, the host-wake interrupt line (in-band SDIO interrupts only, as the stock tree has) | not planned |
 | The firmware's real-time clock | later |
 | HDMI, the display pipeline, V3D 7.1, HEVC, the ISP and cameras, the USB-C port's DWC2, the PMU | not planned (the robot's head computer is headless) |
 | The D0 stepping (`bcm2712d0-rpi-5-b.dtb`, the 16 GB board), the Pi 500 and CM5 | not planned yet |
 | In the browser | not yet (the crate is not in `sbc-emu-wasm`) |
-| Snapshots of an older layout (`pi5-machine-v1`, before the RP1; `v2`, before each USB host's second USB 2.0 port; `v3`, before the Asimov head's HAT and sound card) | they do not load: boot again and save a new one |
+| Snapshots of an older layout (`pi5-machine-v1`, before the RP1; `v2`, before each USB host's second USB 2.0 port; `v3`, before the Asimov head's HAT and sound card; `v4`, before the Wi-Fi) | they do not load: boot again and save a new one |
 
 Firmware property tags the mailbox answers as unknown: `0x30048` (the kernel's reboot notice),
 `0x30080` and `0x30097` (the EEPROM update status, from the image's EEPROM tools). Nothing waits on
