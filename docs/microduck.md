@@ -70,6 +70,14 @@ command line: it gives the console a root shell instead of a login prompt.
 | `DKBT` | to the board | the face button, held or let go |
 | `DKLS` | to duck-sim | the 12 face LED levels, when they change |
 
+### Lock-step
+
+`--dynamixel lockstep` makes the duck a node of a lock-step kernel instead: the servo bus is the
+kernel's `dynamixel` port, the head IMU, the depth zones and the button come as its signals, the
+RTC starts at a fixed time, and two runs with the same inputs are byte-identical. The camera has
+no picture there. `docs/lockstep.md` has the details; asimov-twin's
+`scripts/run-duck-lockstep.sh` runs it, alone or in one world with the Asimov 1.
+
 ## Measured
 
 All of these were measured on microduck-os 1.5.0 with daemon 0.24.2:

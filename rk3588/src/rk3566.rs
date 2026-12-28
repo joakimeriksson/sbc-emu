@@ -12,7 +12,6 @@
 //! overlay). With a bus attached (`Machine::attach_uart2`) UART2's bytes go to and come from that
 //! bus, and the console moves to UART3: Pollen's `setup-board.sh` takes the console off UART2 the
 //! same way (to HDMI, there; UART3 is the emulator's stand-in, a USB-serial on the header).
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 
 use crate::{gic, uart::Uart, Soc};
@@ -100,6 +99,103 @@ pub trait Port: Send {
     fn pump(&mut self, uart: &mut Uart, now: u64);
     /// A one-line account of the traffic, for the run's report.
     fn report(&self) -> String;
+    /// The port as a lock-step kernel's line, when it is one (`LockstepPort`).
+    fn lockstep(&mut self) -> Option<&mut LockstepPort> {
+        None
+    }
+    /// Whether `lockstep` gives one.
+    fn is_lockstep(&self) -> bool {
+        false
+    }
+}
+
+/// UART2 (UART3 on the Microduck's own board) given to a lock-step kernel (`--dynamixel
+/// lockstep`: the board's `dynamixel` port, kind serial). What Linux sends goes out stamped with
+/// the virtual time this port took it from the UART; what the kernel delivers enters the receive
+/// FIFO byte by byte, each at the time the wire finished carrying it. The kernel paces both
+/// directions at the wire's baud, so this port keeps only the times, and a run repeats: nothing
+/// here looks at the host.
+pub struct LockstepPort {
+    /// bytes from the kernel not yet due: (virtual time the byte has arrived, byte), in time order
+    inbox: VecDeque<(u64, u8)>,
+    /// due bytes the receive FIFO had no room for yet; past `QUEUE_MAX` the newest are dropped
+    /// (`overrun`), as a FIFO overruns when Linux doesn't read
+    pending: VecDeque<u8>,
+    /// what Linux sent, for the run loop to hand the kernel: (virtual time, bytes)
+    outq: Vec<(u64, Vec<u8>)>,
+    pub overrun: u64,
+    pub sent: u64,
+    pub received: u64,
+}
+
+impl Default for LockstepPort {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LockstepPort {
+    /// The most bytes held either way: a second of a 1 Mbaud line is 100 KB, a 20 ms control tick
+    /// about 2 KB.
+    pub const QUEUE_MAX: usize = 65_536;
+    /// A byte's time on an unpaced wire (no `t_end`): 10 bits at 1 Mbaud, the servo bus's rate.
+    pub const BYTE_NS: u64 = 10_000;
+    pub fn new() -> Self {
+        Self { inbox: VecDeque::new(), pending: VecDeque::new(), outq: Vec::new(), overrun: 0, sent: 0, received: 0 }
+    }
+    /// Bytes from the kernel: the first complete at `t`, the last at `t_end` (the wire's pace; the
+    /// ones between evenly spread), or each `BYTE_NS` after the one before when there is no
+    /// `t_end`. False when some were dropped (the queue was full).
+    pub fn give(&mut self, t: u64, t_end: Option<u64>, bytes: &[u8]) -> bool {
+        let n = bytes.len() as u64;
+        let take = bytes.len().min(Self::QUEUE_MAX.saturating_sub(self.inbox.len()));
+        self.overrun += (bytes.len() - take) as u64;
+        for (i, &b) in bytes[..take].iter().enumerate() {
+            let i = i as u64;
+            let at = match t_end {
+                Some(e) if n > 1 => t + e.saturating_sub(t) * i / (n - 1),
+                Some(_) => t,
+                None => t + Self::BYTE_NS * i,
+            };
+            // never before a byte given earlier: one line, in order
+            let at = self.inbox.back().map_or(at, |&(last, _)| at.max(last));
+            self.inbox.push_back((at, b));
+        }
+        take == bytes.len()
+    }
+    /// What Linux sent since the last call: (virtual time, bytes).
+    pub fn take(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::mem::take(&mut self.outq)
+    }
+}
+
+impl Port for LockstepPort {
+    fn pump(&mut self, uart: &mut Uart, now: u64) {
+        while self.inbox.front().is_some_and(|&(t, _)| t <= now) {
+            let (_, b) = self.inbox.pop_front().unwrap();
+            if self.pending.len() < Self::QUEUE_MAX { self.pending.push_back(b); } else { self.overrun += 1; }
+        }
+        while uart.rx_room() {
+            let Some(b) = self.pending.pop_front() else { break };
+            uart.input(b);
+            self.received += 1;
+        }
+        let fresh = std::mem::take(&mut uart.out);
+        if !fresh.is_empty() {
+            self.sent += fresh.len() as u64;
+            self.outq.push((now, fresh));
+        }
+    }
+    fn report(&self) -> String {
+        let overrun = if self.overrun > 0 { format!(" ({} dropped: Linux wasn't reading)", self.overrun) } else { String::new() };
+        format!("UART2 (Dynamixel bus) <-> lock-step kernel: {} bytes sent, {} received{overrun}", self.sent, self.received)
+    }
+    fn lockstep(&mut self) -> Option<&mut LockstepPort> {
+        Some(self)
+    }
+    fn is_lockstep(&self) -> bool {
+        true
+    }
 }
 
 /// UART2 bridged to a TCP server (duck-sim's `--tcp HOST:PORT`). It reconnects when the server
@@ -507,6 +603,42 @@ mod tests {
         assert!(port.outq.len() <= TcpPort::QUEUE_MAX);
         assert!(port.dropped > 0, "12.5 MiB against a server that reads nothing: some dropped");
         assert!(port.stream.is_some(), "still connected");
+    }
+
+    /// The lock-step kernel's bytes reach the receive FIFO at their own times (spread from the
+    /// first to `t_end`, or a byte time apart with none, never before an earlier byte), and what
+    /// Linux sends is handed back stamped with the time the run loop collected it.
+    #[test]
+    fn lockstep_bytes_arrive_at_their_time_and_sent_ones_are_stamped() {
+        let mut port = LockstepPort::new();
+        let mut uart = Uart::default();
+        let mut got = |port: &mut LockstepPort, uart: &mut Uart, now| {
+            port.pump(uart, now);
+            std::iter::from_fn(|| Some(uart.read(0) as u8).filter(|&b| b != 0)).collect::<Vec<u8>>()
+        };
+        assert!(port.give(1_000, Some(21_000), &[1, 2, 3]));
+        assert_eq!(got(&mut port, &mut uart, 999), Vec::<u8>::new());
+        assert_eq!(got(&mut port, &mut uart, 11_000), vec![1, 2]);
+        assert_eq!(got(&mut port, &mut uart, 21_000), vec![3]);
+        // no t_end: a byte time apart; given "before" the last byte, they still come after it
+        assert!(port.give(15_000, None, &[4, 5]));
+        assert_eq!(got(&mut port, &mut uart, 21_000), vec![4]);
+        assert_eq!(got(&mut port, &mut uart, 25_000 - 1), Vec::<u8>::new());
+        assert_eq!(got(&mut port, &mut uart, 25_000), vec![5]);
+        uart.out = vec![9, 8];
+        port.pump(&mut uart, 30_000);
+        assert_eq!(port.take(), vec![(30_000, vec![9, 8])]);
+        assert!(port.take().is_empty());
+        assert_eq!((port.sent, port.received, port.overrun), (2, 5, 0));
+    }
+
+    /// More than `QUEUE_MAX` bytes waiting: the newest are dropped and counted, and `give` says so.
+    #[test]
+    fn a_full_lockstep_queue_drops_the_newest() {
+        let mut port = LockstepPort::new();
+        assert!(!port.give(0, None, &vec![7; LockstepPort::QUEUE_MAX + 10]));
+        assert_eq!(port.overrun, 10);
+        assert!(port.report().contains("10 dropped"), "{}", port.report());
     }
 
     /// A peer that answers with a length no bus carries is refused (the link drops and
