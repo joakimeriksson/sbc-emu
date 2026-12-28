@@ -448,12 +448,18 @@ pub(crate) fn ram_bytes(args: &[String], default_mb: usize) -> Result<usize, Str
     .ok_or_else(|| "RAM size overflow".into())
 }
 
-/// A machine just made for a reset, the guest's or the script's: arm on it what the old one had,
-/// the debugger's breakpoints and the taps of `--audio-out` and `--hdmi-audio-out`. A board keeps
-/// no samples until it is asked to, so without them the files would stop at the reset.
-fn rearm<B: SerialBoard>(m: &mut B, gdb: Option<&Gdb>, audio: bool, hdmi_audio: bool) {
+/// The machine for a reset, the guest's or the script's: a new one, armed with what the old one
+/// had, the debugger's breakpoints and the taps of `--audio-out` and `--hdmi-audio-out`. A board
+/// keeps no samples until it is asked to, so without them the files would stop at the reset.
+fn remake<B: SerialBoard>(
+    make_machine: &impl Fn() -> Result<B, String>,
+    gdb: Option<&Gdb>,
+    audio: bool,
+    hdmi_audio: bool,
+) -> Result<B, String> {
+    let mut m = make_machine()?;
     if let Some(g) = gdb {
-        g.rearm(m);
+        g.rearm(&mut m);
     }
     if audio {
         m.capture_audio();
@@ -461,6 +467,7 @@ fn rearm<B: SerialBoard>(m: &mut B, gdb: Option<&Gdb>, audio: bool, hdmi_audio: 
     if hdmi_audio {
         m.capture_hdmi_audio();
     }
+    Ok(m)
 }
 
 /// Run a freshly made machine on the host terminal until the script completes, the
@@ -669,12 +676,11 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                     if let Some(ls) = lockstep.as_mut() {
                         ls.reset(m.now(), "script");
                     }
-                    m = make_machine()?;
+                    m = remake(&make_machine, gdb.as_ref(), audio.is_some(), hdmi_audio.is_some())?;
                     owed = None; // it was the old machine's
                     if std::mem::take(&mut save_asked) {
                         eprintln!("\r[{tag}] no snapshot: the machine was reset\r");
                     }
-                    rearm(&mut m, gdb.as_ref(), audio.is_some(), hdmi_audio.is_some());
                     anchor = Instant::now();
                     serial.clear();
                     searched = 0;
@@ -1089,11 +1095,10 @@ pub(crate) fn run_with_io<B: SerialBoard>(
                         break Err(format!("--events: {e}"));
                     }
                 }
-                m = match make_machine() {
+                m = match remake(&make_machine, gdb.as_ref(), audio.is_some(), hdmi_audio.is_some()) {
                     Ok(m) => m,
                     Err(e) => break Err(e),
                 };
-                rearm(&mut m, gdb.as_ref(), audio.is_some(), hdmi_audio.is_some());
                 anchor = Instant::now();
                 serial.clear();
                 searched = 0;
@@ -1149,10 +1154,10 @@ fn idle_skip() -> bool {
 
 #[cfg(test)]
 mod reset_tests {
-    use super::{rearm, HostMachine, SerialBoard, Stop};
+    use super::{remake, HostMachine, SerialBoard, Stop};
     use crate::gdb::{Layout, Target};
 
-    /// A board that only counts the audio taps it is asked for: rearm runs no machine.
+    /// A board that only counts the audio taps it is asked for: remake runs no machine.
     #[derive(Default)]
     struct Taps {
         audio: u32,
@@ -1171,7 +1176,7 @@ mod reset_tests {
         fn describe(&self, _: usize) -> String { String::new() }
     }
     impl SerialBoard for Taps {
-        fn host(&mut self) -> HostMachine<'_> { unreachable!("rearm runs no machine") }
+        fn host(&mut self) -> HostMachine<'_> { unreachable!("remake runs no machine") }
         fn now(&self) -> u64 { 0 }
         fn instret(&self) -> u64 { 0 }
         fn report(&self, _: &str) {}
@@ -1185,15 +1190,16 @@ mod reset_tests {
         }
     }
 
-    /// After a reset (the guest's or a script's `reset`), the new machine is asked for the sound
-    /// that --audio-out and --hdmi-audio-out record, and only that.
+    /// `remake`, the one way both resets (the guest's, a script's `reset`) get their new machine,
+    /// asks it for the sound that --audio-out and --hdmi-audio-out record, and only that. (The run
+    /// loop itself needs a real machine, so this checks `remake`, not the loop around it.)
     #[test]
     fn a_machine_made_for_a_reset_keeps_the_sound_the_run_records() {
         for (audio, hdmi) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut m = Taps::default();
-            rearm(&mut m, None, audio, hdmi);
+            let m = remake(&|| Ok(Taps::default()), None, audio, hdmi).unwrap();
             assert_eq!((m.audio, m.hdmi), (audio as u32, hdmi as u32), "--audio-out {audio}, --hdmi-audio-out {hdmi}");
         }
+        assert_eq!(remake(&|| Err::<Taps, _>("no image".into()), None, true, true).err().as_deref(), Some("no image"));
     }
 }
 
