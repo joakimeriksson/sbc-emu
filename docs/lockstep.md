@@ -190,8 +190,18 @@ repeat: the board then says `"deterministic": false` in its answer to the kernel
 Wi-Fi forwards reach the duck at whatever virtual time the host's bytes arrive, and with
 `--camera-feed` the camera's picture comes from the feed while the face board's other senses
 stay the kernel's signals. asimov-twin's live runs use it (`LIVE=HOST:PORT`): Pollen's console
-through the duck's gateway, and a camera that sees the shared world. Only the Microduck takes it;
-other boards refuse it as an unknown option.
+through the duck's gateway, and a camera that sees the shared world. The Microduck and the
+Raspberry Pi 5 (the Asimov head) take it; other boards refuse it as an unknown option.
+
+On the Pi 5, `--net lockstep --lockstep-live` keeps the Ethernet as the kernel's wire and gives
+the Wi-Fi's access points a network of their own: gateway, DHCP and DNS, and `--hostfwd`
+forwards from the host into the guest over the Wi-Fi (`Machine::forward_tcp_wifi`). Nothing goes
+out: the guest cannot open connections towards the host's network. asimov-twin uses it to reach
+Menlo's web app on the head while the robot runs.
+
+Under lock-step, `--audio-out` keeps the run's time: a sound that starts after a pause of more
+than 20 ms of virtual time is preceded by silence, so the file's position is the virtual time
+from the run's start and a sound lines up with what caused it (`AudioClock`).
 
 asimov-twin runs it: `scripts/run-duck-lockstep.sh` boots Pollen's image with its world node
 (`python -m bridge.v1node --duck`), and with `BOTH=1` puts the duck in the same MuJoCo world as
