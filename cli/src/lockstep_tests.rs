@@ -140,8 +140,9 @@ fn a_reset_keeps_the_kernels_clock() {
     ls.exchange(0, None).unwrap();
     ls.console(3_000_000, b"half");
     ls.reset(4_000_000, "guest");
-    // the new machine's clock starts at 0: kernel time 4 ms
+    // the new machine's clock starts at 0: kernel time 4 ms (--audio-out's timeline follows it)
     assert_eq!(ls.horizon(), 1_000_000);
+    assert_eq!(ls.kernel(500_000), 4_500_000);
     ls.frame("can_a", 500_000, &CanFrame::new(1, false, &[]));
     assert_eq!(ls.exchange(1_000_000, None).unwrap(), Next::Run);
     assert_eq!(ls.horizon(), 2_000_000);

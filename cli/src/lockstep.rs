@@ -220,7 +220,9 @@ impl Lockstep {
         Ok(ls)
     }
 
-    fn kernel(&self, machine: u64) -> u64 {
+    /// The run's (the kernel's) time at machine time `machine`. It goes on across a reset, where
+    /// the new machine's clock starts again at 0.
+    pub(crate) fn kernel(&self, machine: u64) -> u64 {
         (machine as i128 + self.off).clamp(0, u64::MAX as i128) as u64
     }
 

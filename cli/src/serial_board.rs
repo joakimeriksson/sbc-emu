@@ -947,8 +947,12 @@ pub(crate) fn run_with_io<B: SerialBoard>(
         if let Some(a) = audio.as_mut() {
             let (rate, samples) = m.take_audio();
             // lock-step: the gaps between sounds are filled with silence, so that the file's
-            // position is the run's virtual time (from 0) and a sound lines up with what caused it
-            if lockstep_mode { audio_clock.pad(a, rate, m.now(), samples.len()); }
+            // position is the run's virtual time (from 0) and a sound lines up with what caused it.
+            // The kernel's time, not the machine's: after a reset the machine's starts again at 0
+            if lockstep_mode {
+                let now = lockstep.as_ref().map_or(m.now(), |ls| ls.kernel(m.now()));
+                audio_clock.pad(a, rate, now, samples.len());
+            }
             a.push(rate, &samples);
         }
         if let Some(a) = hdmi_audio.as_mut() {
