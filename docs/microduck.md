@@ -3,7 +3,7 @@
 `--board microduck` is Pollen Robotics' Microduck as it ships: Seeed's RK3566 board with the V1.0
 face board. It boots Pollen's production image unmodified: the `.wic` of a `microduck_yocto`
 release (microduck-os 1.5.0, `microduck-face-board-v1`), from the eMMC, RAUC slot A (`--slot b`
-for B). duck-sim (the duck's MuJoCo world, a separate project, not yet published) is the world: the 15 XL330 servos
+for B). [duck-sim](https://github.com/joakimeriksson/duck-sim) (the duck's MuJoCo world, a separate project) is the world: the 15 XL330 servos
 and the IMU board on the bus, the body in MuJoCo, and what the head sees, hears and feels. All of
 Pollen's daemons run under the image's systemd (`robotctl health`: `robotd`, `configd`,
 `updaterd`, `btd`, `netpadd`, `autod`, `mediad`, `tofd`, `nfcd`, `mapd`). `padd` stays stopped
@@ -94,7 +94,8 @@ All of these were measured on microduck-os 1.5.0 with daemon 0.24.2:
 
 The WebAssembly build boots the same image in a browser tab (`wasm/src/microduck.rs`,
 `sbc_boot_microduck`). duck-sim's `web/` pages run it in a worker, with the world on MuJoCo's
-WebAssembly build. The links are the native ones, carried by calls instead of sockets:
+WebAssembly build; they are live at <https://joakimeriksson.github.io/duck-sim/?os>, where a
+visitor chooses their own copy of Pollen's image (it is not hosted). The links are the native ones, carried by calls instead of sockets:
 
 - **Servo bus:** `sbc_bus_exchange`, an import the page provides. Each burst goes out with its
   virtual time; the page steps its physics to that time and answers before the call returns.
