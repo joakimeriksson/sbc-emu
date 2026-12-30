@@ -17,10 +17,12 @@ impl SerialBoard for rk3588::Machine {
     // --audio-out: the headphone jack (ES8388); --hdmi-audio-out: HDMI0
     // (the Microduck: its speaker, I2S1 to the RK809)
     fn capture_audio(&mut self) -> bool {
+        if let Some(e) = self.soc.ext.as_mut() { e.capture_audio(); return true; }
         match self.soc.duck_audio.as_mut() { Some(a) => a.capture(), None => self.soc.audio.capture(true, false) }
         true
     }
     fn take_audio(&mut self) -> (u32, Vec<i16>) {
+        if let Some(e) = self.soc.ext.as_mut() { return e.take_audio(); }
         let i = match self.soc.duck_audio.as_mut() { Some(a) => &mut a.i2s1, None => &mut self.soc.audio.i2s1 };
         (i.rate, std::mem::take(&mut i.out))
     }
@@ -112,6 +114,7 @@ impl SerialBoard for rk3588::Machine {
     }
     // the RK3588's banks by Rockchip name (GPIO4_A2)
     fn set_gpio(&mut self, pin: &str, level: Option<bool>) -> Result<(), String> {
+        if let Some(e) = self.soc.ext.as_mut() { if e.control(pin, level).is_some() { self.soc.dirty = true; return Ok(()); } }
         let (bank, n) = rk3588::gpio::parse_pin(pin).ok_or_else(|| format!("{pin}: not a pin (GPIO0_A0 to GPIO4_D7)"))?;
         self.soc.set_gpio_input(bank, n, level);
         Ok(())
@@ -127,6 +130,7 @@ impl SerialBoard for rk3588::Machine {
         if let Some(w) = m.soc.wifi_chip_ref() { eprintln!("[{tag}] {}", w.report()); }
         if let Some(u) = m.soc.usb_otg.as_ref() { eprintln!("[{tag}] {}", u.report()); }
         if let Some(f) = m.soc.world_feeds.as_ref() { if let Ok(mic) = f.mic.lock() { eprintln!("[{tag}] {}", mic.report()); } }
+        if let Some(e) = m.soc.ext.as_ref() { for l in e.report() { eprintln!("[{tag}] {l}"); } }
         let mut sys: Vec<u32> = m.cpus.iter().flat_map(|c| c.sys.unknown.iter().copied()).collect();
         sys.sort_unstable(); sys.dedup();
         if !sys.is_empty(){eprintln!("[{tag}] unmodelled system registers: {:x?}",sys);}
@@ -149,10 +153,10 @@ impl Screen for rk3588::Machine {
     fn shown_size(&self) -> Option<(u32, u32)> { self.soc.shown_size() }
     fn display_size(&self) -> (u32, u32) { self.soc.shown_size().unwrap_or((1280, 720)) }
     fn render(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> { self.soc.render(out) }
-    fn name(&self) -> &'static str { match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5", rk3588::BoardModel::AsimovMcb => "sbc-emu: Asimov 1 MCB", rk3588::BoardModel::RadxaZero3 => "sbc-emu: Radxa Zero 3W", rk3588::BoardModel::Microduck => "sbc-emu: Microduck" } }
-    fn key(&mut self, usage: u8, down: bool) { self.soc.usb.kbd.key(usage, down); self.soc.dirty = true; }
+    fn name(&self) -> &'static str { if let Some(e) = &self.soc.ext { return e.name(); } match self.board { rk3588::BoardModel::OrangePi5 => "sbc-emu: Orange Pi 5", rk3588::BoardModel::RadxaCm5 => "sbc-emu: Radxa CM5", rk3588::BoardModel::AsimovMcb => "sbc-emu: Asimov 1 MCB", rk3588::BoardModel::RadxaZero3 => "sbc-emu: Radxa Zero 3W", rk3588::BoardModel::Microduck => "sbc-emu: Microduck" } }
+    fn key(&mut self, usage: u8, down: bool) { if let Some(e) = self.soc.ext.as_mut() { e.key(usage, down); } self.soc.usb.kbd.key(usage, down); self.soc.dirty = true; }
     fn type_byte(&mut self, b: u8) { self.soc.usb.kbd.type_byte(b); self.soc.dirty = true; }
-    fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { self.soc.usb.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
+    fn pointer(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) { if let Some(e) = self.soc.ext.as_mut() { e.pointer(buttons, x, y, wheel); } self.soc.usb.tablet.pointer(buttons, x, y, wheel); self.soc.dirty = true; }
 }
 
 pub(crate) fn run(args:&[String])->ExitCode {
@@ -413,6 +417,41 @@ fn execute_rk3566(args:&[String],board:rk3588::BoardModel)->Result<(),String> {
             bus.as_deref().map_or("UART2 (console)".to_string(),|a|format!("UART2 = servo bus <-> {}, UART3 (console)",busname(a))),ram>>20);
     }
     serial_board::run(config, make_machine)
+}
+
+/// A board made outside this repository on the RK3566 (`rk3588::rk3566::Extension`), with the usual
+/// options of a serial board: `--sd`, `--append`, `--script`, `--vnc`, `--screenshot`,
+/// `--audio-out`, `--ram-mb`, `--smp`. `tree` makes the whole device tree from (RAM bytes, command
+/// line); `device` makes the board's devices, once per boot.
+pub fn run_rk3566_extension(
+    args:&[String],tag:&'static str,cmdline:&str,
+    tree:impl Fn(u64,&str)->Result<Vec<u8>,String>,
+    device:impl Fn()->Box<dyn rk3588::rk3566::Extension>,
+    own_options:&[&str],
+)->Result<(),String> {
+    let mut options=vec!["--threads","--dump-dtb","--sd","--smp","--audio-out","--vnc","--screenshot"];
+    options.extend_from_slice(own_options);
+    serial_board::validate_options(args,&options)?;
+    let kernel=std::fs::read(arg(args,"--kernel").ok_or("--kernel Image is required")?).map_err(|e|format!("--kernel: {e}"))?;
+    let ram=serial_board::ram_bytes(args,2048)?;
+    let multi=threads(args)?;
+    let max=rk3588::rk3566::MAX_CPUS;
+    let smp=arg(args,"--smp").map_or(Ok(max),|s|s.parse::<usize>().ok().filter(|n|(1..=max).contains(n)).ok_or(format!("--smp takes 1..{max}")))?;
+    let dtb=tree(ram as u64,arg(args,"--append").unwrap_or(cmdline))?;
+    if let Some(path)=arg(args,"--dump-dtb") {std::fs::write(path,&dtb).map_err(|e|format!("{path}: {e}"))?;}
+    let config=RunConfig::from_args(tag,args)?;
+    let persist=args.iter().any(|a|a=="--sd-persist");
+    let disk=arg(args,"--sd").map(|p|SharedDisk::open(p,persist).map_err(|e|format!("{p}: {e}"))).transpose()?;
+    serial_board::run(config,||{
+        let mut m=rk3588::Machine::with_cpus(ram,smp)?;
+        m.set_board(rk3588::BoardModel::RadxaZero3)?;
+        m.multi=multi;
+        m.attach_extension(device());
+        m.soc.mmc.card.disk=disk.clone().map(|d|Box::new(d) as Box<dyn emu_core::disk::Disk>);
+        rk3588::boot::boot_linux_with_tree(&mut m,&kernel,dtb.clone())?;
+        if !args.iter().any(|a|a=="--no-jit") {m.enable_jit();}
+        Ok(m)
+    })
 }
 
 /// --threads multi: a host thread per core (faster, not repeatable); single (default): turns

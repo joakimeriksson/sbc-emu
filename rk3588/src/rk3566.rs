@@ -109,6 +109,41 @@ pub trait Port: Send {
     }
 }
 
+/// A board built outside this crate on the RK3566: the devices its own device tree has besides the
+/// cores, the GIC, the GPIO banks, the console UART and the microSD host, which stay the machine's.
+/// Its registers come before the machine's own (`REG_BLOCKS` too), so it can bring its own clock
+/// unit. Attach one with `Machine::attach_extension` and boot with `boot::boot_linux_with_tree`.
+/// Snapshots don't hold it.
+pub trait Extension: Send {
+    /// What the board is called (a VNC window's title).
+    fn name(&self) -> &'static str;
+    fn contains(&self, addr: u64) -> bool;
+    /// An access of `size` bytes (1, 2 or 4) at virtual time `now` (ns).
+    fn read(&mut self, addr: u64, size: usize, now: u64, gpio: &mut [crate::gpio::GpioBank; 5]) -> u32;
+    fn write(&mut self, addr: u64, size: usize, value: u32, now: u64, gpio: &mut [crate::gpio::GpioBank; 5], ram: &mut [u8]);
+    /// Tell the GIC each interrupt line's level: (GIC interrupt, level).
+    fn lines(&self, set: &mut dyn FnMut(usize, bool));
+    /// Device work up to virtual time `now` (ns).
+    fn service(&mut self, now: u64, gpio: &mut [crate::gpio::GpioBank; 5], ram: &mut [u8]);
+    /// When it next needs `service` (virtual ns).
+    fn next_event(&self) -> Option<u64> { None }
+    /// The board has cut its own power (its PMIC, not PSCI).
+    fn power_off(&mut self) -> bool { false }
+    fn screen_size(&self) -> Option<(u32, u32)> { None }
+    /// The picture, as `Soc::render` gives it.
+    fn render(&self, _out: &mut Vec<u8>) -> Option<(u32, u32)> { None }
+    /// A key (HID usage) from the viewer; the pointer at 0..32767 in both directions.
+    fn key(&mut self, _usage: u8, _down: bool) {}
+    fn pointer(&mut self, _buttons: u8, _x: u16, _y: u16, _wheel: i8) {}
+    /// A control by name (the `gpio NAME 0|1` script command); None: the board has none so called.
+    fn control(&mut self, _name: &str, _level: Option<bool>) -> Option<()> { None }
+    /// Start keeping what the board plays; then the samples since the last call (Hz, 16-bit stereo).
+    fn capture_audio(&mut self) {}
+    fn take_audio(&mut self) -> (u32, Vec<i16>) { (0, Vec::new()) }
+    /// Lines for the run's report.
+    fn report(&self) -> Vec<String> { Vec::new() }
+}
+
 /// UART2 (UART3 on the Microduck's own board) given to a lock-step kernel (`--dynamixel
 /// lockstep`: the board's `dynamixel` port, kind serial). What Linux sends goes out stamped with
 /// the virtual time this port took it from the UART; what the kernel delivers enters the receive
@@ -431,7 +466,8 @@ impl Soc {
         let audio = self.duck_audio.as_ref().and_then(|a| a.next_event()).map(|at| at.max(t));
         let camera = self.duck_camera.as_ref().and_then(|c| c.next_event()).map(|at| at.max(t));
         let wifi = self.wifi_chip_ref().and_then(|w| w.next_event()).map(|at| at.max(t));
-        bus.into_iter().chain(usb).chain(audio).chain(camera).chain(wifi).min()
+        let ext = self.ext.as_ref().and_then(|e| e.next_event()).map(|at| at.max(t));
+        bus.into_iter().chain(ext).chain(usb).chain(audio).chain(camera).chain(wifi).min()
     }
 
     /// The Microduck's WQ9201S, behind SDMMC1.
@@ -454,6 +490,9 @@ impl Soc {
     }
     pub(crate) fn rk3566_read(&mut self, addr: u64, size: usize) -> Result<u64, Fault> {
         self.dirty = true;
+        if let Some(e) = self.ext.as_mut().filter(|e| e.contains(addr)) {
+            return Ok(u64::from(e.read(addr, size, self.now, &mut self.gpio)) & ((1u64 << (size * 8)) - 1));
+        }
         if let Some(&(base, _, _)) = REG_BLOCKS.iter().find(|b| (b.0..b.0 + b.1).contains(&addr)) {
             let word = self.rk_regs.get(&(addr & !3)).copied().unwrap_or_else(|| reg_reset(base, addr & !3));
             return Ok(((word >> ((addr & 3) * 8)) as u64) & ((1u64 << (size * 8)) - 1));
@@ -480,6 +519,10 @@ impl Soc {
     }
     pub(crate) fn rk3566_write(&mut self, addr: u64, size: usize, value: u64) -> Result<(), Fault> {
         self.dirty = true;
+        if let Some(e) = self.ext.as_mut().filter(|e| e.contains(addr)) {
+            e.write(addr, size, value as u32, self.now, &mut self.gpio, &mut self.ram);
+            return Ok(());
+        }
         if let Some(&(base, _, hiword)) = REG_BLOCKS.iter().find(|b| (b.0..b.0 + b.1).contains(&addr)) {
             let a = addr & !3;
             let old = self.rk_regs.get(&a).copied().unwrap_or_else(|| reg_reset(base, a));
@@ -547,12 +590,13 @@ impl Soc {
         if let Some(c) = self.duck_camera.as_ref() { for (irq, level) in c.lines() { self.gic.set_line(irq, level); } }
         if let Some(s) = self.duck_spi.as_ref() { for (irq, level) in s.lines() { self.gic.set_line(irq, level); } }
         if let Some(f) = self.duck_face.as_ref() { for (irq, level) in f.lines() { self.gic.set_line(irq, level); } }
+        if let Some(e) = self.ext.as_ref() { let gic = &mut self.gic; e.lines(&mut |irq, level| gic.set_line(irq, level)); }
         for (k, &(_, irq)) in GPIO_BANKS.iter().enumerate() { self.gic.set_line(irq, self.gpio[k].irq()); }
     }
     /// The Microduck's RK809 has powered the board off (`peripherals::rk808`: Linux set its
     /// sleep pin's power-down function, or DEV_OFF).
     pub fn pmic_off(&mut self) -> bool {
-        self.duck_audio.as_mut().is_some_and(|a| a.pmic().power_off)
+        self.duck_audio.as_mut().is_some_and(|a| a.pmic().power_off) || self.ext.as_mut().is_some_and(|e| e.power_off())
     }
     pub(crate) fn rk3566_service(&mut self, now: u64) {
         if let Some(bus) = self.bus.as_mut() { bus.pump(&mut self.uart_bus, now); } else { self.uart_bus.out.clear(); }
@@ -569,6 +613,7 @@ impl Soc {
         if let Some(a) = self.duck_audio.as_mut() { a.service(now, &mut self.ram); }
         if let Some(c) = self.duck_camera.as_mut() { c.service(now, &mut self.ram); }
         if let Some(w) = self.wifi_chip() { w.tick(now); }
+        if let Some(e) = self.ext.as_mut() { e.service(now, &mut self.gpio, &mut self.ram); }
         if let (Some(f), Some(feeds)) = (self.duck_face.as_mut(), self.world_feeds.as_ref()) {
             f.publish(now, &feeds.leds);
             let head = *feeds.head.lock().unwrap();
@@ -585,6 +630,32 @@ impl Soc {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// An outside board's registers come before the machine's own, its interrupt reaches the GIC,
+    /// its power cut shows, and a snapshot is refused rather than losing its state.
+    #[test]
+    fn an_extension_board_is_served() {
+        struct Latch(u32);
+        impl Extension for Latch {
+            fn name(&self) -> &'static str { "latch" }
+            fn contains(&self, a: u64) -> bool { a & !3 == 0xfdd2_0000 }
+            fn read(&mut self, _: u64, _: usize, _: u64, _: &mut [crate::gpio::GpioBank; 5]) -> u32 { self.0 }
+            fn write(&mut self, _: u64, _: usize, v: u32, _: u64, _: &mut [crate::gpio::GpioBank; 5], _: &mut [u8]) { self.0 = v; }
+            fn lines(&self, set: &mut dyn FnMut(usize, bool)) { set(32 + 200, self.0 & 1 != 0); }
+            fn service(&mut self, _: u64, _: &mut [crate::gpio::GpioBank; 5], _: &mut [u8]) {}
+            fn power_off(&mut self) -> bool { self.0 == 7 }
+        }
+        let mut m = crate::Machine::with_cpus(128 << 20, 1).unwrap();
+        m.set_board(crate::BoardModel::RadxaZero3).unwrap();
+        m.attach_extension(Box::new(Latch(0)));
+        m.soc.rk3566_write(0xfdd2_0000, 4, 7).unwrap();
+        assert_eq!(m.soc.rk3566_read(0xfdd2_0000, 1).unwrap(), 7);
+        m.soc.rk3566_lines();
+        let pending = m.soc.gic.dist_read(0x200 + 4 * (232 / 32));
+        assert_eq!(pending >> (232 % 32) & 1, 1, "the interrupt is pending");
+        assert!(m.soc.pmic_off());
+        assert!(m.save().is_err());
+    }
 
     /// A server that takes the connection and never reads: the port keeps pumping (no blocking
     /// write), holds at most `QUEUE_MAX` bytes, and counts what it dropped.

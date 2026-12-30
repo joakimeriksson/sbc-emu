@@ -116,6 +116,8 @@ pub struct Soc {
     /// The Microduck: SDMMC1, the SDIO slot, with the WQ9201S's Wi-Fi on it
     pub sdmmc1: Option<Box<rockchip_rk3288::dwmmc::DwMmc>>,
     pub remote: Option<Box<dyn rk3566::Port>>,
+    /// RK3566: a board from outside this crate (`Machine::attach_extension`)
+    pub ext: Option<Box<dyn rk3566::Extension>>,
     pub mmc: mmc::Mmc,
     pub gpu: gpu::Gpu,
     pub gmac: gmac::Gmac,
@@ -307,13 +309,15 @@ impl Soc {
         self.now=self.now.max(now);
         self.vop2.tick(now,self.scmi.rate(scmi::clk::DCLK_VP0));
     }
-    /// What the HDMI monitor shows: the firmware's framebuffer until Linux drives VOP2, then
+    /// What the HDMI monitor (an `ext` board: its own screen) shows: the firmware's framebuffer until Linux drives VOP2, then
     /// VOP2's output (black while it is off).
     pub fn render(&self, out: &mut Vec<u8>) -> Option<(u32,u32)> {
+        if let Some(e)=&self.ext { return e.render(out); }
         if self.vop2.taken_over() { return self.vop2.render(&self.ram,out); }
         self.display.render(&self.ram,out)
     }
     pub fn shown_size(&self) -> Option<(u32,u32)> {
+        if let Some(e)=&self.ext { return e.screen_size(); }
         if self.vop2.taken_over() { return self.vop2.size(); }
         self.display.shown_size()
     }
@@ -449,7 +453,7 @@ impl Machine {
     pub fn with_cpus(ram_bytes: usize, ncpu: usize) -> Result<Self,String> {
         if !(128<<20..=2usize<<30).contains(&ram_bytes) {return Err("the RK3588S machine supports 128..2048 MiB RAM".into());}
         if !(1..=MAX_CPUS).contains(&ncpu) {return Err(format!("the RK3588S has 1..{MAX_CPUS} cores"));}
-        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), chip:Chip::Rk3588s, uart_bus:Default::default(), bus:None, bus_uart3:false, rk_regs:Default::default(), usb_otg:None, duck_audio:None, duck_board:None, camera_feed:None, world_feeds:None, rtc_unix:None, duck_spi:None, duck_face:None, duck_camera:None, uart_remote:Default::default(), uart_bt:Default::default(), bt:None, sdmmc1:None, remote:None, mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
+        let soc=Soc {ram:vec![0;ram_bytes], uart:Default::default(), chip:Chip::Rk3588s, uart_bus:Default::default(), bus:None, bus_uart3:false, rk_regs:Default::default(), ext:None, usb_otg:None, duck_audio:None, duck_board:None, camera_feed:None, world_feeds:None, rtc_unix:None, duck_spi:None, duck_face:None, duck_camera:None, uart_remote:Default::default(), uart_bt:Default::default(), bt:None, sdmmc1:None, remote:None, mmc:Default::default(), gpu:Default::default(), gmac:Default::default(), net:None, wire:None, gic:gic::Gic::with_cpus(ncpu),display:Default::default(),xhci:{let mut x=xhci::Xhci::new();x.attach(&[emu_core::usb::DevId::Keyboard,emu_core::usb::DevId::Tablet]);x},usb:Default::default(),pcie:Default::default(),audio:Default::default(),i2c7:Default::default(),grf:grf::BLOCKS.map(|(_,s)|grf::Grf::new(s)),ioc:grf::Grf::new(grf::IOC_SIZE),gpio:Default::default(),spi:Default::default(),spi_cs_gpio:Default::default(),spi_irq_gpio:Default::default(),vop2:Default::default(),scmi:Default::default(),now:0,hdptx:vec![0;(grf::HDPTXPHY_SIZE/4) as usize],hdmi:hdmi_qp::HdmiQp::new(display::edid(&display::Mode::MODES[0])),next_net_poll:0,dirty:true,unknown:Vec::new()};
         let mut m=Self{board:BoardModel::OrangePi5,cpus:Vec::new(),state:vec![CoreState::Off;ncpu],soc,gpu_probe:false,dtb:Vec::new(),now:0,cur:0,next_check:0,round_end:u64::MAX,horizon:u64::MAX,multi:false,#[cfg(not(target_arch = "wasm32"))] mt:None,irqs:0,exceptions:0,breakpoints:Default::default()};
         for k in 0..ncpu { let c=m.fresh_cpu(k); m.cpus.push(c); }
         m.state[0]=CoreState::Run;
@@ -608,6 +612,9 @@ impl Machine {
         Ok(())
     }
     /// RK3566: wire UART2 to `port` (the Microduck's Dynamixel bus); the console moves to UART3.
+    /// The machine as an RK3566 board made elsewhere (`rk3566::Extension`), after
+    /// `set_board(BoardModel::RadxaZero3)`.
+    pub fn attach_extension(&mut self, ext: Box<dyn rk3566::Extension>) { self.soc.ext = Some(ext); }
     pub fn attach_uart2(&mut self, port: Box<dyn rk3566::Port>) {
         self.soc.bus = Some(port);
     }

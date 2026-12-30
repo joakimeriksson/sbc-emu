@@ -23,7 +23,7 @@ impl Default for CoreState {
 // Microduck's servo bus) is not in snapshots yet.
 impl Snap for Soc {
     fn save(&self, w: &mut W) {
-        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, rtc_unix: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, ext: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, rtc_unix: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::save_ram(w, ram);
         uart.save(w);
         mmc.save(w);
@@ -51,7 +51,7 @@ impl Snap for Soc {
         unknown.save(w);
     }
     fn load(&mut self, r: &mut R) -> Result<(), SnapError> {
-        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, rtc_unix: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
+        let Self { ram, uart, chip: _, uart_bus: _, bus: _, bus_uart3: _, rk_regs: _, ext: _, usb_otg: _, duck_audio: _, duck_board: _, camera_feed: _, world_feeds: _, rtc_unix: _, duck_spi: _, duck_face: _, duck_camera: _, uart_bt: _, bt: _, sdmmc1: _, uart_remote: _, remote: _, mmc, gpu, gmac, net, wire: _, gic, display, xhci, pcie, usb, audio, i2c7, grf, ioc, gpio, spi, spi_cs_gpio: _, spi_irq_gpio: _, vop2, scmi, now, hdmi, hdptx, next_net_poll, dirty, unknown } = self;
         snap::load_ram(r, ram)?;
         uart.load(r)?;
         mmc.load(r)?;
@@ -84,6 +84,7 @@ impl Machine {
     /// The machine as a snapshot file. An error when it has state that cannot be saved (a disk
     /// that writes through to its image).
     pub fn save(&self) -> Result<Vec<u8>, String> {
+        if self.soc.ext.is_some() { return Err("snapshots don't hold an RK3566 extension board's devices".into()); }
         snap::check_disk(self.soc.mmc.card.disk.as_deref())?;
         // the board's id is the snapshot's board: an Orange Pi 5's does not restore into a CM5
         Ok(snap::pack(self.board.id(), VERSION, &self.state()))
