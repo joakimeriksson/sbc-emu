@@ -44,6 +44,9 @@ const DEFAULT_RATE: u32 = 48_000;
 /// The rates ALSA uses; a master's divided clock is snapped to the nearest.
 const RATES: [u32; 18] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000];
 
+/// Stereo sound for the receive side: (frame rate, frames wanted, where they go).
+pub type LineIn = Box<dyn FnMut(u32, usize, &mut Vec<[i16; 2]>) + Send>;
+
 pub struct I2sTdm {
     txcr: u32,
     rxcr: u32,
@@ -61,6 +64,8 @@ pub struct I2sTdm {
     rx: VecDeque<u32>,
     /// Where received frames come from; None records silence.
     pub mic: Option<crate::mic::Mic>,
+    /// Received frames in stereo, before `mic`: a board's own analogue inputs.
+    pub line: Option<LineIn>,
     /// Virtual time (ns) up to which transmit and receive frames are accounted for.
     tx_to: u64,
     rx_to: u64,
@@ -92,6 +97,7 @@ impl Default for I2sTdm {
             rx_level: 0,
             rx: VecDeque::new(),
             mic: None,
+            line: None,
             tx_to: 0,
             rx_to: 0,
             rate: 0,
@@ -256,7 +262,19 @@ impl I2sTdm {
             // (no more frames than fill it)
             let n = due.min(FIFO_WORDS as u64) as usize;
             self.rx_level = (self.rx_level + words * n).min(FIFO_WORDS);
-            if let Some(mic) = self.mic.as_ref().filter(|_| n > 0) {
+            if let Some(line) = self.line.as_mut().filter(|_| n > 0) {
+                let (bits, mut frames) = ((self.rxcr & 0x1f) + 1, Vec::with_capacity(n));
+                line(self.rate, n, &mut frames);
+                frames.resize(n, [0; 2]);
+                for [l, r] in frames {
+                    if words == 1 {
+                        self.rx.push_back(u32::from(l as u16) | u32::from(r as u16) << 16);
+                    } else {
+                        self.rx.extend((0..words).map(|k| crate::mic::word(if k % 2 == 0 { l } else { r }, bits)));
+                    }
+                }
+                self.rx.truncate(FIFO_WORDS);
+            } else if let Some(mic) = self.mic.as_ref().filter(|_| n > 0) {
                 let (channels, bits) = (2 * (((self.rxcr >> 15) & 3) as usize + 1), (self.rxcr & 0x1f) + 1);
                 let packed = channels / 2 == words;
                 for s in crate::mic::samples(Some(mic), self.rate, n) {
@@ -303,6 +321,13 @@ impl I2sTdm {
         Some(self.tx_to + (self.tx.len() / self.tx_words()) as u64 * period)
     }
 
+    /// When the receive FIFO is full (virtual ns), while it records to DMA: the frames after that
+    /// are lost.
+    pub fn rx_full_at(&self) -> Option<u64> {
+        if self.xfer & XFER_RXS == 0 || self.dmacr & DMACR_RDE == 0 { return None; }
+        Some(self.rx_to + (FIFO_WORDS.saturating_sub(self.rx_level) / self.rx_words()) as u64 * self.period())
+    }
+
     /// When the next DMA request rises (virtual ns), while a direction runs.
     pub fn next_deadline(&self) -> Option<u64> {
         let period = self.period();
@@ -322,7 +347,7 @@ impl I2sTdm {
     }
 }
 
-emu_core::snap_struct!(I2sTdm { txcr, rxcr, ckr, dmacr, intcr, xfer, tdm_txcr, tdm_rxcr, clkdiv, tx, rx_level, tx_to, rx_to, rate, gain, frames, underruns } skip { capture, out, rx, mic });
+emu_core::snap_struct!(I2sTdm { txcr, rxcr, ckr, dmacr, intcr, xfer, tdm_txcr, tdm_rxcr, clkdiv, tx, rx_level, tx_to, rx_to, rate, gain, frames, underruns } skip { capture, out, rx, mic, line });
 
 #[cfg(test)]
 mod tests {
@@ -365,6 +390,26 @@ mod tests {
         i.write(CLR, 1, 0);
         assert_eq!(i.read(CLR), 0);
         assert_eq!(i.read(TXFIFOLR), 0);
+    }
+
+    /// A board's stereo input: left and right in turn, 32-bit words as the codec sends them; the
+    /// FIFO's full time is known.
+    #[test]
+    fn records_a_stereo_line_in() {
+        let mut n = 0i16;
+        let line: LineIn = Box::new(move |rate, count, out| { assert_eq!(rate, 44_100); for _ in 0..count { n += 1; out.push([n, -n]); } });
+        let mut i = I2sTdm { line: Some(line), ..I2sTdm::default() };
+        i.write(CLKDIV, 7, 0); // 22.5792 MHz / 8 / 64
+        i.write(CKR, 63, 0);
+        i.write(RXCR, 31, 0);
+        i.write(DMACR, DMACR_RDE | 15 << 16, 0);
+        i.write(XFER, XFER_RXS, 0);
+        i.update(0, 22_579_200, None);
+        assert_eq!(i.rx_full_at(), Some(16 * (1_000_000_000 / 44_100)));
+        let t = i.next_deadline().unwrap();
+        i.update(t, 22_579_200, None);
+        assert!(i.rx_request());
+        assert_eq!([i.read(RXDR), i.read(RXDR), i.read(RXDR)], [1 << 16, 0xffff_0000, 2 << 16]);
     }
 
     /// 44.1 kHz does not divide 98.304 MHz: the nearest divider is snapped back to it.

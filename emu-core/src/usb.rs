@@ -452,7 +452,7 @@ impl UsbDevice for Storage {
 
 /// The devices that exist, and which controller port each one is plugged into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum DevId { #[default] Keyboard, Tablet, Storage, Camera, Net, Serial, Audio }
+pub enum DevId { #[default] Keyboard, Tablet, Storage, Camera, Net, Serial, Audio, Other }
 
 #[derive(Default)]
 pub struct Devices {
@@ -463,6 +463,8 @@ pub struct Devices {
     pub net: Option<Net>,
     pub serial: Option<Serial>,
     pub audio: Option<Audio>,
+    /// a device from outside this crate (a board's own); not in snapshots
+    pub other: Option<Box<dyn UsbDevice + Send>>,
 }
 
 impl Devices {
@@ -475,6 +477,7 @@ impl Devices {
             DevId::Net => self.net.as_mut().map(|s| s as &mut dyn UsbDevice),
             DevId::Serial => self.serial.as_mut().map(|s| s as &mut dyn UsbDevice),
             DevId::Audio => self.audio.as_mut().map(|s| s as &mut dyn UsbDevice),
+            DevId::Other => self.other.as_mut().map(|s| s.as_mut() as &mut dyn UsbDevice),
         }
     }
 
@@ -488,6 +491,7 @@ impl Devices {
             DevId::Camera => self.camera.as_ref().is_some_and(|c| c.has_input()),
             DevId::Net => self.net.as_ref().is_some_and(|n| n.has_input()),
             DevId::Serial => self.serial.as_ref().is_some_and(|n| n.has_input()),
+            DevId::Other => self.other.as_ref().is_some_and(|n| n.has_input()),
             DevId::Audio => false, // isochronous: the host controller's clock paces it
         }
     }
@@ -527,7 +531,7 @@ impl UsbBus for RootPort<'_> {
 
 // ---------------------------------------------------------------------- snapshots
 
-crate::snap_enum!(DevId { Keyboard, Tablet, Storage, Camera, Net, Serial, Audio });
+crate::snap_enum!(DevId { Keyboard, Tablet, Storage, Camera, Net, Serial, Audio, Other });
 crate::snap_struct!(Std { address, pending_address, configured, pending_in });
 crate::snap_struct!(Keyboard { st, held, modifiers, events, last, leds });
 crate::snap_struct!(Tablet { st, events, last, state });
@@ -548,22 +552,22 @@ impl crate::snap::Snap for Storage {
 /// All of it, pending input included (`save_state` is the Pi 4's older format).
 impl crate::snap::Snap for Devices {
     fn save(&self, w: &mut crate::snap::W) {
-        let Self { kbd, tablet, storage, camera, net, serial, audio } = self;
+        let Self { kbd, tablet, storage, camera, net, serial, audio, other } = self;
         kbd.save(w); tablet.save(w);
         crate::snap::save_fitted(w, storage);
         // one flag for the devices this format leaves out (refused on load)
         // one byte: bit 0, the devices this format leaves out (refused on load); bit 1, a sound
         // card, whose state follows (a byte that was a bool: older snapshots read the same)
-        w.u8((camera.is_some() || net.is_some() || serial.is_some()) as u8 | (audio.is_some() as u8) << 1);
+        w.u8((camera.is_some() || net.is_some() || serial.is_some() || other.is_some()) as u8 | (audio.is_some() as u8) << 1);
         if let Some(a) = audio { a.save(w); }
     }
     fn load(&mut self, r: &mut crate::snap::R) -> Result<(), crate::snap::SnapError> {
-        let Self { kbd, tablet, storage, camera, net, serial, audio } = self;
+        let Self { kbd, tablet, storage, camera, net, serial, audio, other } = self;
         kbd.load(r)?; tablet.load(r)?;
         crate::snap::load_fitted(r, storage, "a USB stick (--usb-drive)")?;
         let flags = r.u8()?;
-        if flags & 1 != 0 || camera.is_some() || net.is_some() || serial.is_some() {
-            return Err(crate::snap::SnapError("the USB camera, Ethernet adapter and serial port are not in this snapshot format".into()));
+        if flags & 1 != 0 || camera.is_some() || net.is_some() || serial.is_some() || other.is_some() {
+            return Err(crate::snap::SnapError("the USB camera, Ethernet adapter, serial port and a board's own device are not in this snapshot format".into()));
         }
         if (flags & 2 != 0) != audio.is_some() {
             return Err(crate::snap::SnapError(format!("the snapshot is of a machine {} a USB sound card (this one: {})", if flags & 2 != 0 { "with" } else { "without" }, if audio.is_some() { "with" } else { "without" })));

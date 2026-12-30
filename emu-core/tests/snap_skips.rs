@@ -30,7 +30,7 @@ const APPROVED: &[(&str, &str, &str)] = &[
     ("rk3588", "Clock", "name"),                            // a constant of the board
     ("rk3588", "Gmac", "dma"),                              // a copy of `regs`' DMA registers, rebuilt by `after`
     ("rk3588", "Gpu", "cost_ns"),                           // always 0 between steps: charged to the core after each one
-    ("rk3588", "I2sTdm", "capture out rx mic"),             // --audio-out, what was recorded; the microphones' receive FIFO and their feed (live host input, refilled after a restore)
+    ("rk3588", "I2sTdm", "capture out rx mic line"),             // --audio-out, what was recorded; the microphones' receive FIFO and their feed (live host input, refilled after a restore)
     ("rk3588", "Machine", "board breakpoints dtb horizon mt multi"), // the snapshot's board tag (`pack`); the debugger's; the boot's; the run loop's stop for a co-simulation; threads and the choice to use them
     ("rk3588", "At24c32", "mem"),                           // the face board's EEPROM, written from --identity when the board is built
     ("rk3588", "DuckBoard", "identity"),                    // --identity, the factory's: read when the board is built

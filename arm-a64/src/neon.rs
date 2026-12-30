@@ -121,6 +121,7 @@ impl Cpu {
             else if !scalar && bits(i, 29, 21) == 0b001110000 && bit(i, 10) && !bit(i, 15) { self.copy(i) }
             else if !scalar && bits(i, 29, 21) == 0b101110000 && !bit(i, 15) && bit(i, 10) { self.ins_elem(i) }
             else if scalar && bits(i, 29, 21) == 0b011110000 && bits(i, 15, 10) == 0b000001 { self.scalar_dup(i) }
+            else if !scalar && bits(i, 23, 21) == 0b100 && bits(i, 15, 10) == 0b100101 { self.dot(i, None) }
             else if !scalar && !bit(i, 21) && !bit(i, 15) && bits(i, 11, 10) == 0b10 && !bit(i, 29) { self.permute(i) }
             else if !scalar && bits(i, 29, 21) & 0b111111001 == 0b101110000 && !bit(i, 10) && !bit(i, 15) { self.ext(i) }
             else if !scalar && !bit(i, 29) && bits(i, 23, 21) == 0 && bits(i, 11, 10) == 0 && !bit(i, 15) { self.tbl(i) }
@@ -805,6 +806,24 @@ impl Cpu {
         Some(Ok(()))
     }
 
+    // ================================================================== dot products
+    /// SDOT/UDOT: each word gets the sum of four byte products; with `index`, the second operand's
+    /// bytes are those of one of its words.
+    fn dot(&mut self, i: u32, index: Option<u32>) -> Option<Result<(), Trap>> {
+        if !self.profile.dotprod { return self.undef(); }
+        let (q, u) = (bit(i, 30), bit(i, 29));
+        let (n, m, rd) = (self.v[bits(i, 9, 5) as usize], self.v[bits(i, 20, 16) as usize], bits(i, 4, 0) as usize);
+        let d = self.v[rd];
+        let byte = |v: u128, k: u32| if u { el(v, 8, k) as i64 } else { sel(v, 8, k) };
+        let mut out = 0u128;
+        for w in 0..if q { 4 } else { 2 } {
+            let sum: i64 = (0..4).map(|b| byte(n, 4 * w + b) * byte(m, 4 * index.unwrap_or(w) + b)).sum();
+            set_el(&mut out, 32, w, (el(d, 32, w) as u32).wrapping_add(sum as u32) as u64);
+        }
+        self.v[rd] = out;
+        Some(Ok(()))
+    }
+
     // ================================================================== by element
     fn by_element(&mut self, i: u32, scalar: bool) -> Option<Result<(), Trap>> {
         let q = bit(i, 30) || scalar;
@@ -813,6 +832,7 @@ impl Cpu {
         let opc = bits(i, 15, 12);
         let (l, m_hi, h) = (bits(i, 21, 21), bits(i, 20, 20), bits(i, 11, 11));
         let (rd, rn) = (bits(i, 4, 0) as usize, bits(i, 9, 5) as usize);
+        if opc == 0b1110 && size == 2 && !scalar { return self.dot(i, Some((h << 1) | l)); }
         // FMLA/FMLS/FMUL/FMULX: single or double (L=0, and no .1D); half precision needs FEAT_FP16
         let fp_op = matches!((opc, u), (0b0001 | 0b0101 | 0b1001, false) | (0b1001, true));
         if fp_op && (size < 2 || (size == 3 && (l == 1 || (!scalar && !bit(i, 30))))) { return self.undef(); }
@@ -820,7 +840,7 @@ impl Cpu {
         let int_ok = match (opc, u) {
             (0b0011 | 0b0111 | 0b1011 | 0b1100 | 0b1101, false) => Some(true),
             (0b0010 | 0b0110 | 0b1010, _) | (0b1000, false) | (0b0000 | 0b0100, true) => Some(!scalar),
-            _ => None, // FP above; dot products, FCMLA, SQRDMLAH, FMLAL (not implemented or advertised)
+            _ => None, // FP above; FCMLA, SQRDMLAH, FMLAL (not implemented or advertised)
         };
         if int_ok.is_some_and(|ok| !ok || size == 0 || size == 3) { return self.undef(); }
         let fp = matches!(opc, 0b0001 | 0b0101 | 0b1001) && size >= 2;
