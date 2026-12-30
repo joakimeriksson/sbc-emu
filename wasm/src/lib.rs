@@ -1335,6 +1335,28 @@ pub unsafe extern "C" fn sbc_selftest_steps(code: *const u8, len: usize, jit: u3
     out.as_ptr()
 }
 
+#[cfg(target_arch = "wasm32")]
+mod a64_diff;
+/// `cases` random A64 programs of up to `len` instructions, interpreted and compiled
+/// (wasm/src/a64_diff.rs). `flags`: 1 FPCR.FZ, 2 as on a host with other NaNs. Returns the number
+/// that differ; the first one's description is at `sbc_report_ptr`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sbc_a64_jit_diff(cases: u32, len: u32, flags: u32, seed: f64) -> u32 {
+    arm_a64::wasm_jit_assume_foreign_nans(flags & 2 != 0);
+    let mut report = String::new();
+    let n = a64_diff::diff(cases, len, flags & 1 != 0, seed as u64, &mut report);
+    arm_a64::wasm_jit_assume_foreign_nans(false);
+    REPORT.with(|r| *r.borrow_mut() = report);
+    n
+}
+
+/// The page's engine has fused relaxed-SIMD multiply-adds: the A64 JIT may use them
+/// (`tools/wasm-relaxed-simd.mjs` has the check). Before the board is booted.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn sbc_jit_fused(on: u32) { arm_a64::wasm_jit_set_fused(on != 0); }
+
 // The A32/T32 JIT's random differential test (arm-a32/tests/jit_diff.rs), here with the
 // wasm backend: tools/wasm-a32-jit-diff.mjs runs it.
 #[path = "../../arm-a32/tests/common/jit_gen.rs"]

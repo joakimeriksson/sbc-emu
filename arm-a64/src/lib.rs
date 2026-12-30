@@ -9,7 +9,11 @@ pub mod fpu;
 pub mod jit;
 mod jit_wasm;
 #[cfg(target_arch = "wasm32")]
+mod jit_wasm_fp;
+#[cfg(target_arch = "wasm32")]
 pub use jit_wasm::resets as wasm_jit_resets;
+#[cfg(target_arch = "wasm32")]
+pub use jit_wasm_fp::{assume_foreign_nans as wasm_jit_assume_foreign_nans, set_fused as wasm_jit_set_fused};
 pub mod mmu;
 mod neon;
 mod simd;

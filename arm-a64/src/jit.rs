@@ -494,6 +494,9 @@ fn code_hash(cpu: &Cpu, pa: u64) -> u64 {
 /// it to the interpreter, which takes the trap, so such blocks differ from those that zero
 /// natively). All of these change only through instructions that end the chain.
 fn key(pa: u64, cpu: &Cpu) -> u64 {
+    // the browser's code is made for the FPCR's mode too (`wasm_fp_mode`)
+    #[cfg(target_arch = "wasm32")]
+    let pa = pa | cpu.wasm_fp_mode() << 53;
     pa | ((cpu.el as u64) << 56) | ((cpu.spsel as u64) << 58) | (((cpu.sys.cpacr_el1 >> 20) & 3) << 59) | ((cpu.el0_zva_prohibited() as u64) << 61)
 }
 
@@ -623,7 +626,7 @@ struct VOp { shift: u32, width: u32, count: u32 }
 /// (mixed general/vector register instructions, loads/stores, anything else).
 /// LD1/ST1 {Vt.<T>}, [Xn] or [Xn], #8/#16 with one register: on a little-endian machine the
 /// bytes land exactly as LDR/STR Qt (Dt for 64-bit vectors) of the same address would put them.
-fn ld1_as_ldr(i: u32) -> Option<u32> {
+pub(crate) fn ld1_as_ldr(i: u32) -> Option<u32> {
     let (q, load, rn, rt) = (i >> 30 & 1, i >> 22 & 1 != 0, (i >> 5) & 31, i & 31);
     let base = i & 0xbfbf_f000; // without Q, L
     let (post, rm) = (i >> 23 & 1 != 0, (i >> 16) & 31);
@@ -1221,7 +1224,8 @@ impl Cpu {
             if self.pc != after.2 { diffs.push(format!("pc: jit {:#x} interp {:#x}", after.2, self.pc)); }
             if (self.el, self.spsel, self.daif) != after.7 { diffs.push(format!("el/spsel/daif: jit {:?} interp {:?}", after.7, (self.el, self.spsel, self.daif))); }
             if self.nzcv != after.3 { diffs.push(format!("nzcv: jit {:#x} interp {:#x}", after.3, self.nzcv)); }
-            if self.fpsr != fpsr_after { diffs.push(format!("fpsr: jit {fpsr_after:#x} interp {:#x}", self.fpsr)); }
+            // (compiled code in the browser raises no FPSR flags)
+            if self.fpsr != fpsr_after && !cfg!(target_arch = "wasm32") { diffs.push(format!("fpsr: jit {fpsr_after:#x} interp {:#x}", self.fpsr)); }
             for k in 0..32 { if self.v[k] != after.5[k] { diffs.push(format!("v{k} differs")); } }
             for (off, bytes) in &wrote {
                 // SAFETY: inside guest RAM
