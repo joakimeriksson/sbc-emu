@@ -40,17 +40,21 @@ pub(crate) fn reset() {
 /// code in the same table, compiles again after that.
 pub fn resets() -> u32 { RESETS.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// Interpreter for one instruction (called by generated code through the table).
+/// Interpreter for the instruction at `pc` (called by generated code through the table), which
+/// has not counted the `pending` instructions before it yet: `instret` is right while it runs and
+/// when the block is left, and put back when it goes on (the block counts them all at its end).
 /// 0 = continue, 1 = leave the block (pc set), 2 = trap stored in jit_trap.
-unsafe extern "C" fn h_step(cpu: *mut Cpu, expect_next: u64) -> u32 {
+unsafe extern "C" fn h_step(cpu: *mut Cpu, pc: u64, pending: u32) -> u32 {
     let cpu = &mut *cpu;
+    cpu.pc = pc;
+    cpu.instret += pending as u64;
     if super::jit::PROFILE.load(std::sync::atomic::Ordering::Relaxed) { super::jit::profile_fallback(cpu); }
     let bus = &mut *cpu.jit_bus.expect("bus");
     let r = cpu.exec_one(bus);
     // as the native h_step: system/branch-register instructions and device accesses stop chaining
     if super::jit::is_block_end(cpu.cur_insn) { cpu.chain_stop = true; }
     match r {
-        Ok(()) => if cpu.pc == expect_next && !cpu.chain_stop { 0 } else { 1 },
+        Ok(()) => if cpu.pc == pc + 4 && !cpu.chain_stop { cpu.instret -= pending as u64 + 1; 0 } else { 1 },
         Err(t) => { cpu.jit_trap = Some(t); 2 }
     }
 }
@@ -95,10 +99,13 @@ pub(crate) const V128: u8 = 0x7b;
 pub(crate) enum Form { V, S, D }
 
 /// The guest registers kept in wasm locals within one basic block. A local is read from `Cpu` at
-/// its first use; changed ones are written back before the interpreter runs an instruction and
-/// where the basic block ends. Each guest register has the same local in the whole region.
+/// its first use. A general register that changes is written to `Cpu` at once too, so nothing has
+/// to be saved where a block is left or the interpreter runs an instruction (that code would be
+/// at every load and store); changed V registers are written back there (`store_dirty`): FP code
+/// has fewer such places and more values that are never needed. Each guest register has the same
+/// local in the whole region.
 #[derive(Clone, Copy, Default)]
-struct XReg { local: u32, valid: bool, dirty: bool }
+struct XReg { local: u32, valid: bool }
 #[derive(Clone, Copy, Default)]
 struct VReg {
     /// locals of the three forms (0: none yet), and which hold the register's bits
@@ -119,7 +126,7 @@ pub(crate) enum Flags { Mem, Local, Sub(bool), Logic(bool), F32, F64 }
 pub(crate) enum Dst { X(u32), V(u32, Form) }
 
 pub(crate) struct W { pub(crate) c: Vec<u8>, off_x: u32, off_sp_slot: u32, off_pc: u32, off_nzcv: u32, off_instret: u32, pending: u64, step_idx: u32,
-           off_utlb: u32, off_ram: u32, off_excl: u32, el: u8, off_sp0: u32, off_tpidr: u32, off_v: u32,
+           off_utlb: u32, off_ram: u32, off_excl: u32, el: u8, off_sp0: u32, off_tpidr: u32, off_v: u32, off_excl_addr: u32, off_daif: u32, off_irq: u32, off_fiq: u32, off_stop: u32, v81: bool, zva: bool,
            /** basic blocks of the region (start pcs; index = dispatch value) */ region: Vec<u64>,
            /** the basic block being emitted */ cur_bb: usize, off_chain_until: u32,
            /** types of all locals */ locals: Vec<u8>,
@@ -164,7 +171,13 @@ impl W {
         if r == 31 && !sp { self.op(0x1a); return; }
         let l = self.x_local(r);
         self.lset(l);
-        (self.x[r as usize].valid, self.x[r as usize].dirty) = (true, true);
+        self.wrote_x(r);
+    }
+    /// the local of guest register r (31: SP) has a new value
+    fn wrote_x(&mut self, r: u32) {
+        let (l, o) = (self.x_local(r), self.x_off(r));
+        self.lget(L_CPU); self.lget(l); self.op(0x37); uleb(&mut self.c, 3); uleb(&mut self.c, o as u64);
+        self.x[r as usize].valid = true;
     }
     pub(crate) fn simd(&mut self, op: u32) { self.op(0xfd); uleb(&mut self.c, op as u64); }
     pub(crate) fn v128c(&mut self, v: u128) { self.simd(12); self.c.extend_from_slice(&v.to_le_bytes()); }
@@ -222,7 +235,6 @@ impl W {
     /// Emit the stores of everything changed; the state here stays as it is.
     fn store_dirty(&mut self) {
         for r in 0..32 {
-            if self.x[r].dirty { let (l, o) = (self.x[r].local, self.x_off(r as u32)); self.lget(L_CPU); self.lget(l); self.op(0x37); uleb(&mut self.c, 3); uleb(&mut self.c, o as u64); }
             let v = self.v[r];
             let o = (self.off_v + 16 * r as u32) as u64;
             match v.dirty {
@@ -245,12 +257,11 @@ impl W {
     /// Write everything back, NZCV apart (`store_flags`).
     fn flush_regs(&mut self) {
         self.store_dirty();
-        for x in self.x.iter_mut() { x.dirty = false; }
         for v in self.v.iter_mut() { v.dirty = None; }
     }
     /// The interpreter may have changed anything: read it again.
     fn forget(&mut self) {
-        for x in self.x.iter_mut() { (x.valid, x.dirty) = (false, false); }
+        for x in self.x.iter_mut() { x.valid = false; }
         for v in self.v.iter_mut() { (v.valid, v.flushed, v.dirty) = ([false; 3], [false; 3], None); }
         (self.flags, self.flags_dirty) = (Flags::Mem, false);
     }
@@ -260,12 +271,8 @@ impl W {
     pub(crate) fn slow_path(&mut self, pc: u64, dst: &[Dst]) {
         self.store_dirty();
         self.store_flags();
-        let p = self.pending;
-        if p != 0 { self.add_instret(p as i64); }
-        self.set_pc(pc);
         self.call_step(pc);
         self.leave_unless_ok();
-        self.add_instret(-(p as i64) - 1);
         for &d in dst {
             match d {
                 Dst::X(r) => { let (l, o) = (self.x_local(r), self.x_off(r)); self.load64(o); self.lset(l); }
@@ -276,7 +283,8 @@ impl W {
     fn add_instret(&mut self, n: i64) { self.lget(L_CPU); self.load64(self.off_instret); self.i64c(n); self.op(0x7c); self.op(0x37); uleb(&mut self.c, 3); uleb(&mut self.c, self.off_instret as u64); }
     fn call_step(&mut self, pc: u64) {
         self.lget(L_CPU);
-        self.i64c((pc + 4) as i64);
+        self.i64c(pc as i64);
+        self.i32c(self.pending as i32);
         self.i32c(self.step_idx as i32);
         self.op(0x11); uleb(&mut self.c, 1); self.op(0x00); // call_indirect (type 1) table 0
         self.lset(L_ST);
@@ -299,7 +307,7 @@ impl W {
     /// is a branch back to the dispatch loop while the budget lasts; `nest` = structured blocks
     /// opened since the basic block's start.
     fn exit_const(&mut self, target: u64, nest: u32) {
-        debug_assert!(self.x.iter().all(|x| !x.dirty) && self.v.iter().all(|v| v.dirty.is_none()));
+        debug_assert!(self.v.iter().all(|v| v.dirty.is_none()));
         if !self.flags_dead.contains(&target) { self.store_flags(); }
         if let Some(k) = self.region.iter().position(|&s| s == target) {
             self.load64(self.off_instret); self.load64(self.off_chain_until); self.op(0x54); // i64.lt_u
@@ -452,6 +460,13 @@ impl Cpu {
             cur_bb: 0,
             off_chain_until: std::mem::offset_of!(Cpu, chain_until) as u32,
             off_v: std::mem::offset_of!(Cpu, v) as u32,
+            off_excl_addr: std::mem::offset_of!(Cpu, excl_addr) as u32,
+            off_daif: std::mem::offset_of!(Cpu, daif) as u32,
+            off_irq: std::mem::offset_of!(Cpu, irq) as u32,
+            off_fiq: std::mem::offset_of!(Cpu, fiq) as u32,
+            off_stop: std::mem::offset_of!(Cpu, chain_stop) as u32,
+            v81: self.profile.v81_atomics,
+            zva: self.el != 0 || !self.el0_zva_prohibited(),
             locals: FIXED.to_vec(), x: Default::default(), v: Default::default(), flags: Flags::Mem, flags_dirty: false, temps: Vec::new(), flags_dead: Vec::new(),
             fz: self.fpcr >> 24 & 1 != 0,
         };
@@ -530,17 +545,17 @@ impl Cpu {
                 // interpret this instruction
                 w.flush_regs();
                 w.store_flags();
-                w.flush_instret();
-                w.set_pc(pc);
                 w.call_step(pc);
                 w.forget();
                 if super::jit::is_block_end(i) {
-                    // 2 -> trap (1), otherwise leave (0)
+                    // 2 -> trap (1), otherwise leave (0); the helper has counted
+                    w.pending = 0;
                     w.lget(L_ST); w.i32c(2); w.op(0x46); w.op(0x0f); // return (st == 2)
                     ended = true;
                     break;
                 }
                 w.leave_unless_ok();
+                w.pending += 1;
             }
             pc += 4;
             a += 4;
@@ -589,6 +604,29 @@ impl Cpu {
         if let Some(off) = mrs {
             if rd != 31 { w.load64(off); w.set_x(rd, false, true); }
             return true;
+        }
+        if self.el == 1 {
+            let store = |w: &mut W| { w.lset(L_ST); w.lget(L_CPU); w.lget(L_ST); w.op(0x36); uleb(&mut w.c, 2); uleb(&mut w.c, w.off_daif as u64); };
+            let imm = (bits(i, 11, 8) << 6) as i32;
+            let unmasks = match i {
+                // MRS DAIF
+                _ if i & !31 == 0xd53b_4220 => { if rd != 31 { w.load32(w.off_daif); w.op(0xad); w.set_x(rd, false, true); } return true; }
+                // MSR DAIFSet, DAIFClr, DAIF
+                _ if i & 0xffff_f0ff == 0xd503_40df => { w.load32(w.off_daif); w.i32c(imm); w.op(0x72); store(w); return true; }
+                _ if i & 0xffff_f0ff == 0xd503_40ff => { w.load32(w.off_daif); w.i32c(!imm); w.op(0x71); store(w); true }
+                _ if i & !31 == 0xd51b_4220 => { w.get_x(rd, false); w.op(0xa7); w.i32c(0x3c0); w.op(0x71); store(w); true }
+                _ => false,
+            };
+            if unmasks {
+                // an interrupt that waits is taken after this instruction: leave for it
+                for o in [w.off_irq, w.off_fiq] { w.lget(L_CPU); w.op(0x2d); w.c.push(0); uleb(&mut w.c, o as u64); }
+                w.op(0x72); w.op(0x04); w.op(0x40);
+                w.store_dirty(); w.store_flags(); w.add_instret(w.pending as i64 + 1); w.set_pc(pc + 4);
+                w.lget(L_CPU); w.i32c(1); w.op(0x3a); w.c.push(0); uleb(&mut w.c, w.off_stop as u64);
+                w.ret(0);
+                w.op(0x0b);
+                return true;
+            }
         }
         // ADD/SUB (extended register)
         if bits(i, 28, 24) == 0b01011 && bit(i, 21) && bits(i, 23, 22) == 0 {
@@ -1030,6 +1068,8 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
     // the lane (or 255: all, LD1R) of a single-structure access
     let mut lane = None;
     let mut simd = false;
+    // LDXR/STXR (with the status register), and accesses that must be aligned
+    let (mut excl, mut aligned, mut zva) = (None, false, false);
     if bits(i, 29, 27) == 0b111 && !bit(i, 26) && !bit(i, 25) {
         let s = bits(i, 31, 30);
         let (ld, sg) = match (s, bits(i, 23, 22)) { (_, 0) => (false, 0), (_, 1) => (true, 0), (3, _) => return false, (2, 3) => return false, (_, 2) => (true, 64), _ => (true, 32) };
@@ -1067,7 +1107,25 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
         lane = Some(ln);
         (sz, load, pair, imm, regoff, mode) = (sc, bit(i, 22), false, if bit(i, 23) { 1 << sc } else { 0 }, None, bit(i, 23) as u8);
         (sign, rt2, simd) = (0, 0, true);
+    } else if bits(i, 29, 24) == 0b001000 && !bit(i, 21) && bits(i, 14, 10) == 31 && (bit(i, 23) || !bit(i, 22) || bits(i, 20, 16) == 31) && (!bit(i, 23) || bits(i, 20, 16) == 31) {
+        // LDXR, LDAXR, STXR, STLXR; LDAR, STLR and the LO forms (bit 23): on one core plain accesses
+        if !bit(i, 23) { excl = Some(bits(i, 20, 16)); }
+        (sz, load, sign, pair, rt2, imm, regoff, mode) = (bits(i, 31, 30), bit(i, 22), 0, false, 0, 0, None, 0);
+        aligned = true;
+    } else if w.v81 && i & 0x3fff_fc00 == 0x38bf_c000 {
+        // LDAPR
+        (sz, load, sign, pair, rt2, imm, regoff, mode) = (bits(i, 31, 30), true, 0, false, 0, 0, None, 0);
+        aligned = true;
+    } else if w.zva && i & 0xffff_ffe0 == 0xd50b_7420 {
+        // DC ZVA, Xt: a store of 64 zero bytes to the block that holds the address
+        let rt = i & 31;
+        if verify || rt == 31 { return false; }
+        zva = true;
+        (sz, load, sign, pair, rt2, imm, regoff, mode) = (0, false, 0, false, 0, 0, None, 0);
+        w.get_x(rt, false); w.i64c(!63); w.op(0x83); w.lset(L_B);
     } else { return false; }
+    let rt = if zva { 31 } else { rt };
+    if excl.is_some_and(|s| !load && s != 31 && (s == rn || s == rt)) { return false; }
     if !simd && mode != 0 && rn != 31 && (rn == rt || (pair && rn == rt2)) { return false; }
     if verify && !load { return false; } // verify mode logs every store in the interpreter
     let size = 1u64 << sz;
@@ -1080,6 +1138,7 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
         else if !load { w.get_x(r, false); w.op(0x1a); }
     }
     // L_A = base, L_B = address of the access
+    if !zva {
     w.get_x(rn, true); w.lset(L_A);
     w.lget(L_A);
     if let Some((rm, opt, sh)) = regoff {
@@ -1089,6 +1148,7 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
         w.op(0x7c);
     } else if mode != 1 && imm != 0 { w.i64c(imm); w.op(0x7c); }
     w.lset(L_B);
+    }
     // tag check and page-crossing check -> i32 condition
     let k = if load { 1 } else { 2 };
     // L_ST = &utlb[k][uti(va)] - cpu offset (an i32 address)
@@ -1096,13 +1156,21 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
     w.lget(L_CPU); w.lget(L_B); if UTLB_HASH { w.lget(L_B); w.i64c(8); w.op(0x88); w.op(0x85); } w.i64c(12); w.op(0x88); w.op(0xa7); w.i32c(UT as i32 / 2 - 1); w.op(0x71); w.i32c(5); w.op(0x74); w.op(0x6a); w.lset(L_ST); // way 0 of the set
     w.lget(L_B); w.i64c(12); w.op(0x88); if w.el != 0 { w.i64c(((w.el as u64) << 60) as i64); w.op(0x84); }
     w.lget(L_ST); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, ent as u64); w.op(0x51); // eq
-    if span > 1 { w.lget(L_B); w.op(0xa7); w.i32c(0xfff); w.op(0x71); w.i32c(0x1000 - span as i32); w.op(0x4d); w.op(0x71); } // no crossing
-    if !load { w.load64(w.off_excl); w.op(0x50); w.op(0x71); }
+    if aligned { if sz > 0 { w.lget(L_B); w.i64c(size as i64 - 1); w.op(0x83); w.op(0x50); w.op(0x71); } }
+    else if span > 1 { w.lget(L_B); w.op(0xa7); w.i32c(0xfff); w.op(0x71); w.i32c(0x1000 - span as i32); w.op(0x4d); w.op(0x71); } // no crossing
+    match excl {
+        // the monitor is armed for this block of 64 bytes
+        Some(_) if !load => { w.load64(w.off_excl); w.load64(w.off_excl_addr); w.lget(L_B); w.op(0x85); w.i64c(6); w.op(0x88); w.op(0x50); w.op(0xad); w.op(0x83); w.op(0xa7); w.op(0x71); }
+        _ if !load => { w.load64(w.off_excl); w.op(0x50); w.op(0x71); }
+        _ => {}
+    }
     w.op(0x04); w.op(0x40); // if fast
     // host address (i32) in L_ST: ram + (PA - VA of the page) + va
     w.load32(w.off_ram);
     w.lget(L_ST); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, ent as u64 + 8); w.lget(L_B); w.op(0x7c); w.op(0xa7);
     w.op(0x6a); w.lset(L_ST);
+    if zva { for k in 0..4u64 { w.lget(L_ST); w.v128c(0); w.simd(11); uleb(&mut w.c, 0); uleb(&mut w.c, 16 * k); } }
+    let regs = if zva { Vec::new() } else { regs };
     let mem = |w: &mut W, off: u64| { uleb(&mut w.c, 0); uleb(&mut w.c, off); };
     let mut dst = Vec::new();
     for &(r, off) in &regs {
@@ -1137,7 +1205,7 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
                 w.op(match (sz, sign != 0) { (0, false) => 0x31, (0, true) => 0x30, (1, false) => 0x33, (1, true) => 0x32, (2, false) => 0x35, (2, true) => 0x34, _ => 0x29 });
                 mem(w, off);
                 if sign == 32 { w.mask32(false); }
-                if r != 31 { let l = w.x_local(r); w.lset(l); dst.push(Dst::X(r)); } else { w.op(0x1a); }
+                if r != 31 { let l = w.x_local(r); w.lset(l); w.wrote_x(r); dst.push(Dst::X(r)); } else { w.op(0x1a); }
             }
             (false, false) => {
                 w.lget(L_ST);
@@ -1147,11 +1215,19 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
             }
         }
     }
+    if let Some(s) = excl {
+        if load { w.lget(L_B); w.store64(w.off_excl_addr); w.i64c(1); w.store64(w.off_excl); }
+        else {
+            w.i64c(0); w.store64(w.off_excl);
+            if s != 31 { let l = w.x_local(s); w.i64c(0); w.lset(l); w.wrote_x(s); dst.push(Dst::X(s)); }
+        }
+    }
     // base writeback
     if mode != 0 {
         let l = w.x_local(rn);
         if mode == 1 { w.lget(L_A); w.i64c(imm); w.op(0x7c); } else { w.lget(L_B); }
         w.lset(l);
+        w.wrote_x(rn);
         dst.push(Dst::X(rn));
     }
     w.op(0x05); // else: the interpreter
@@ -1159,7 +1235,7 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
     w.op(0x0b);
     for d in dst {
         match d {
-            Dst::X(r) => (w.x[r as usize].valid, w.x[r as usize].dirty) = (true, true),
+            Dst::X(r) => w.x[r as usize].valid = true,
             Dst::V(r, f) => w.wrote_v(r, f),
         }
     }
@@ -1170,8 +1246,8 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
 fn assemble(body: &[u8], locals: &[u8]) -> Vec<u8> {
     let mut m = b"\0asm\x01\0\0\0".to_vec();
     let section = |m: &mut Vec<u8>, id: u8, payload: &[u8]| { m.push(id); uleb(m, payload.len() as u64); m.extend_from_slice(payload); };
-    // types: 0 = (i32) -> i32 (the block), 1 = (i32, i64) -> i32 (h_step)
-    section(&mut m, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
+    // types: 0 = (i32) -> i32 (the block), 1 = (i32, i64, i32) -> i32 (h_step)
+    section(&mut m, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f]);
     // imports: env.memory (min 0), env.table (funcref, min 0)
     let mut imp = vec![2];
     for (name, desc) in [("memory", &[0x02u8, 0x00, 0x00][..]), ("table", &[0x01u8, 0x70, 0x00, 0x00][..])] {

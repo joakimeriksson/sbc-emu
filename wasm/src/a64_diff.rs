@@ -84,6 +84,12 @@ fn instruction(r: &mut Rng, fp_only: bool) -> u32 {
                 _ => 0x0d00_0000 | r.bits(1) << 30 | r.bits(1) << 22 | (r.bits(6) & 0x37) << 10 | 1 << 5 | rt,
             }
         }
+        // exclusive and ordered accesses (unpredictable where a register is used twice), DC ZVA
+        10 if r.bits(1) == 0 => {
+            if r.below(8) == 0 { return 0xd50b_7421; }
+            let w = 0x0800_7c20 | r.bits(2) << 30 | r.bits(1) << 15;
+            match r.below(4) { 0 => w | 0x009f_8000 | r.bits(1) << 22 | gd(r), 1 => w | 0x005f_0000 | gd(r), 2 => 0x38bf_c020 | r.bits(2) << 30 | gd(r), _ => w | 3 << 16 | [0, 4, 5, 31][r.below(4) as usize] }
+        }
         10 => 0x3800_0000 | r.bits(2) << 30 | r.bits(2) << 22 | r.bits(6) << 12 | 1 << 5 | gd(r), // LDUR, STUR
         11 => 0x2900_0000 | r.below(3) as u32 * 0x4000_0000 | r.bits(1) << 22 | r.bits(4) << 15 | gd(r) << 10 | 1 << 5 | gd(r),
         // forward branches over one or two instructions
@@ -107,6 +113,7 @@ fn run(code: &[u32], s: &State, jit: bool) -> Result<State, String> {
     ram.mem[DATA as usize..DATA as usize + s.data.len()].copy_from_slice(&s.data);
     let mut c = Cpu::new();
     c.brk_to_host = true;
+    c.profile.v81_atomics = true;
     (c.el, c.pc, c.nzcv, c.fpcr) = (1, CODE, s.nzcv, s.fpcr);
     c.sys.cpacr_el1 = 3 << 20;
     (c.x, c.v, c.sp[1]) = (s.x, s.v, s.sp);

@@ -1126,9 +1126,13 @@ impl Cpu {
         // wasm: chain in Rust (native code chains through its own dispatcher): the next block
         // from the front cache while the budget lasts and nothing needs the machine
         #[cfg(target_arch = "wasm32")]
-        while r == 0 && !self.chain_stop && self.instret < self.chain_until {
-            let Some(g) = self.front_block() else { break };
-            r = unsafe { g(self as *mut Cpu) };
+        {
+            // (what `key` adds to the address changes only where the chain ends)
+            let state = key(0, self);
+            while r == 0 && !self.chain_stop && self.instret < self.chain_until {
+                let Some(g) = self.front_block(state) else { break };
+                r = unsafe { g(self as *mut Cpu) };
+            }
         }
         self.jit_bus = None;
         if let Some(j) = self.jit.as_mut() { j.execs += 1; j.exec_insns += self.instret - i0; }
@@ -1163,11 +1167,11 @@ impl Cpu {
     /// The compiled block for the current pc if the front cache has it.
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
-    fn front_block(&self) -> Option<BlockFn> {
+    fn front_block(&self, state: u64) -> Option<BlockFn> {
         if self.pc & 3 != 0 { return None; }
         let e = self.utlb[0][crate::cpu::uti(self.pc)];
         if e.0 != crate::cpu::utag(self.pc, self.el as u64) { return None; }
-        let kk = key(e.1 | (self.pc & 0xfff), self);
+        let kk = e.1 | (self.pc & 0xfff) | state;
         let jit = self.jit.as_ref()?;
         let fe = jit.front[((self.pc ^ (self.pc >> 14)) as usize >> 2) & (FRONT - 1)];
         // SAFETY: front entries are only filled from `blocks`, which hold published code
