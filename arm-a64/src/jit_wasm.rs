@@ -86,8 +86,9 @@ const L_IDX: u32 = 8; // i32: the region's next basic block
 const L_NZ: u32 = 9; // i32: NZCV
 const L_FA: u32 = 10; // i64: the operands (or the result) the lazy flags come from
 const L_FB: u32 = 11;
+const L_IC: u32 = 12; // i64: the guest's instret (in `Cpu` only at calls and exits)
 /// types of the locals above
-const FIXED: [u8; 11] = [I64, I64, I64, I32, I64, I64, I64, I32, I32, I64, I64];
+const FIXED: [u8; 12] = [I64, I64, I64, I32, I64, I64, I64, I32, I32, I64, I64, I64];
 pub(crate) const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
 pub(crate) const F32: u8 = 0x7d;
@@ -125,14 +126,35 @@ pub(crate) enum Flags { Mem, Local, Sub(bool), Logic(bool), F32, F64 }
 #[derive(Clone, Copy)]
 pub(crate) enum Dst { X(u32), V(u32, Form) }
 
+/// Which locals hold their guest register's value at some point of the region (a bit a register):
+/// general registers, the three forms of the V registers, and those known to be flushed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Valid { x: u32, v: [u32; 3], flushed: [u32; 3] }
+impl Valid {
+    const NONE: Valid = Valid { x: 0, v: [0; 3], flushed: [0; 3] };
+    const ALL: Valid = Valid { x: !0, v: [!0; 3], flushed: [!0; 3] };
+    fn and(self, o: Valid) -> Valid { Valid { x: self.x & o.x, v: std::array::from_fn(|k| self.v[k] & o.v[k]), flushed: std::array::from_fn(|k| self.flushed[k] & o.flushed[k]) } }
+    /// valid either way: (at the end of a block that writes) what the block left, and of what was
+    /// valid before it only registers it has not written
+    fn after(self, end: &End) -> Valid {
+        if end.forgot { return end.valid; }
+        Valid { x: self.x | end.valid.x, v: std::array::from_fn(|k| end.valid.v[k] | self.v[k] & !end.wrote_v), flushed: std::array::from_fn(|k| end.valid.flushed[k] | self.flushed[k] & !end.wrote_v) }
+    }
+}
+/// How a basic block compiled with nothing valid at its start ends.
+#[derive(Clone, Copy)]
+struct End { valid: Valid, wrote_v: u32, forgot: bool }
+
 pub(crate) struct W { pub(crate) c: Vec<u8>, off_x: u32, off_sp_slot: u32, off_pc: u32, off_nzcv: u32, off_instret: u32, pending: u64, step_idx: u32,
-           off_utlb: u32, off_ram: u32, off_excl: u32, el: u8, off_sp0: u32, off_tpidr: u32, off_v: u32, off_excl_addr: u32, off_daif: u32, off_irq: u32, off_fiq: u32, off_stop: u32, v81: bool, zva: bool,
+           off_utlb: u32, ram: u64, off_excl: u32, el: u8, off_sp0: u32, off_tpidr: u32, off_v: u32, off_excl_addr: u32, off_daif: u32, off_irq: u32, off_fiq: u32, off_stop: u32, v81: bool, zva: bool,
            /** basic blocks of the region (start pcs; index = dispatch value) */ region: Vec<u64>,
            /** the basic block being emitted */ cur_bb: usize, off_chain_until: u32,
            /** types of all locals */ locals: Vec<u8>,
            x: [XReg; 32], v: [VReg; 32], flags: Flags, flags_dirty: bool, temps: Vec<(u8, u32, u32)>,
            /** region basic blocks that set NZCV before anything reads it */ flags_dead: Vec<u64>,
-           pub(crate) fz: bool }
+           pub(crate) fz: bool,
+           /** the V registers written, and whether the interpreter ran, in this basic block */ wrote: u32, forgot: bool,
+           /** (from, to): control flow inside the region */ edges: Vec<(usize, usize)> }
 
 impl W {
     pub(crate) fn op(&mut self, b: u8) { self.c.push(b); }
@@ -228,6 +250,7 @@ impl W {
         let v = &mut self.v[r as usize];
         (v.valid, v.flushed, v.dirty) = ([false; 3], [false; 3], Some(f));
         v.valid[f as usize] = true;
+        self.wrote |= 1 << r;
     }
     pub(crate) fn set_flushed(&mut self, r: u32, f: Form) { self.v[r as usize].flushed[f as usize] = true; }
     pub(crate) fn is_flushed(&self, r: u32, f: Form) -> bool { self.v[r as usize].flushed[f as usize] }
@@ -264,6 +287,25 @@ impl W {
         for x in self.x.iter_mut() { x.valid = false; }
         for v in self.v.iter_mut() { (v.valid, v.flushed, v.dirty) = ([false; 3], [false; 3], None); }
         (self.flags, self.flags_dirty) = (Flags::Mem, false);
+        self.forgot = true;
+    }
+    fn valid(&self) -> Valid {
+        let m = |f: &dyn Fn(usize) -> bool| (0..32).filter(|&r| f(r)).fold(0u32, |m, r| m | 1 << r);
+        Valid { x: m(&|r| self.x[r].valid), v: std::array::from_fn(|k| m(&|r| self.v[r].valid[k])), flushed: std::array::from_fn(|k| m(&|r| self.v[r].flushed[k])) }
+    }
+    /// The start of a basic block where the locals of `v` are valid.
+    fn begin(&mut self, v: Valid) {
+        for r in 0..32u32 {
+            if v.x >> r & 1 != 0 { self.x_local(r); }
+            self.x[r as usize].valid = v.x >> r & 1 != 0;
+            for (k, f) in [Form::V, Form::S, Form::D].into_iter().enumerate() {
+                if v.v[k] >> r & 1 != 0 { self.v_local(r, f); }
+                self.v[r as usize].valid[k] = v.v[k] >> r & 1 != 0;
+                self.v[r as usize].flushed[k] = (v.flushed[k] & v.v[k]) >> r & 1 != 0;
+            }
+            self.v[r as usize].dirty = None;
+        }
+        (self.flags, self.flags_dirty, self.wrote, self.forgot) = (Flags::Mem, false, 0, false);
     }
     /// The interpreter for the instruction at `pc`, on a path beside the generated code: what
     /// was changed is written back first, `dst` is read into its locals after, and nothing here
@@ -280,8 +322,10 @@ impl W {
             }
         }
     }
-    fn add_instret(&mut self, n: i64) { self.lget(L_CPU); self.load64(self.off_instret); self.i64c(n); self.op(0x7c); self.op(0x37); uleb(&mut self.c, 3); uleb(&mut self.c, self.off_instret as u64); }
+    fn add_instret(&mut self, n: i64) { self.lget(L_IC); self.i64c(n); self.op(0x7c); self.lset(L_IC); }
+    fn store_instret(&mut self) { self.lget(L_CPU); self.lget(L_IC); self.op(0x37); uleb(&mut self.c, 3); uleb(&mut self.c, self.off_instret as u64); }
     fn call_step(&mut self, pc: u64) {
+        self.store_instret();
         self.lget(L_CPU);
         self.i64c(pc as i64);
         self.i32c(self.pending as i32);
@@ -303,21 +347,29 @@ impl W {
     }
     fn set_pc(&mut self, pc: u64) { self.i64c(pc as i64); self.store64(self.off_pc); }
     fn ret(&mut self, status: i32) { self.i32c(status); self.op(0x0f); }
-    /// Leave the basic block for constant `target` (instret flushed). A target inside the region
-    /// is a branch back to the dispatch loop while the budget lasts; `nest` = structured blocks
-    /// opened since the basic block's start.
-    fn exit_const(&mut self, target: u64, nest: u32) {
+    /// Leave the region: everything is in `Cpu`.
+    fn leave(&mut self) { self.store_instret(); self.ret(0); }
+    /// Leave the basic block for constant `target` (V registers written back, instructions
+    /// counted). In the region, forward: straight to it (nothing at all if it is `next`: the code
+    /// that follows); backward: through the dispatch loop, while the budget lasts. `nest` =
+    /// structured blocks opened since the basic block's start.
+    fn exit_const(&mut self, target: u64, nest: u32, next: bool) {
         debug_assert!(self.v.iter().all(|v| v.dirty.is_none()));
         if !self.flags_dead.contains(&target) { self.store_flags(); }
         if let Some(k) = self.region.iter().position(|&s| s == target) {
-            self.load64(self.off_instret); self.load64(self.off_chain_until); self.op(0x54); // i64.lt_u
+            self.edges.push((self.cur_bb, k));
+            if k > self.cur_bb {
+                if !(next && k == self.cur_bb + 1) { self.op(0x0c); uleb(&mut self.c, (k - self.cur_bb - 1) as u64 + nest as u64); }
+                return;
+            }
+            self.lget(L_IC); self.load64(self.off_chain_until); self.op(0x54); // i64.lt_u
             self.op(0x04); self.op(0x40);
             self.i32c(k as i32); self.lset(L_IDX);
             self.op(0x0c); uleb(&mut self.c, (self.region.len() - self.cur_bb) as u64 + nest as u64 + 1); // br loop
             self.op(0x0b);
         }
         self.set_pc(target);
-        self.ret(0);
+        self.leave();
     }
 
     /// the last comparison's flags are worked out when something reads them
@@ -436,12 +488,24 @@ impl W {
     }
 }
 
+impl W {
+    /// Read the locals of `v` from `Cpu`, before the dispatch loop.
+    fn preload(&mut self, v: Valid) {
+        for r in 0..32u32 {
+            if v.x >> r & 1 != 0 { let (l, o) = (self.x_local(r), self.x_off(r)); self.load64(o); self.lset(l); }
+            for (k, f) in [Form::V, Form::S, Form::D].into_iter().enumerate() {
+                if v.v[k] >> r & 1 != 0 { let l = self.v_local(r, f); self.load_v(r, f); self.lset(l); }
+            }
+        }
+    }
+}
+
 impl Cpu {
     #[inline(never)]
     pub(crate) fn compile_wasm(&mut self, pa: u64) -> Option<crate::jit::BlockFn> {
         if self.ram.is_null() { return None; }
         let sp_slot = std::mem::offset_of!(Cpu, sp) + 8 * if self.spsel { self.el as usize } else { 0 };
-        let mut w = W {
+        let new = |region: &[u64], dead: &[u64]| W {
             c: Vec::with_capacity(1024),
             off_x: std::mem::offset_of!(Cpu, x) as u32,
             off_sp_slot: sp_slot as u32,
@@ -451,12 +515,12 @@ impl Cpu {
             pending: 0,
             step_idx: h_step as *const () as usize as u32,
             off_utlb: std::mem::offset_of!(Cpu, utlb) as u32,
-            off_ram: std::mem::offset_of!(Cpu, ram) as u32,
+            ram: self.ram as usize as u64,
             off_excl: std::mem::offset_of!(Cpu, excl_armed) as u32,
             el: self.el,
             off_sp0: std::mem::offset_of!(Cpu, sp) as u32,
             off_tpidr: (std::mem::offset_of!(Cpu, sys) + std::mem::offset_of!(crate::sysreg::SysRegs, tpidr)) as u32,
-            region: Vec::new(),
+            region: region.to_vec(),
             cur_bb: 0,
             off_chain_until: std::mem::offset_of!(Cpu, chain_until) as u32,
             off_v: std::mem::offset_of!(Cpu, v) as u32,
@@ -467,8 +531,8 @@ impl Cpu {
             off_stop: std::mem::offset_of!(Cpu, chain_stop) as u32,
             v81: self.profile.v81_atomics,
             zva: self.el != 0 || !self.el0_zva_prohibited(),
-            locals: FIXED.to_vec(), x: Default::default(), v: Default::default(), flags: Flags::Mem, flags_dirty: false, temps: Vec::new(), flags_dead: Vec::new(),
-            fz: self.fpcr >> 24 & 1 != 0,
+            locals: FIXED.to_vec(), x: Default::default(), v: Default::default(), flags: Flags::Mem, flags_dirty: false, temps: Vec::new(), flags_dead: dead.to_vec(),
+            fz: self.fpcr >> 24 & 1 != 0, wrote: 0, forgot: false, edges: Vec::new(),
         };
         let vec = (self.sys.cpacr_el1 >> 20) & 3 == 3;
         let fp = vec && self.wasm_fp_mode() != 0;
@@ -497,8 +561,11 @@ impl Cpu {
                 if pc & 0xfff == 0 { break; }
             }
         }
+        // in address order: a block that runs into the next one's start goes on there
+        bbs.sort_unstable();
         let n = bbs.len();
-        w.region = bbs.clone();
+        let entry = bbs.iter().position(|&b| b == self.pc).expect("the entry is a block");
+        let mut dead = Vec::new();
         if !verify {
             // where a branch may go (in the region, and the pages' other targets it leaves for)
             let mut targets = bbs.clone();
@@ -514,8 +581,19 @@ impl Cpu {
             }
             targets.sort_unstable();
             targets.dedup();
-            w.flags_dead = targets.into_iter().filter(|&t| flags_dead(&|pc| if pc & !0xfff == page { word(self, pc) } else { None }, t, 3)).collect();
+            dead = targets.into_iter().filter(|&t| flags_dead(&|pc| if pc & !0xfff == page { word(self, pc) } else { None }, t, 3)).collect();
         }
+        // Twice: first with nothing assumed about the locals at the start of a block, to see what
+        // each leaves valid; then with what every way into a block leaves. The region's entry
+        // counts as a way that loads what the loops back to it need (before the dispatch).
+        let mut starts = vec![Valid::NONE; n];
+        let mut module = Vec::new();
+        for pass in 0..2 {
+        let mut w = new(&bbs, &dead);
+        let mut ends: Vec<End> = Vec::with_capacity(n);
+        w.load64(w.off_instret); w.lset(L_IC);
+        if entry != 0 { w.i32c(entry as i32); w.lset(L_IDX); }
+        w.preload(starts[entry]);
         w.op(0x03); w.op(0x40); // loop: the dispatch
         for _ in 0..=n { w.op(0x02); w.op(0x40); } // $exit, then one block per basic block
         w.lget(L_IDX); w.op(0x0e); uleb(&mut w.c, n as u64);
@@ -524,7 +602,7 @@ impl Cpu {
         for (k, &start) in bbs.iter().enumerate() {
         w.op(0x0b); // end of the basic block's label: its code follows
         w.cur_bb = k;
-        w.forget();
+        w.begin(starts[k]);
         let mut pc = start;
         let mut a = pa_page | (start & 0xfff);
         let mut ended = false;
@@ -559,20 +637,36 @@ impl Cpu {
             }
             pc += 4;
             a += 4;
-            if a & 0xfff == 0 { break; }
+            if a & 0xfff == 0 || bbs.get(k + 1) == Some(&pc) { break; }
         }
         if !ended {
             w.flush_regs();
             w.flush_instret();
-            w.exit_const(pc, 0);
+            w.exit_const(pc, 0, true);
         }
+        ends.push(End { valid: w.valid(), wrote_v: w.wrote, forgot: w.forgot });
         }
         w.op(0x0b); // end of $exit (not reached: every basic block ends in a branch or return)
-        w.ret(0);
+        w.leave();
         w.op(0x0b); // end of the loop
         w.op(0x00); // unreachable
         w.op(0x0b); // end of function
-        let module = assemble(&w.c, &w.locals);
+        if pass == 0 {
+            // the greatest solution of: a block starts with what all ways into it have
+            starts = vec![Valid::ALL; n];
+            loop {
+                let mut to = vec![Valid::ALL; n];
+                for &(from, k) in &w.edges { to[k] = to[k].and(starts[from].after(&ends[from])); }
+                // (no way in but the region's entry, or none)
+                for (k, v) in to.iter_mut().enumerate() { if !w.edges.iter().any(|e| e.1 == k) { *v = Valid::NONE; } }
+                to[entry].flushed = [0; 3]; // read from `Cpu` on entry
+                if to == starts { break; }
+                starts = to;
+            }
+            continue;
+        }
+        module = assemble(&w.c, &w.locals);
+        }
         // SAFETY: the import writes nothing; it reads `len` bytes of the module
         let idx = unsafe { sbc_jit_compile(module.as_ptr(), module.len()) };
         if idx < 0 { return None; }
@@ -623,7 +717,7 @@ impl Cpu {
                 w.op(0x72); w.op(0x04); w.op(0x40);
                 w.store_dirty(); w.store_flags(); w.add_instret(w.pending as i64 + 1); w.set_pc(pc + 4);
                 w.lget(L_CPU); w.i32c(1); w.op(0x3a); w.c.push(0); uleb(&mut w.c, w.off_stop as u64);
-                w.ret(0);
+                w.leave();
                 w.op(0x0b);
                 return true;
             }
@@ -930,14 +1024,14 @@ impl Cpu {
     /// Branches end the block. None = not a branch handled here.
     fn wasm_branch(&self, w: &mut W, i: u32, pc: u64) -> Option<bool> {
         let sx = |v: u64, b: u32| ((v << (64 - b)) as i64 >> (64 - b)) as u64;
-        let finish = |w: &mut W| { w.pending += 1; w.flush_regs(); w.store_flags(); w.flush_instret(); w.ret(0); };
+        let finish = |w: &mut W| { w.pending += 1; w.flush_regs(); w.store_flags(); w.flush_instret(); w.leave(); };
         if bits(i, 30, 26) == 0b00101 {
             let t = pc.wrapping_add(sx((bits(i, 25, 0) as u64) << 2, 28));
             if bit(i, 31) { w.i64c((pc + 4) as i64); w.set_x(30, false, true); }
             w.pending += 1;
             w.flush_regs();
             w.flush_instret();
-            w.exit_const(t, 0);
+            w.exit_const(t, 0, true);
             return Some(true);
         }
         if bits(i, 31, 24) == 0b0101_0100 && !bit(i, 4) {
@@ -947,9 +1041,9 @@ impl Cpu {
             w.flush_instret();
             w.cond(bits(i, 3, 0));
             w.op(0x04); w.op(0x40); // if taken
-            w.exit_const(t, 1);
+            w.exit_const(t, 1, false);
             w.op(0x0b);
-            w.exit_const(pc + 4, 0);
+            w.exit_const(pc + 4, 0, true);
             return Some(true);
         }
         let cb = bits(i, 30, 25) == 0b011010;
@@ -971,9 +1065,9 @@ impl Cpu {
                 if !bit(i, 24) { w.op(0x45); } // TBZ: taken when the bit is 0
             }
             w.op(0x04); w.op(0x40); // if taken
-            w.exit_const(t, 1);
+            w.exit_const(t, 1, false);
             w.op(0x0b);
-            w.exit_const(pc + 4, 0);
+            w.exit_const(pc + 4, 0, true);
             return Some(true);
         }
         if bits(i, 31, 25) == 0b110_1011 && bits(i, 20, 16) == 0b11111 && bits(i, 15, 10) == 0 && bits(i, 4, 0) == 0 {
@@ -1153,11 +1247,16 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
     let k = if load { 1 } else { 2 };
     // L_ST = &utlb[k][uti(va)] - cpu offset (an i32 address)
     let ent = w.off_utlb + (16 * UT * k) as u32;
-    w.lget(L_CPU); w.lget(L_B); if UTLB_HASH { w.lget(L_B); w.i64c(8); w.op(0x88); w.op(0x85); } w.i64c(12); w.op(0x88); w.op(0xa7); w.i32c(UT as i32 / 2 - 1); w.op(0x71); w.i32c(5); w.op(0x74); w.op(0x6a); w.lset(L_ST); // way 0 of the set
-    w.lget(L_B); w.i64c(12); w.op(0x88); if w.el != 0 { w.i64c(((w.el as u64) << 60) as i64); w.op(0x84); }
+    w.lget(L_CPU);
+    if UTLB_HASH { w.lget(L_B); w.lget(L_B); w.i64c(8); w.op(0x88); w.op(0x85); } else { w.lget(L_B); }
+    w.i64c(7); w.op(0x88); w.op(0xa7); w.i32c((UT as i32 / 2 - 1) << 5); w.op(0x71); w.op(0x6a); w.lset(L_ST); // way 0 of the set
+    // the tag is that of the access's last byte: the next page's entry is never in this set
+    // (where the set is a hash it may be, and the crossing is checked apart)
+    w.lget(L_B); if span > 1 && !aligned && !UTLB_HASH { w.i64c(span as i64 - 1); w.op(0x7c); }
+    w.i64c(12); w.op(0x88); if w.el != 0 { w.i64c(((w.el as u64) << 60) as i64); w.op(0x84); }
     w.lget(L_ST); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, ent as u64); w.op(0x51); // eq
-    if aligned { if sz > 0 { w.lget(L_B); w.i64c(size as i64 - 1); w.op(0x83); w.op(0x50); w.op(0x71); } }
-    else if span > 1 { w.lget(L_B); w.op(0xa7); w.i32c(0xfff); w.op(0x71); w.i32c(0x1000 - span as i32); w.op(0x4d); w.op(0x71); } // no crossing
+    if aligned { if sz > 0 { w.lget(L_B); w.op(0xa7); w.i32c(size as i32 - 1); w.op(0x71); w.op(0x45); w.op(0x71); } }
+    else if span > 1 && UTLB_HASH { w.lget(L_B); w.op(0xa7); w.i32c(0xfff); w.op(0x71); w.i32c(0x1000 - span as i32); w.op(0x4d); w.op(0x71); } // no crossing
     match excl {
         // the monitor is armed for this block of 64 bytes
         Some(_) if !load => { w.load64(w.off_excl); w.load64(w.off_excl_addr); w.lget(L_B); w.op(0x85); w.i64c(6); w.op(0x88); w.op(0x50); w.op(0xad); w.op(0x83); w.op(0xa7); w.op(0x71); }
@@ -1165,13 +1264,12 @@ fn wasm_ldst(w: &mut W, i: u32, pc: u64, verify: bool, vec: bool) -> bool {
         _ => {}
     }
     w.op(0x04); w.op(0x40); // if fast
-    // host address (i32) in L_ST: ram + (PA - VA of the page) + va
-    w.load32(w.off_ram);
-    w.lget(L_ST); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, ent as u64 + 8); w.lget(L_B); w.op(0x7c); w.op(0xa7);
-    w.op(0x6a); w.lset(L_ST);
-    if zva { for k in 0..4u64 { w.lget(L_ST); w.v128c(0); w.simd(11); uleb(&mut w.c, 0); uleb(&mut w.c, 16 * k); } }
+    // the offset in guest RAM in L_ST: (PA - VA of the page) + va; RAM's address is a constant
+    w.lget(L_ST); w.op(0x29); uleb(&mut w.c, 3); uleb(&mut w.c, ent as u64 + 8); w.lget(L_B); w.op(0x7c); w.op(0xa7); w.lset(L_ST);
+    let ram = w.ram;
+    if zva { for k in 0..4u64 { w.lget(L_ST); w.v128c(0); w.simd(11); uleb(&mut w.c, 0); uleb(&mut w.c, ram + 16 * k); } }
     let regs = if zva { Vec::new() } else { regs };
-    let mem = |w: &mut W, off: u64| { uleb(&mut w.c, 0); uleb(&mut w.c, off); };
+    let mem = |w: &mut W, off: u64| { uleb(&mut w.c, 0); uleb(&mut w.c, ram + off); };
     let mut dst = Vec::new();
     for &(r, off) in &regs {
         match (simd, load) {

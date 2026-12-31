@@ -28,7 +28,7 @@ pub const UNBOUNDED: u64 = i64::MAX as u64;
 
 /// Entries per micro-TLB (a power of two). At most 256: compiled code reaches the `Cpu`
 /// fields laid out after the tables with short immediate offsets (512 breaks that).
-pub(crate) const UT: usize = 256;
+pub(crate) const UT: usize = if cfg!(target_arch = "wasm32") { 512 } else { 256 };
 /// The micro-TLBs are 2-way set associative: set `s` is entries `2s` (way 0, most recently
 /// used) and `2s + 1`. Set of virtual address `va`, as its way-0 entry index: natively the
 /// page number's low bits (`ubfx x, va, #12, #log2(UT / 2)` in generated code, entries 32
@@ -38,7 +38,7 @@ pub(crate) const UT: usize = 256;
 /// native JIT refills a missing entry cheaply (`jit::h_tlb`). The browser's JIT has no such
 /// refill (a miss runs the instruction in the interpreter), so there `UTLB_HASH` XOR-folds
 /// the page number with itself shifted by 8, and its generated code checks page crossings.
-pub(crate) const UTLB_HASH: bool = cfg!(target_arch = "wasm32");
+pub(crate) const UTLB_HASH: bool = false;
 #[inline(always)]
 pub(crate) fn uti(va: u64) -> usize { ((if UTLB_HASH { va ^ (va >> 8) } else { va } >> 12) as usize & (UT / 2 - 1)) * 2 }
 /// Micro-TLB tag of `va`'s page at exception level `el` (an entry's first word).

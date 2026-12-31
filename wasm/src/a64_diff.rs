@@ -119,11 +119,11 @@ fn run(code: &[u32], s: &State, jit: bool) -> Result<State, String> {
     (c.x, c.v, c.sp[s.el as usize]) = (s.x, s.v, s.sp);
     c.spsel = s.el != 0;
     (c.ram, c.ram_len) = (ram.mem.as_mut_ptr(), SIZE as u64);
-    if jit { c.jit = arm_a64::jit::Jit::with(1 << 16, 1); c.chain_until = u64::MAX; }
+    if jit { c.jit = arm_a64::jit::Jit::with(1 << 16, 1); c.chain_until = 4000; }
     // twice: the second time the loads and stores have their pages at hand
     for pass in 0..2 {
-        for n in 0..=2 * code.len() {
-            match c.step(&mut ram) { Err(Trap::Brk(_)) => break, Err(e) => return Err(format!("{e:?}")), _ if n == 2 * code.len() => return Err("no end".into()), _ => {} }
+        for n in 0..=8 * code.len() {
+            match c.step(&mut ram) { Err(Trap::Brk(_)) => break, Err(e) => return Err(format!("{e:?}")), _ if n == 8 * code.len() => return Err("no end".into()), _ => {} }
         }
         if pass == 0 {
             ram.mem[DATA as usize..DATA as usize + s.data.len()].copy_from_slice(&s.data);
@@ -165,7 +165,16 @@ pub fn diff(cases: u32, len: u32, fz: bool, seed: u64, report: &mut String) -> u
         }
         if code.is_empty() { continue; }
         n += 1;
-        let end = |c: &[u32]| [c, &[BRK; 4]].concat();
+        // half of the longer ones in a loop of three, counted in x12 (branches in it may skip the
+        // count, and end up at the loop's end or past it)
+        let looped = len > 3 && r.bits(1) == 0;
+        s.x[12] = 3;
+        let end = |c: &[u32]| {
+            if !looped { return [c, &[BRK; 4]].concat(); }
+            // sub x12, x12, #1; cbnz x12, start (the flags pass around the loop)
+            let back = 0xb500_0000 | (((-(c.len() as i32) - 3) as u32) & 0x7ffff) << 5 | 12;
+            [c, &[0xd503_201f, 0xd503_201f, 0xd100_058c, back, BRK, BRK, BRK, BRK]].concat()
+        };
         let bad = |c: &[u32]| match (run(&end(c), &s, false), run(&end(c), &s, true)) {
             (Ok(a), Ok(b)) => { let d = differences(&a, &b); (!d.is_empty()).then_some(d) }
             (Err(_), _) => None,
