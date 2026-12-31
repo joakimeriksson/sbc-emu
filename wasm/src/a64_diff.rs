@@ -105,7 +105,7 @@ fn instruction(r: &mut Rng, fp_only: bool) -> u32 {
 }
 
 #[derive(Clone)]
-struct State { x: [u64; 31], sp: u64, v: [u128; 32], nzcv: u32, fpcr: u64, data: Vec<u8> }
+struct State { el: u8, x: [u64; 31], sp: u64, v: [u128; 32], nzcv: u32, fpcr: u64, data: Vec<u8> }
 
 fn run(code: &[u32], s: &State, jit: bool) -> Result<State, String> {
     let mut ram = FlatRam::new(0, SIZE);
@@ -114,9 +114,10 @@ fn run(code: &[u32], s: &State, jit: bool) -> Result<State, String> {
     let mut c = Cpu::new();
     c.brk_to_host = true;
     c.profile.v81_atomics = true;
-    (c.el, c.pc, c.nzcv, c.fpcr) = (1, CODE, s.nzcv, s.fpcr);
+    (c.el, c.pc, c.nzcv, c.fpcr) = (s.el, CODE, s.nzcv, s.fpcr);
     c.sys.cpacr_el1 = 3 << 20;
-    (c.x, c.v, c.sp[1]) = (s.x, s.v, s.sp);
+    (c.x, c.v, c.sp[s.el as usize]) = (s.x, s.v, s.sp);
+    c.spsel = s.el != 0;
     (c.ram, c.ram_len) = (ram.mem.as_mut_ptr(), SIZE as u64);
     if jit { c.jit = arm_a64::jit::Jit::with(1 << 16, 1); c.chain_until = u64::MAX; }
     // twice: the second time the loads and stores have their pages at hand
@@ -126,10 +127,10 @@ fn run(code: &[u32], s: &State, jit: bool) -> Result<State, String> {
         }
         if pass == 0 {
             ram.mem[DATA as usize..DATA as usize + s.data.len()].copy_from_slice(&s.data);
-            (c.pc, c.nzcv, c.x, c.v, c.sp[1]) = (CODE, s.nzcv, s.x, s.v, s.sp);
+            (c.pc, c.nzcv, c.x, c.v, c.sp[s.el as usize]) = (CODE, s.nzcv, s.x, s.v, s.sp);
         }
     }
-    Ok(State { x: c.x, sp: c.sp[1], v: c.v, nzcv: c.nzcv, fpcr: c.fpcr, data: ram.mem[DATA as usize..DATA as usize + s.data.len()].to_vec() })
+    Ok(State { x: c.x, sp: c.sp[s.el as usize], el: s.el, v: c.v, nzcv: c.nzcv, fpcr: c.fpcr, data: ram.mem[DATA as usize..DATA as usize + s.data.len()].to_vec() })
 }
 
 fn differences(a: &State, b: &State) -> Vec<String> {
@@ -149,7 +150,8 @@ pub fn diff(cases: u32, len: u32, fz: bool, seed: u64, report: &mut String) -> u
     let mut failures = 0;
     let mut n = 0;
     while n < cases {
-        let mut s = State { x: std::array::from_fn(|_| r.general()), sp: 0xc000, v: std::array::from_fn(|_| r.vector()), nzcv: r.bits(4) << 28, fpcr: (fz as u64) << 24, data: (0..512).map(|_| 0).collect() };
+        // mostly a program's code: the kernel's leaves FP arithmetic to the interpreter
+        let mut s = State { el: (r.below(8) == 0) as u8, x: std::array::from_fn(|_| r.general()), sp: 0xc000, v: std::array::from_fn(|_| r.vector()), nzcv: r.bits(4) << 28, fpcr: (fz as u64) << 24, data: (0..512).map(|_| 0).collect() };
         (s.x[1], s.x[2]) = (DATA + 128, r.bits(4) as u64);
         for c in s.data.chunks_mut(16) { c.copy_from_slice(&r.vector().to_le_bytes()); }
         // instructions the interpreter takes one at a time

@@ -49,8 +49,9 @@ fn host_nans() -> bool {
 
 impl Cpu {
     /// How FP arithmetic is compiled now: 0 not (the interpreter), 1 natively, 2 natively with
-    /// flush-to-zero.
+    /// flush-to-zero. The kernel's code is one for all FPCRs, the programs' (it hardly calculates).
     pub(crate) fn wasm_fp_mode(&self) -> u64 {
+        if self.el != 0 { return 0; }
         if self.fpcr & (3 << 22 | 1 << 25) != 0 || FLAGS_WANTED.load(Relaxed) { 0 } else if self.fpcr >> 24 & 1 != 0 { 2 } else { 1 }
     }
 }

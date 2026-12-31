@@ -1169,8 +1169,9 @@ impl Cpu {
     #[inline(always)]
     fn front_block(&self, state: u64) -> Option<BlockFn> {
         if self.pc & 3 != 0 { return None; }
-        let e = self.utlb[0][crate::cpu::uti(self.pc)];
-        if e.0 != crate::cpu::utag(self.pc, self.el as u64) { return None; }
+        let (ti, tag) = (crate::cpu::uti(self.pc), crate::cpu::utag(self.pc, self.el as u64));
+        let e = if self.utlb[0][ti].0 == tag { self.utlb[0][ti] } else { self.utlb[0][ti + 1] };
+        if e.0 != tag { return None; }
         let kk = e.1 | (self.pc & 0xfff) | state;
         let jit = self.jit.as_ref()?;
         let fe = jit.front[((self.pc ^ (self.pc >> 14)) as usize >> 2) & (FRONT - 1)];
