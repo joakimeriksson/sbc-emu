@@ -197,9 +197,9 @@ arm-a64 test also runs with `SBC_JIT=1`. On an i9-12900F (one host thread unless
 `arm-a64/src/jit_wasm.rs` compiles a hot **region** into its own small WebAssembly module
 (imports the emulator's memory and function table, exports one function) which the worker
 instantiates and installs in the table. A region is the hot entry block plus the basic blocks
-reachable through constant branches on the same page (up to 24): one function with a `loop` +
-`br_table` dispatch, so loops and local control flow branch inside the function instead of going
-back to Rust (WebAssembly code cannot be patched, so this replaces the native JIT's direct links).
+reachable through constant branches on the same page (up to 24), in address order. A branch forward
+goes straight to its block; one backward goes through a `loop` + `br_table` dispatch, so loops and
+local control flow stay inside the function instead of going back to Rust (WebAssembly code cannot be patched, so this replaces the native JIT's direct links).
 Exits leaving the region return to a chaining loop in `jit_step` that calls the next block from the
 front cache. Each compiled region takes a slot in the function table and keeps its module alive
 until the next flush, also after `IC IVAU` dropped it, so the JIT flushes after 32,768 compiles,
@@ -207,10 +207,28 @@ live or dropped (`Jit::max_blocks`): a guest that keeps rewriting code cannot gr
 without bound. Slots are freed only by the flush, which also empties the front cache. The count
 is the page's (all slots A64 blocks took since the last flush), so a JIT dropped without a flush
 (turned off and on, a machine restarted) still counts until the next one. Translated natively: integer data processing (incl. extended-register add/sub,
-CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, UMULH/SMULH), flags, conditional select,
-branches, integer loads/stores (inline micro-TLB probe, direct RAM access), NOP-class hints,
-barriers, PRFM and thread-pointer/`SP_EL0` reads; everything else calls the interpreter for one
-instruction. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)),
+CCMP/CCMN, variable shifts, REV/RBIT/CLZ, ADC/SBC, multiplies and divides), flags, conditional
+select, branches, integer and V-register loads/stores (inline micro-TLB probe, direct RAM access),
+exclusives and ordered accesses, `DC ZVA`, NOP-class hints, barriers, PRFM, DAIF and
+thread-pointer/`SP_EL0` reads, and the FP and Advanced SIMD compilers use most
+(`arm-a64/src/jit_wasm_fp.rs`); everything else calls the interpreter for one instruction.
+
+Guest registers live in wasm locals within a region: a general register that changes is written to
+`Cpu` at once too, a V register where its basic block ends or the interpreter runs an instruction.
+Each region is generated twice: the first pass shows which locals every block leaves valid, the
+second starts each block with what all ways into it have, so a loop does not read its registers
+again. NZCV is worked out when something reads it, from the operands of the last comparison, and not
+stored on the way to code that sets it before reading it.
+
+FP: wasm has no exception flags, so compiled code raises none; a program that touches FPSR turns
+compiled arithmetic off for the rest of the run and gets exact flags from the interpreter (numpy
+does; audio programs and most others do not). FPCR.FZ is done by flushing operands and results,
+other rounding modes and default NaNs run in the interpreter, and so does the kernel's arithmetic.
+NaN results are Arm's, on x86-64 hosts too (checked, the interpreter when they would not be).
+`sbc_jit_fused(1)` before the board boots lets FMADD and FMLA use relaxed SIMD's multiply-add; the
+page has to check first that it is there and fused (`tools/wasm-relaxed-simd.mjs`). Without it
+single-precision FMADD goes through doubles (the same bits), FMLA and double FMADD through the
+interpreter. Execution counting before compilation is the native JIT's ([above](#the-a64-jit-on-aarch64-hosts)),
 with `hot` = 1024: a block is compiled after 1,024 runs, or after about 9,400 (at most 13,300)
 when it and another block that runs in turn with it share their set with a block that stopped
 running.
@@ -231,6 +249,10 @@ interpreted). Checks:
 - `node tools/wasm-jit-selftest.mjs` runs A64 snippets through the wasm build with the JIT off and
   on and compares registers and flags, then rewrites and invalidates a function 100,000 times
   (the table grows by 32,768 slots; 100,003 when dropped blocks did not count);
+- `node tools/wasm-a64-jit-diff.mjs [cases] [seed]` runs random programs (integer, FP, SIMD, loads,
+  stores, branches, loops; denormals, infinities and NaNs among the values) in the interpreter and
+  compiled, with and without FZ, fused multiply-add and Arm-like host NaNs: every register, NZCV and
+  the memory must match;
 - `SBC_JIT=1 SBC_JIT_VERIFY=1 node tools/wasm-smoke.mjs 30` (or `wasm-smoke-sd.mjs IMAGE SECS`)
   re-runs every compiled block in the interpreter (stores are rolled back) and prints the first
   mismatch, with the block's code; `SBC_JIT_PROFILE=1 node tools/wasm-smoke-sd.mjs ...` lists the

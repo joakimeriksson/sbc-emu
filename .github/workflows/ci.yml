@@ -93,6 +93,7 @@ jobs:
       - name: CPU JITs in the browser build (AArch64, A32/Thumb, RV64)
         run: |
           node tools/wasm-jit-selftest.mjs
+          node tools/wasm-a64-jit-diff.mjs 3000
           node tools/wasm-a32-jit-diff.mjs
           node tools/wasm-rv-jit-diff.mjs
       # a GPU compute launch as CUDA makes them on the Jetsons, and again after the CPU's JIT freed the table

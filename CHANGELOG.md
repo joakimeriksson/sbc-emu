@@ -12,6 +12,9 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- The browser build's A64 JIT translates FP and Advanced SIMD, exclusives and ordered accesses, and
+  keeps guest registers in locals (docs/jit.md). An audio program on the RK3566 runs about five
+  times as fast. New exports: `sbc_jit_fused`, `sbc_a64_jit_diff`.
 - RK3566: a board made in another crate (`rk3588::rk3566::Extension`), with its own devices and
   device tree, on the command line's runner (`sbc_emu::run_rk3566_extension`).
 - USB device mode (the RK3566's DWC3): isochronous endpoints, and a music program on the simulated PC
