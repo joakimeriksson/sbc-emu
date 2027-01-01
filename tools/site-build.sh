@@ -32,6 +32,9 @@ S31_ROM_TGZ_SHA256=caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54f
 S31_ROM_SHA256=a52ad7513deb656a910a5740125f1cce2c7941f11ce57213b7b43aea93d5ab87
 S31_FLASH_URL=https://github.com/joakimeriksson/sbc-emu/releases/download/esp32s31-linux-1/s31_full_flash.bin.gz
 S31_FLASH_SHA256=90210bf84f6f66760bde41a34f94efb05b2da4170bc34c3e9971680fa6dd522b
+# the pad sampler page's film (pad-sampler.html), a release asset
+PADS_FILM_URL=https://github.com/joakimeriksson/sbc-emu/releases/download/pad-sampler-film-1/pad-sampler.mp4
+PADS_FILM_SHA256=5687c0c75a9aefb9ab226f026a207d042751274733dcc23cf540dd2d696b3aac
 DL=cache/site
 OUT=out/site
 
@@ -46,6 +49,7 @@ mkdir -p "$DL"
 fetch "$KERNEL_URL" "$DL/kernel8.img" "$KERNEL_SHA256"
 fetch "$BUSYBOX_URL" "$DL/busybox-static.apk" "$BUSYBOX_SHA256"
 fetch "$GPU_SNAP_URL" "$DL/gpu-demo.snap.zst" "$GPU_SNAP_SHA256"
+fetch "$PADS_FILM_URL" "$DL/pad-sampler.mp4" "$PADS_FILM_SHA256"
 # an .apk is gzip members of tar archives one after another
 python3 -I -c 'import sys, tarfile
 t = tarfile.open(sys.argv[1], "r:gz", ignore_zeros=True)
@@ -97,7 +101,7 @@ SBC_GPU=cache/jetson-nano/gpu-demo/gpu-demo.cpio.xz node tools/wasm-smoke-nano.m
 rm -rf "$OUT"
 mkdir -p "$OUT/wasm" "$OUT/assets/rpi3" "$OUT/assets/orangepi-one" "$OUT/assets/tinker" "$OUT/assets/orangepi-rv" "$OUT/assets/visionfive2" "$OUT/assets/orangepi5" "$OUT/assets/jetson-nano" "$OUT/assets/esp32s31"
 cp web/boards.html "$OUT/index.html"
-cp web/hello.html web/board.html web/gpu.html web/pi4.html web/rpi3.html web/sources.html web/worker.js web/film-thumbnail.jpg "$OUT/"
+cp web/hello.html web/board.html web/gpu.html web/pi4.html web/rpi3.html web/sources.html web/worker.js web/film-thumbnail.jpg web/pad-sampler.html web/pad-sampler.jpg "$DL/pad-sampler.mp4" "$OUT/"
 cp web/wasm/sbc-emu.wasm "$OUT/wasm/"
 cp web/assets/hello.snap "$OUT/assets/"
 cp "$DL/kernel8.img" "$OUT/assets/"

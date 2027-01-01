@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A pad sampler, emulated – sbc-emu</title>
+<meta name="description" content="An RK3566 pad sampler in software: screen, pads, sound, MIDI and USB. Try firmware on it before you put the card in the real thing.">
+<meta property="og:title" content="A pad sampler, emulated">
+<meta property="og:description" content="Linux, 16 pads and a beat, all from an emulated RK3566 board.">
+<meta property="og:image" content="https://joakimeriksson.github.io/sbc-emu/pad-sampler.jpg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Barlow+Condensed:wght@600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root { --mask: #103b2c; --deep: #0b2a1f; --silk: #eef0e6; --silk-2: #9db5a8; --gold: #d4af5a; --lit: #ff8a64; --line: rgba(157,181,168,.3);
+    --display: "Barlow Condensed", "Arial Narrow", sans-serif; --body: "Atkinson Hyperlegible", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  html { background: var(--mask); }
+  body { margin: 0; color: var(--silk); font: 17px/1.55 var(--body); }
+  a { color: var(--gold); text-underline-offset: 3px; }
+  a:hover { color: var(--silk); }
+  :focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding-inline: 24px; }
+  header.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 0; }
+  .mark { display: flex; align-items: center; gap: 12px; text-decoration: none; color: var(--silk); font: 700 28px/1 var(--display); letter-spacing: .02em; }
+  nav { display: flex; gap: 22px; font: 600 18px/1 var(--display); letter-spacing: .03em; }
+  nav a { color: var(--silk-2); text-decoration: none; }
+  nav a:hover { color: var(--gold); }
+
+  /* the film sits in the dark it was shot in */
+  .stage { background: #050606; }
+  .stage video { display: block; width: 100%; max-width: calc(78vh * 16 / 9); aspect-ratio: 16 / 9; margin: 0 auto; background: #050606; }
+  .after { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px 64px; padding-block: 44px 64px; align-items: start; }
+  h1 { font: 800 clamp(42px, 6vw, 84px)/.94 var(--display); letter-spacing: -.01em; margin: 0; text-wrap: balance; }
+  .after p { margin: 0 0 20px; color: var(--silk-2); font-size: 19px; }
+  .go { display: inline-block; font: 700 22px/1 var(--display); letter-spacing: .03em; color: var(--mask); background: var(--gold); border-radius: 999px; padding: 15px 26px; text-decoration: none; }
+  .go:hover { background: #e3c374; color: var(--mask); }
+
+  h2 { font: 800 clamp(34px, 4.2vw, 54px)/1 var(--display); margin: 0 0 14px; text-wrap: balance; }
+  .lede { color: var(--silk-2); max-width: 44rem; margin: 0 0 30px; }
+
+  /* sixteen pads: what the board has. A lit pad works; a dark one isn't modelled */
+  .parts { padding: 68px 0; background: var(--deep); }
+  .pads { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .pads li { min-height: 116px; padding: 16px 18px; border-radius: 12px; color: #2a1009; background: radial-gradient(circle at 50% 40%, #ffb093, var(--lit)); font-size: 15px; line-height: 1.4; }
+  .pads b { display: block; font: 700 25px/1.05 var(--display); margin-bottom: 6px; }
+  .pads .off { color: var(--silk-2); background: #17211d; }
+  .pads .off b { color: var(--silk); }
+
+  .firm { padding-block: 72px; }
+  .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 64px; }
+  h3 { font: 700 34px/1 var(--display); margin: 0 0 8px; }
+  .two p { margin: 0 0 12px; }
+  .by { color: var(--silk-2); }
+
+  .make { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 24px 64px; padding-block: 0 72px; align-items: start; }
+  pre { margin: 0; padding: 22px 24px; background: #06140e; border-radius: 12px; overflow-x: auto; font: 14.5px/1.7 ui-monospace, "SF Mono", Menlo, monospace; color: var(--silk); }
+  pre i { color: var(--silk-2); font-style: normal; }
+  footer { padding: 30px 0 48px; color: var(--silk-2); font-size: 15px; border-top: 1px solid var(--line); }
+  footer p { margin: 0 0 8px; max-width: 56rem; }
+
+  @media (max-width: 860px) {
+    .after, .two, .make { grid-template-columns: minmax(0, 1fr); }
+    .after { padding-block: 30px 48px; }
+    .pads { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) { .wrap { padding-inline: 16px; } nav { gap: 14px; } .pads { gap: 8px; } .pads li { padding: 13px; } .pads b { font-size: 22px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="mark" href="./"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect x="5" y="5" width="24" height="24" rx="3" fill="none" stroke="#eef0e6" stroke-width="2"/><rect x="11" y="11" width="12" height="12" rx="1" fill="#d4af5a"/><g stroke="#eef0e6" stroke-width="2" stroke-linecap="round"><path d="M12 1v4M17 1v4M22 1v4M12 29v4M17 29v4M22 29v4M1 12h4M1 17h4M1 22h4M29 12h4M29 17h4M29 22h4"/></g></svg>sbc-emu</a>
+    <nav aria-label="Site"><a href="./#boards">Boards</a><a href="https://github.com/joakimeriksson/rk3566-pad-sampler">GitHub</a></nav>
+  </header>
+</div>
+
+<main>
+  <div class="stage"><video controls playsinline preload="none" poster="pad-sampler.jpg" src="pad-sampler.mp4" aria-label="Film, 72 seconds: the emulated sampler boots Linux, then Melodee plays a track made for the film"></video></div>
+
+  <div class="wrap after">
+    <h1>This sampler is only software</h1>
+    <div>
+      <p>An emulated RK3566 board boots Linux and runs real sampler firmware. The sound, the screen and the pad lights in the film all come from it, in one take. The sampler you see is a 3D drawing, lit by the recording.</p>
+      <a class="go" href="https://github.com/joakimeriksson/rk3566-pad-sampler">Get the emulator</a>
+    </div>
+  </div>
+
+  <section class="parts" aria-labelledby="parts-h"><div class="wrap">
+    <h2 id="parts-h">What’s on the board</h2>
+    <p class="lede">The firmware talks to the same chips through the same Linux drivers as on hardware. A lit pad works. A dark one isn’t there yet.</p>
+    <ul class="pads">
+      <li><b>Processor</b>RK3566: four Cortex-A55 cores and 2 GB of memory</li>
+      <li><b>Screen</b>320 × 240 in colour, over SPI</li>
+      <li><b>16 pads</b>With velocity, each lit in any colour</li>
+      <li><b>Controls</b>23 buttons, a dial, four knobs and a fader</li>
+      <li><b>Sound out</b>The stereo codec, played live or saved to a file</li>
+      <li><b>Sound in</b>Microphone and line input, from a file or your computer</li>
+      <li><b>MIDI jacks</b>In and out, as a MIDI device on a Mac</li>
+      <li><b>Memory card</b>An ordinary card image you can copy and keep</li>
+      <li><b>USB to a computer</b>Sound, MIDI and network over one cable</li>
+      <li><b>USB for gear</b>Sticks, MIDI instruments and sound cards</li>
+      <li><b>Sockets</b>Headphones, line out and sync, plugged with a click</li>
+      <li><b>Scripts</b>Play pads from a file, record, take screenshots</li>
+      <li class="off"><b>Pad pressure</b>Pads know how hard they’re hit, not how hard they’re held</li>
+      <li class="off"><b>Battery</b>And the power button</li>
+      <li class="off"><b>Webcam over USB</b>The published kernel leaves it out too</li>
+      <li class="off"><b>Built-in storage</b>Left out on purpose: no vendor firmware goes in</li>
+    </ul>
+  </div></section>
+
+  <section class="firm wrap" aria-labelledby="firm-h">
+    <h2 id="firm-h">Two firmwares run on it today</h2>
+    <p class="lede">Both are independent, open-source projects, and both play in real time on an Apple M5 Max.</p>
+    <div class="two">
+      <div>
+        <h3>Melodee</h3>
+        <p class="by">By Kerem Kilic (Ellic Studio), AGPL-3.0</p>
+        <p>A 16-track groovebox with sampling, a sequencer and effects. It plays the track in the film, and its own web page opens in your browser over the emulated USB cable.</p>
+        <p><a href="https://github.com/keremimo/melodee-sample">Melodee on GitHub</a></p>
+      </div>
+      <div>
+        <h3>MAGPIE</h3>
+        <p class="by">By thoughtgrain, MIT</p>
+        <p>A synth and sampler with four tracks. The released program runs as it is, and its song BREAK TECHNO matches the recording its author published.</p>
+        <p><a href="https://thoughtgrain.github.io/magpie/play/">Play MAGPIE in your browser</a>, in its author’s own version, or see it <a href="https://github.com/thoughtgrain/magpie">on GitHub</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="make wrap" aria-labelledby="make-h">
+    <div>
+      <h2 id="make-h">Writing firmware? Try the card here first</h2>
+      <p>Start your program on the emulated board, play it with mouse or keyboard, and read the kernel log when it goes wrong. A script can play the same pads every time and record what comes out.</p>
+      <p>You need a Mac with Apple silicon, and Docker to build the kernel and the card. It builds on Linux too, but nobody has tried playing it there yet.</p>
+    </div>
+<pre><i># fetch the sources, build the kernel and a card</i>
+build/fetch.sh magpie
+build/run.sh kernel
+APP=magpie build/run.sh card
+
+<i># play it: screen and pads over VNC, sound on your speakers</i>
+cargo build --release
+./play.sh</pre>
+  </section>
+</main>
+
+<div class="wrap"><footer>
+  <p>The emulator is an independent project, not affiliated with or endorsed by the makers of any hardware or firmware named here. It contains no vendor firmware, sounds, artwork or logos, and has no means to unpack any.</p>
+  <p>In the film, the boot log is shortened and the wait before the first chord is cut. The 16 samples and the track were made with Python for it. Rockchip, Arm, Apple and Linux are trademarks of their owners.</p>
+</footer></div>
+</body>
+</html>
