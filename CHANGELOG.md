@@ -10,8 +10,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
+- The pad sampler's page on the site (`web/pad-sampler.html`): a board built on sbc-emu in its own
+  project, [rk3566-pad-sampler](https://github.com/joakimeriksson/rk3566-pad-sampler).
 - The browser build's A64 JIT translates FP and Advanced SIMD, exclusives and ordered accesses, and
   keeps guest registers in locals (docs/jit.md). An audio program on the RK3566 runs about five
   times as fast. New exports: `sbc_jit_fused`, `sbc_a64_jit_diff`.
@@ -302,4 +306,5 @@ The first release: seven boards, four CPU cores with JITs, and the same machines
 - The browser build is single-threaded and slower than the native one.
 - Raspberry Pi 4: Firefox (Ubuntu snap) drops some glyphs on text-heavy pages.
 
+[0.2.0]: https://github.com/joakimeriksson/sbc-emu/releases/tag/v0.2.0
 [0.1.0]: https://github.com/joakimeriksson/sbc-emu/releases/tag/v0.1.0
