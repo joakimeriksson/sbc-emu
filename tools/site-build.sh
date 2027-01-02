@@ -34,7 +34,7 @@ S31_FLASH_URL=https://github.com/joakimeriksson/sbc-emu/releases/download/esp32s
 S31_FLASH_SHA256=90210bf84f6f66760bde41a34f94efb05b2da4170bc34c3e9971680fa6dd522b
 # the pad sampler page's film (pad-sampler.html), a release asset
 PADS_FILM_URL=https://github.com/joakimeriksson/sbc-emu/releases/download/pad-sampler-film-1/pad-sampler.mp4
-PADS_FILM_SHA256=5687c0c75a9aefb9ab226f026a207d042751274733dcc23cf540dd2d696b3aac
+PADS_FILM_SHA256=7d6f4f9b7816bfd71fb256944b2d8576f2222557ead13bec11edf65713d97120
 DL=cache/site
 OUT=out/site
 
