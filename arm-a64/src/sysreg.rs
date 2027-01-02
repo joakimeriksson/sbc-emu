@@ -208,6 +208,8 @@ impl Cpu {
     }
 
     pub(crate) fn read_sysreg(&mut self, k: u32) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        if k == FPSR && self.el == 0 { crate::jit_wasm_fp::flags_wanted(); }
         if (k >> 7) & 15 == 14 { self.counter_access(); }
         let s = &self.sys;
         match k {
@@ -295,6 +297,8 @@ impl Cpu {
     }
 
     pub(crate) fn write_sysreg(&mut self, k: u32, v: u64) {
+        #[cfg(target_arch = "wasm32")]
+        if k == FPSR && self.el == 0 { crate::jit_wasm_fp::flags_wanted(); }
         if (k >> 7) & 15 == 14 { self.counter_access(); self.sys.timers_changed = true; }
         let flush = matches!(
             k,

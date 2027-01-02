@@ -25,7 +25,7 @@ fn replicate(x: u64, esize: u32) -> u128 {
 }
 
 /// VFPExpandImm
-fn vfp_imm(imm8: u32, double: bool) -> u64 {
+pub(crate) fn vfp_imm(imm8: u32, double: bool) -> u64 {
     let sign = (imm8 >> 7) as u64;
     let b6 = ((imm8 >> 6) & 1) as u64;
     let low6 = (imm8 & 0x3f) as u64;

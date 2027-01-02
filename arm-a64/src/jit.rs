@@ -494,6 +494,9 @@ fn code_hash(cpu: &Cpu, pa: u64) -> u64 {
 /// it to the interpreter, which takes the trap, so such blocks differ from those that zero
 /// natively). All of these change only through instructions that end the chain.
 fn key(pa: u64, cpu: &Cpu) -> u64 {
+    // the browser's code is made for the FPCR's mode too (`wasm_fp_mode`)
+    #[cfg(target_arch = "wasm32")]
+    let pa = pa | cpu.wasm_fp_mode() << 53;
     pa | ((cpu.el as u64) << 56) | ((cpu.spsel as u64) << 58) | (((cpu.sys.cpacr_el1 >> 20) & 3) << 59) | ((cpu.el0_zva_prohibited() as u64) << 61)
 }
 
@@ -623,7 +626,7 @@ struct VOp { shift: u32, width: u32, count: u32 }
 /// (mixed general/vector register instructions, loads/stores, anything else).
 /// LD1/ST1 {Vt.<T>}, [Xn] or [Xn], #8/#16 with one register: on a little-endian machine the
 /// bytes land exactly as LDR/STR Qt (Dt for 64-bit vectors) of the same address would put them.
-fn ld1_as_ldr(i: u32) -> Option<u32> {
+pub(crate) fn ld1_as_ldr(i: u32) -> Option<u32> {
     let (q, load, rn, rt) = (i >> 30 & 1, i >> 22 & 1 != 0, (i >> 5) & 31, i & 31);
     let base = i & 0xbfbf_f000; // without Q, L
     let (post, rm) = (i >> 23 & 1 != 0, (i >> 16) & 31);
@@ -1123,9 +1126,13 @@ impl Cpu {
         // wasm: chain in Rust (native code chains through its own dispatcher): the next block
         // from the front cache while the budget lasts and nothing needs the machine
         #[cfg(target_arch = "wasm32")]
-        while r == 0 && !self.chain_stop && self.instret < self.chain_until {
-            let Some(g) = self.front_block() else { break };
-            r = unsafe { g(self as *mut Cpu) };
+        {
+            // (what `key` adds to the address changes only where the chain ends)
+            let state = key(0, self);
+            while r == 0 && !self.chain_stop && self.instret < self.chain_until {
+                let Some(g) = self.front_block(state) else { break };
+                r = unsafe { g(self as *mut Cpu) };
+            }
         }
         self.jit_bus = None;
         if let Some(j) = self.jit.as_mut() { j.execs += 1; j.exec_insns += self.instret - i0; }
@@ -1160,11 +1167,12 @@ impl Cpu {
     /// The compiled block for the current pc if the front cache has it.
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
-    fn front_block(&self) -> Option<BlockFn> {
+    fn front_block(&self, state: u64) -> Option<BlockFn> {
         if self.pc & 3 != 0 { return None; }
-        let e = self.utlb[0][crate::cpu::uti(self.pc)];
-        if e.0 != crate::cpu::utag(self.pc, self.el as u64) { return None; }
-        let kk = key(e.1 | (self.pc & 0xfff), self);
+        let (ti, tag) = (crate::cpu::uti(self.pc), crate::cpu::utag(self.pc, self.el as u64));
+        let e = if self.utlb[0][ti].0 == tag { self.utlb[0][ti] } else { self.utlb[0][ti + 1] };
+        if e.0 != tag { return None; }
+        let kk = e.1 | (self.pc & 0xfff) | state;
         let jit = self.jit.as_ref()?;
         let fe = jit.front[((self.pc ^ (self.pc >> 14)) as usize >> 2) & (FRONT - 1)];
         // SAFETY: front entries are only filled from `blocks`, which hold published code
@@ -1221,7 +1229,8 @@ impl Cpu {
             if self.pc != after.2 { diffs.push(format!("pc: jit {:#x} interp {:#x}", after.2, self.pc)); }
             if (self.el, self.spsel, self.daif) != after.7 { diffs.push(format!("el/spsel/daif: jit {:?} interp {:?}", after.7, (self.el, self.spsel, self.daif))); }
             if self.nzcv != after.3 { diffs.push(format!("nzcv: jit {:#x} interp {:#x}", after.3, self.nzcv)); }
-            if self.fpsr != fpsr_after { diffs.push(format!("fpsr: jit {fpsr_after:#x} interp {:#x}", self.fpsr)); }
+            // (compiled code in the browser raises no FPSR flags)
+            if self.fpsr != fpsr_after && !cfg!(target_arch = "wasm32") { diffs.push(format!("fpsr: jit {fpsr_after:#x} interp {:#x}", self.fpsr)); }
             for k in 0..32 { if self.v[k] != after.5[k] { diffs.push(format!("v{k} differs")); } }
             for (off, bytes) in &wrote {
                 // SAFETY: inside guest RAM
