@@ -403,6 +403,11 @@ impl Lockstep {
             OutEv::Text(s) => Out::Json(s),
         }).collect();
         crate::lockstep_fast::encode_done(&mut self.fast_buf, t, wake, &outs, ring.ports());
+        if !ring.fits(self.fast_buf.len()) {
+            // too long for the ring: the kernel takes it as one JSON line on the socket instead
+            // (FAST_PATH.md); the ring's head stays 0, so no doorbell
+            return self.send_done(&json(&out));
+        }
         let Peer::Stream { writer, .. } = &mut self.peer else { unreachable!("the fast path runs over a socket") };
         ring.send(&self.fast_buf, writer.as_mut())?;
         if let Some(r) = self.record.as_mut() {

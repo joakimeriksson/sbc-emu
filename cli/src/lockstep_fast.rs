@@ -102,6 +102,10 @@ impl Ring {
 
     pub(crate) fn ports(&self) -> &[String] { &self.ports }
 
+    /// Does a message of `n` bytes fit the ring? One that does not goes over the socket as a
+    /// JSON line instead (FAST_PATH.md), with the ring's head left at 0.
+    pub(crate) fn fits(&self, n: usize) -> bool { n <= self.ring_bytes }
+
     fn u64_at(&self, off: usize) -> &AtomicU64 { unsafe { &*(self.base.add(off) as *const AtomicU64) } }
     fn u32_at(&self, off: usize) -> &AtomicU32 { unsafe { &*(self.base.add(off) as *const AtomicU32) } }
 
