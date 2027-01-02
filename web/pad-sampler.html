@@ -34,6 +34,7 @@
   h1 { font: 800 clamp(42px, 6vw, 84px)/.94 var(--display); letter-spacing: -.01em; margin: 0; text-wrap: balance; }
   .after p { margin: 0 0 20px; color: var(--silk-2); font-size: 19px; }
   .go { display: inline-block; font: 700 22px/1 var(--display); letter-spacing: .03em; color: var(--mask); background: var(--gold); border-radius: 999px; padding: 15px 26px; text-decoration: none; }
+  .after p.more { margin: 22px 0 0; font-size: 17px; }
   .go:hover { background: #e3c374; color: var(--mask); }
 
   h2 { font: 800 clamp(34px, 4.2vw, 54px)/1 var(--display); margin: 0 0 14px; text-wrap: balance; }
@@ -82,7 +83,8 @@
     <h1>This sampler is only software</h1>
     <div>
       <p>An emulated RK3566 board boots Linux and runs real sampler firmware. The screens and the pads’ colours in the picture come from it. The two samplers and the light show around them are 3D drawings that follow a recording of it.</p>
-      <a class="go" href="https://github.com/joakimeriksson/rk3566-pad-sampler">Get the emulator</a>
+      <a class="go" href="pads/">Play it here</a>
+      <p class="more"><a href="https://www.youtube.com/watch?v=W23wxYcmqds">Watch the film on YouTube</a>, or <a href="https://github.com/joakimeriksson/rk3566-pad-sampler">get the emulator</a> for your computer.</p>
     </div>
   </div>
 
@@ -123,7 +125,8 @@
         <h3>MAGPIE</h3>
         <p class="by">By thoughtgrain, MIT</p>
         <p>A synth and sampler with four tracks. The released program runs as it is, and its song BREAK TECHNO matches the recording its author published.</p>
-        <p><a href="https://thoughtgrain.github.io/magpie/play/">Play MAGPIE in your browser</a>, in its author’s own version, or see it <a href="https://github.com/thoughtgrain/magpie">on GitHub</a></p>
+        <p><a href="pads/">Play it in your browser</a>: a 24 MB download. Its built-in beat plays in real time on a recent computer; its big songs are too heavy there for now.</p>
+        <p><a href="https://github.com/thoughtgrain/magpie">MAGPIE on GitHub</a></p>
       </div>
     </div>
   </section>
@@ -146,7 +149,7 @@ cargo build --release
 </main>
 
 <div class="wrap"><footer>
-  <p>The emulator is an independent project, not affiliated with or endorsed by the makers of any hardware or firmware named here. It contains no vendor firmware, sounds, artwork or logos, and has no means to unpack any.</p>
+  <p>The emulator is an independent project, not affiliated with or endorsed by the makers of any hardware or firmware named here. It contains no vendor firmware, sounds, artwork or logos, and has no means to unpack any. <a href="pads/licences.txt">Licences of the browser version</a>.</p>
   <p>In the picture, the screens and the pads’ colours are a recording of MAGPIE playing its song BREAK TECHNO; the samplers, the light beams and the glowing floor are drawn. Rockchip, Arm, Apple and Linux are trademarks of their owners.</p>
 </footer></div>
 </body>
