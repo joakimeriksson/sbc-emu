@@ -10,10 +10,20 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ## [Unreleased]
 
-## [0.2.0] - 2027-01-01
+## [0.2.0] - 2027-01-02
 
 ### Added
 
+- New boards since 0.1.0: Raspberry Pi 3 Model B+, 3B, 3A+ and Zero 2 W, Raspberry Pi 5, NVIDIA
+  Jetson Orin Nano, StarFive VisionFive 2, Radxa CM5, Radxa Zero 3W and Pollen Robotics' Microduck,
+  and the Asimov 1 robot's head computer and motion control board. The README's table says what
+  runs on each; most are experimental.
+- Raspberry Pi 3 Model B+, 3B, 3A+ and Zero 2 W (docs/raspberry-pi-3.md): Raspberry Pi OS Lite from
+  the SD card, HDMI, USB, Ethernet, Wi-Fi, Bluetooth and the VideoCore IV 3D GPU with Mesa's vc4.
+- Radxa Zero 3W (`--board radxa-zero3`, docs/radxa-zero3.md): Armbian from its microSD card on an
+  RK3566. Microduck (`--board microduck`, docs/microduck.md): Pollen's own image from the eMMC, with
+  the robot's servo bus, camera, sound, Wi-Fi, Bluetooth and sensors, against
+  [duck-sim](https://github.com/joakimeriksson/duck-sim)'s world.
 - The pad sampler's page on the site (`web/pad-sampler.html`): a board built on sbc-emu in its own
   project, [rk3566-pad-sampler](https://github.com/joakimeriksson/rk3566-pad-sampler).
 - The browser build's A64 JIT translates FP and Advanced SIMD, exclusives and ordered accesses, and
