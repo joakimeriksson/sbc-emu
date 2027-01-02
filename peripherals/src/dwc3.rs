@@ -33,8 +33,13 @@
 //!   coming), and its `XferComplete` ends the transfer. `SetStall` on endpoint 0 or 1 is the PC's
 //!   STALL.
 //!
+//! - **Isochronous endpoints:** while the PC has the stream open and the driver has not started the
+//!   endpoint, one `XferNotReady` with the microframe number; `StartTransfer`'s parameter is the
+//!   microframe of the first packet, and one descriptor goes each interval from there, with an
+//!   `XferInProgress` for it. An interval the driver has nothing ready for passes empty.
+//!
 //! Not modelled: SuperSpeed (the board's DT caps the port at high speed), the OTG and host
-//! roles (the DT says `peripheral`), streams, isochronous endpoints, LPM, suspend and
+//! roles (a board with both wraps this and an xHCI), streams, LPM, suspend and
 //! hibernation, link errors.
 use crate::dma::Dma;
 use crate::usb_pc::{Pc, Setup};
@@ -69,6 +74,7 @@ const DCTL: u32 = 0xc704;
 const DEVTEN: u32 = 0xc708;
 const DSTS: u32 = 0xc70c;
 const DGCMD: u32 = 0xc714;
+const DALEPENA: u32 = 0xc720;
 const DEPCMD_BASE: u32 = 0xc800;
 
 const DCTL_RUN_STOP: u32 = 1 << 31;
@@ -118,6 +124,9 @@ const NRDY_REPEAT_NS: u64 = 5_000_000;
 /// most transfer descriptors one endpoint serves at a time, and link TRBs one walk follows
 const TD_BATCH: usize = 64;
 const LINK_HOPS: usize = 4;
+const UFRAME_NS: u64 = 125_000;
+/// how far behind isochronous endpoints may run and still catch up (microframes: 100 ms)
+const ISO_LATE: u64 = 800;
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Ep {
@@ -129,6 +138,11 @@ struct Ep {
     /// the next TRB the controller reads
     trb: u64,
     stalled: bool,
+    /// isochronous: microframes per packet; the microframe of the next one; the PC's tokens have
+    /// been reported (`XferNotReady`) since the endpoint was last stopped
+    iso: Option<u32>,
+    next_uf: u64,
+    asked: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -379,7 +393,12 @@ impl Dwc3 {
         let cmd = value & 0xf;
         let mut readback = value & !(CMDACT | 0xf000);
         match cmd {
-            CMD_SETEPCONFIG => self.eps[n].events = par1,
+            CMD_SETEPCONFIG => {
+                self.eps[n].events = par1;
+                // type 1 is isochronous; bInterval - 1 in the second parameter
+                self.eps[n].iso = (n > 1 && (par0 >> 1) & 3 == 1).then(|| 1 << ((par1 >> 16) & 0xf));
+                self.eps[n].asked = false;
+            }
             CMD_SETSTALL => {
                 self.eps[n].stalled = true;
                 if n <= 1 && self.control.take().is_some() {
@@ -392,11 +411,19 @@ impl Dwc3 {
                 ep.trb = (u64::from(par0) << 32) | u64::from(par1);
                 ep.started = true;
                 ep.stalled = false;
+                if let Some(every) = ep.iso {
+                    // the 16-bit microframe number, near the one now
+                    let uf = self.now / UFRAME_NS;
+                    let ahead = (value >> 16).wrapping_sub(uf as u32) as u16 as i16;
+                    ep.next_uf = uf.saturating_add_signed(i64::from(ahead)).max(uf + 1);
+                    if ahead < 1 { ep.next_uf = uf + u64::from(every); }
+                }
                 // the transfer resource index (`DWC3_DEPCMD_GET_RSC_IDX`)
                 readback = (readback & !(0x7f << 16)) | ((n as u32 + 1) << 16);
             }
             CMD_ENDTRANSFER => {
                 self.eps[n].started = false;
+                self.eps[n].asked = false;
                 if value & CMDIOC != 0 {
                     self.eps[n].regs[3] = readback;
                     self.post_ep(n, DEPEVT_EPCMDCMPLT, 0, CMD_ENDTRANSFER << 8, dma);
@@ -407,7 +434,7 @@ impl Dwc3 {
         }
         self.eps[n].regs[3] = readback;
         if matches!(cmd, CMD_STARTTRANSFER | CMD_UPDATETRANSFER) {
-            if n <= 1 { self.serve_control(dma); } else { self.serve(n, dma); }
+            if n <= 1 { self.serve_control(dma); } else if self.eps[n].iso.is_none() { self.serve(n, dma); }
         }
     }
 
@@ -511,6 +538,50 @@ impl Dwc3 {
             if ioc || status != 0 {
                 let kind = if self.eps[n].events & EN_XFERINPROGRESS != 0 { DEPEVT_XFERINPROGRESS } else { DEPEVT_XFERCOMPLETE };
                 self.post_ep(n, kind, status | if ioc { STATUS_IOC } else { 0 }, 0, dma);
+            }
+        }
+    }
+
+    /// Isochronous endpoint `n`: the packets due by now.
+    fn serve_iso(&mut self, n: usize, every: u32, dma: &mut Dma) {
+        let (uf, addr) = (self.now / UFRAME_NS, address(n));
+        if !self.pc.wants_iso(addr) || self.reg(DALEPENA) >> n & 1 == 0 {
+            self.eps[n].asked = false;
+            return;
+        }
+        if !self.eps[n].started {
+            if !self.eps[n].asked {
+                self.eps[n].asked = true;
+                self.post_ep(n, DEPEVT_XFERNOTREADY, 0, uf as u32 & 0xffff, dma);
+            }
+            return;
+        }
+        if self.eps[n].next_uf + ISO_LATE < uf { self.eps[n].next_uf = uf; }
+        while self.eps[n].started && self.eps[n].next_uf <= uf {
+            let at = self.eps[n].next_uf;
+            self.eps[n].next_uf += u64::from(every);
+            // the PC sends whether or not the board is ready: its packet is lost then
+            let packet = if n & 1 == 0 { self.pc.iso_out(addr) } else { Vec::new() };
+            let Some((trbs, next)) = self.descriptor(n, dma) else {
+                if let Some(m) = self.pc.music.as_mut() { m.missed += 1; }
+                continue;
+            };
+            let (mut data, mut offset) = (Vec::new(), 0);
+            for t in &trbs {
+                if n & 1 == 1 {
+                    data.extend_from_slice(dma.get(t.buf, t.len()).unwrap_or(&[]));
+                    Self::write_back(dma, t, 0);
+                } else {
+                    let k = t.len().min(packet.len() - offset);
+                    if let Some(b) = dma.slice(t.buf, k) { b.copy_from_slice(&packet[offset..offset + k]); }
+                    offset += k;
+                    Self::write_back(dma, t, t.len() - k);
+                }
+            }
+            if n & 1 == 1 { self.pc.iso_in(addr, &data); }
+            self.eps[n].trb = next;
+            if trbs.iter().any(|t| t.ctrl & TRB_IOC != 0) {
+                self.post_ep(n, DEPEVT_XFERINPROGRESS, STATUS_IOC, at as u32 & 0xffff, dma);
             }
         }
     }
@@ -622,9 +693,10 @@ impl Dwc3 {
                 }
             }
         }
-        if poll || self.pc.has_out() {
-            for n in 2..NUM_EPS {
-                self.serve(n, dma);
+        for n in 2..NUM_EPS {
+            match self.eps[n].iso {
+                Some(every) => self.serve_iso(n, every, dma),
+                None => if poll || self.pc.has_out() { self.serve(n, dma); }
             }
         }
     }
@@ -635,7 +707,8 @@ impl Dwc3 {
         let poll = (self.connected && (self.pc.enumerating() || self.pc.configured || self.control.is_some())).then_some(self.next_poll);
         let nrdy = self.control.as_ref().and_then(|c| matches!(c.stage, Stage::Status(_)).then_some(c.nrdy_at + NRDY_REPEAT_NS));
         let pc = self.connected.then(|| self.pc.next_event(self.now)).flatten();
-        [attach, poll, nrdy, pc].into_iter().flatten().min()
+        let iso = if self.connected { self.eps.iter().filter(|e| e.iso.is_some() && e.started).map(|e| e.next_uf * UFRAME_NS).min() } else { None };
+        [attach, poll, nrdy, pc, iso].into_iter().flatten().min()
     }
 
     /// One line for the run report.
@@ -648,6 +721,9 @@ impl Dwc3 {
             if self.overflows > 0 { format!(" ({} waited for room)", self.overflows) } else { String::new() },
             if self.pc.configured { format!("configured {:04x}:{:04x} ({})", self.pc.vendor_product.0, self.pc.vendor_product.1, self.pc.functions.names.join("+")) } else { "not configured".into() },
             match net.ip { Some(ip) => format!(", leased {}.{}.{}.{} from the board", ip[0], ip[1], ip[2], ip[3]), None => String::new() },
-        )
+        ) + &match self.pc.music.as_ref().filter(|m| m.packets != [0; 2]) {
+            Some(m) => format!("; sound at {} Hz: {} frames recorded, {} played, {} bad packets, {} missed", m.rate, m.frames[0], m.frames[1], m.bad, m.missed),
+            None => String::new(),
+        }
     }
 }

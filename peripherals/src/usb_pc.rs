@@ -14,6 +14,8 @@
 //!   PC reads the port only while a terminal is attached (`serial_open`) and has room for what
 //!   it reads, as `cdc-acm` submits read URBs only while the tty is open: meanwhile the board's
 //!   output waits in the gadget.
+//! - **Music** (`Pc::music`, off unless a board turns it on): the gadget's USB Audio 2 and USB-MIDI
+//!   functions, as a music program would use them (`usb_pc_audio`).
 //! - RNDIS and the mass-storage function are left alone (a PC without HoRNDIS, a disk nobody
 //!   mounts): their endpoints are never polled.
 //!
@@ -22,6 +24,7 @@
 //! transfer per message the PC sends. emu-core's USB devices are the same thing from the other
 //! side (devices a host drives); nothing of theirs runs in reverse here except the descriptor
 //! layouts both follow.
+use crate::usb_pc_audio::{ranges, AudioFn, MidiFn, Music, Stream};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The Jetson's address on the device-mode link (`net_ip` in NVIDIA's script); other boards
@@ -70,6 +73,9 @@ enum Step {
     SetInterface { iface: u8, alt: u8 },
     LineCoding(u8),
     LineState(u8),
+    /// a clock source's rates, and the one to use: (audio control interface, clock)
+    ClockRange(u8, u8),
+    ClockRate(u8, u8, u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +108,8 @@ pub struct SerialFn {
 pub struct Functions {
     pub net: Option<NetFn>,
     pub serial: Option<SerialFn>,
+    pub audio: Option<AudioFn>,
+    pub midi: Option<MidiFn>,
     pub names: Vec<&'static str>,
 }
 
@@ -125,6 +133,8 @@ pub struct Pc {
     /// a terminal has the serial port open: the PC reads it
     pub serial_open: bool,
     pub log: bool,
+    /// a music program is running: it takes the gadget's sound and MIDI
+    pub music: Option<Box<Music>>,
     /// frames the PC dropped (a full OUT queue)
     pub dropped: u64,
 }
@@ -157,6 +167,7 @@ impl Pc {
             serial_rx: Vec::new(),
             serial_open: false,
             log,
+            music: None,
             dropped: 0,
         }
     }
@@ -172,6 +183,7 @@ impl Pc {
         self.reset_at = Some(now);
         self.net.link_down();
         self.net_up = false;
+        if let Some(m) = self.music.as_mut() { m.reset(); }
     }
 
     /// The cable is out (or the board pulled its pull-up).
@@ -183,6 +195,7 @@ impl Pc {
         self.out.clear();
         self.net.link_down();
         self.net_up = false;
+        if let Some(m) = self.music.as_mut() { m.reset(); }
     }
 
     /// The next control transfer, when the previous one finished and the port has recovered.
@@ -201,6 +214,9 @@ impl Pc {
             // 115200 8N1, then DTR and RTS
             Step::LineCoding(iface) => Setup::new(0x21, 0x20, 0, u16::from(iface), 7, vec![0x00, 0xc2, 0x01, 0x00, 0, 0, 8]),
             Step::LineState(iface) => Setup::new(0x21, 0x22, 3, u16::from(iface), 0, Vec::new()),
+            // UAC2's sampling frequency control: RANGE (up to 20 rates), then CUR
+            Step::ClockRange(iface, clock) => Setup::new(0xa1, 2, 0x0100, u16::from_le_bytes([iface, clock]), 242, Vec::new()),
+            Step::ClockRate(iface, clock, rate) => Setup::new(0x21, 1, 0x0100, u16::from_le_bytes([iface, clock]), 4, rate.to_le_bytes().to_vec()),
         })
     }
 
@@ -210,7 +226,8 @@ impl Pc {
         let Some(data) = result else {
             match step {
                 // a function's optional requests: a stall leaves it as it is
-                Step::LineCoding(_) | Step::LineState(_) => {}
+                Step::LineCoding(_) | Step::LineState(_) | Step::ClockRange(..) | Step::ClockRate(..) => {}
+                Step::SetInterface { iface, .. } if self.functions.net.is_none_or(|n| n.data != iface) => {}
                 _ => {
                     eprintln!("[usb-device] the board stalled {step:?}; enumeration stops");
                     self.steps.clear();
@@ -241,6 +258,12 @@ impl Pc {
                     self.steps.push_back(Step::LineCoding(serial.control));
                     self.steps.push_back(Step::LineState(serial.control));
                 }
+                if let Some(audio) = self.functions.audio.as_ref().filter(|_| self.music.is_some()) {
+                    for &clock in &audio.clocks { self.steps.push_back(Step::ClockRange(audio.control, clock)); }
+                    for s in [audio.record, audio.play].into_iter().flatten() {
+                        self.steps.push_back(Step::SetInterface { iface: s.iface, alt: s.alt });
+                    }
+                }
             }
             Step::SetConfiguration(_) => {
                 self.configured = true;
@@ -255,6 +278,15 @@ impl Pc {
                         (None, None) => "nothing".into(),
                     }
                 );
+            }
+            Step::ClockRange(iface, clock) => if let Some(m) = self.music.as_mut() {
+                let rate = m.choose_rate(&ranges(&data));
+                self.steps.push_front(Step::ClockRate(iface, clock, rate));
+            },
+            Step::SetInterface { iface, .. } if self.functions.net.is_none_or(|n| n.data != iface) => {
+                if let (Some(m), Some(a)) = (self.music.as_mut(), self.functions.audio.as_ref()) {
+                    for (k, s) in [a.record, a.play].into_iter().enumerate() { if s.is_some_and(|s| s.iface == iface) { m.streaming[k] = true; } }
+                }
             }
             Step::SetInterface { .. } if !self.net_up => {
                 self.net_up = true;
@@ -278,7 +310,36 @@ impl Pc {
         let serial = self.functions.serial.is_some_and(|s| {
             ep == s.notify || (ep == s.bulk_in && self.serial_open && self.serial_rx.len() < SERIAL_RX_LIMIT)
         });
-        net || serial
+        let midi = self.music.is_some() && self.functions.midi.is_some_and(|m| ep == m.bulk_in);
+        net || serial || midi
+    }
+
+    fn stream(&self, ep: u8) -> Option<(usize, Stream)> {
+        let (m, a) = (self.music.as_ref()?, self.functions.audio.as_ref()?);
+        [a.record, a.play].into_iter().enumerate().find_map(|(k, s)| s.filter(|s| s.ep == ep && m.streaming[k]).map(|s| (k, s)))
+    }
+    /// The PC has this isochronous endpoint's stream open: it sends or asks every interval.
+    pub fn wants_iso(&self, ep: u8) -> bool {
+        self.configured && (self.stream(ep).is_some() || (self.feedback_ep(ep) && self.music.as_ref().is_some_and(|m| m.streaming[1])))
+    }
+    fn feedback_ep(&self, ep: u8) -> bool { ep != 0 && self.functions.audio.as_ref().is_some_and(|a| a.feedback == ep) }
+    /// An isochronous packet from the board.
+    pub fn iso_in(&mut self, ep: u8, data: &[u8]) {
+        let (fb, stream) = (self.feedback_ep(ep), self.stream(ep));
+        let Some(m) = self.music.as_mut() else { return };
+        if fb { m.feedback(data); } else if let Some((_, s)) = stream { m.record(&s, data); }
+    }
+    /// The isochronous packet for the board in this interval.
+    pub fn iso_out(&mut self, ep: u8) -> Vec<u8> {
+        let stream = self.stream(ep);
+        match (self.music.as_mut(), stream) { (Some(m), Some((_, s))) => m.play(&s), _ => Vec::new() }
+    }
+    /// MIDI bytes from the music program to the board; false: nothing takes them.
+    pub fn midi_write(&mut self, bytes: &[u8]) -> bool {
+        let Some(f) = self.functions.midi.filter(|_| self.configured) else { return false };
+        let Some(packets) = self.music.as_mut().map(|m| m.midi_bytes(bytes)) else { return false };
+        for p in packets.chunks(512) { self.queue_out(f.bulk_out, p.to_vec()); }
+        true
     }
 
     /// An IN transfer's bytes.
@@ -298,6 +359,8 @@ impl Pc {
             self.send_frames(replies);
         } else if self.functions.serial.is_some_and(|s| s.bulk_in == ep) {
             self.serial_rx.extend_from_slice(data);
+        } else if self.functions.midi.is_some_and(|m| m.bulk_in == ep) {
+            if let Some(m) = self.music.as_mut() { m.midi_packets(data); }
         }
         // notifications (NCM's connection and speed, ACM's serial state) need no answer
     }
@@ -380,6 +443,7 @@ pub fn parse_config(config: &[u8]) -> Functions {
     let mut unions: Vec<(u8, u8)> = Vec::new(); // (control, data)
     let mut endpoints: Vec<(Iface, u8, u8)> = Vec::new(); // interface, address, attributes
     let mut controls: Vec<Iface> = Vec::new();
+    let (mut audio, mut channels, mut slot) = (AudioFn::default(), 0, 0);
     let mut i = 0;
     while i + 2 <= config.len() {
         let len = usize::from(config[i]);
@@ -399,11 +463,29 @@ pub fn parse_config(config: &[u8]) -> Functions {
                         (2, 0x06, _) => "ECM",
                         (2, 2, 0xff) | (0xe0, 1, 3) | (0xef, 4, 1) => "RNDIS",
                         (2, 2, _) => "ACM",
+                        (1, 1, 0x20) => "UAC2",
+                        (1, 1, _) => "", // the MIDI function's empty control interface, or UAC1's
+                        (1, 2, _) => "",
+                        (1, 3, _) => "MIDI",
                         (8, _, _) => "UMS",
                         (0x0a, _, _) => "", // a data interface belongs to the function before it
                         _ => "other",
                     });
                 }
+            }
+            // USB Audio 2: clock sources; a streaming setting's channels and sample size, then its
+            // isochronous endpoint (or, by its usage bits, the feedback one)
+            0x24 if len >= 8 && iface.class == (1, 1, 0x20) && d[2] == 0x0a => { audio.control = iface.number; audio.clocks.push(d[3]); }
+            0x24 if len >= 16 && iface.class == (1, 2, 0x20) && d[2] == 1 => channels = d[10],
+            0x24 if len >= 6 && iface.class == (1, 2, 0x20) && d[2] == 2 => slot = d[4],
+            5 if len >= 7 && iface.class == (1, 2, 0x20) && d[3] & 3 == 1 => {
+                let s = Stream { iface: iface.number, alt: iface.alt, ep: d[2], channels, slot, interval: 1 << (d[6].clamp(1, 16) - 1) };
+                if d[3] >> 4 & 3 == 1 { audio.feedback = d[2]; }
+                else if d[2] & 0x80 != 0 { audio.record.get_or_insert(s); } else { audio.play.get_or_insert(s); }
+            }
+            5 if len >= 7 && iface.class.0 == 1 && iface.class.1 == 3 && d[3] & 3 == 2 => {
+                let m = functions.midi.get_or_insert_with(MidiFn::default);
+                if d[2] & 0x80 != 0 { m.bulk_in = d[2]; } else { m.bulk_out = d[2]; }
             }
             5 if len >= 7 => endpoints.push((iface, d[2], d[3])),
             0x24 if len >= 5 && d[2] == 6 => unions.push((d[3], d[4])),
@@ -411,6 +493,7 @@ pub fn parse_config(config: &[u8]) -> Functions {
         }
         i += len;
     }
+    if audio.record.is_some() || audio.play.is_some() { functions.audio = Some(audio); }
     functions.names.retain(|n| !n.is_empty());
     let endpoint = |number: u8, alt: Option<u8>, input: bool, kind: u8| {
         endpoints

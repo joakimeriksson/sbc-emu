@@ -727,6 +727,16 @@ pub fn boot_linux(m:&mut Machine,kernel:&[u8],initrd:Option<&[u8]>,cmdline:&str)
     Ok(())
 }
 
+/// Boot `kernel` with a board's own device tree (a `rk3566::Extension` board), whole: the caller
+/// has put the command line and memory in it. No initrd.
+pub fn boot_linux_with_tree(m:&mut Machine,kernel:&[u8],dtb:Vec<u8>)->Result<(),String> {
+    boot_linux(m,kernel,None,"")?;
+    if DTB+dtb.len() as u64>INITRD {return Err("device tree exceeds boot layout".into());}
+    m.soc.ram[DTB as usize..DTB as usize+dtb.len()].copy_from_slice(&dtb);
+    m.dtb=dtb;
+    Ok(())
+}
+
 /// Boot inputs read by emulated firmware from a GPT/ext4 Armbian image.
 pub struct CardBoot {
     pub kernel: Vec<u8>,

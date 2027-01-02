@@ -53,6 +53,7 @@ pub mod tegra_i2c;
 pub mod timebase;
 pub mod uart;
 pub mod usb_pc;
+pub mod usb_pc_audio;
 pub mod vl53l8cx;
 pub mod xhci;
 

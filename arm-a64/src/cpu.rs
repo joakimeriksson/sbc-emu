@@ -78,28 +78,31 @@ pub struct CpuProfile {
     /// interpreter runs these): what a userland built for the core (`-mcpu=cortex-a55`) uses
     /// unconditionally, Pollen's Yocto image for one.
     pub v81_atomics: bool,
+    /// FEAT_DotProd's SDOT and UDOT execute (Armv8.2; otherwise UNDEFINED). Not advertised in
+    /// ID_AA64ISAR0, like the atomics: for programs built for the core.
+    pub dotprod: bool,
 }
 impl CpuProfile {
-    pub const CORTEX_A72: Self = Self { midr: 0x410f_d083, gic_sysregs: false, csv3: false, granule16: false, v81_atomics: false };
+    pub const CORTEX_A72: Self = Self { midr: 0x410f_d083, gic_sysregs: false, csv3: false, granule16: false, v81_atomics: false, dotprod: false };
     /// Cortex-A53 r0p4 (the BCM2837's cores): ARMv8.0 like the A72, no GIC system registers.
-    pub const CORTEX_A53: Self = Self { midr: 0x410f_d034, gic_sysregs: false, csv3: false, granule16: false, v81_atomics: false };
+    pub const CORTEX_A53: Self = Self { midr: 0x410f_d034, gic_sysregs: false, csv3: false, granule16: false, v81_atomics: false, dotprod: false };
     /// Reduced A55 profile: no LSE/FP16/RAS advertised until those features exist.
-    pub const CORTEX_A55: Self = Self { midr: 0x412f_d050, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: false };
-    /// Cortex-A55 r2p0 as the RK3566 has it: the reduced A55 with the LSE atomics and LDAPR,
-    /// which Pollen's Microduck image (built for the A55) uses.
-    pub const CORTEX_A55_RK3566: Self = Self { midr: 0x412f_d050, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: true };
+    pub const CORTEX_A55: Self = Self { midr: 0x412f_d050, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: false, dotprod: false };
+    /// Cortex-A55 r2p0 as the RK3566 has it: the reduced A55 with the LSE atomics, LDAPR and
+    /// the dot products, which programs built for the A55 (Pollen's Microduck image) use.
+    pub const CORTEX_A55_RK3566: Self = Self { midr: 0x412f_d050, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: true, dotprod: true };
     /// Cortex-A76 r4p0 (the RK3588's big cores), with the same reduced feature set as the A55.
-    pub const CORTEX_A76: Self = Self { midr: 0x414f_d0b0, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: false };
+    pub const CORTEX_A76: Self = Self { midr: 0x414f_d0b0, gic_sysregs: true, csv3: false, granule16: false, v81_atomics: false, dotprod: false };
     /// Cortex-A76 r4p1 as the BCM2712 (Raspberry Pi 5) has it: the board's MIDR (`/proc/cpuinfo`
     /// on a Pi 5: variant 0x4, part 0xd0b, revision 1), a GIC-400 (GICv2) beside it, so no GIC
     /// system registers (ID_AA64PFR0_EL1.GIC = 0, as for the A72 and A53 profiles); CSV3 as on the
     /// silicon (the A76 TRM's ID_AA64PFR0_EL1.CSV3 = 1: not affected by Meltdown).
-    pub const CORTEX_A76_GIC400: Self = Self { midr: 0x414f_d0b1, gic_sysregs: false, csv3: true, granule16: true, v81_atomics: false };
+    pub const CORTEX_A76_GIC400: Self = Self { midr: 0x414f_d0b1, gic_sysregs: false, csv3: true, granule16: true, v81_atomics: false, dotprod: false };
     /// Cortex-A78AE identity with the core's implemented ISA feature set. CSV3 as on the silicon
     /// (TRM: ID_AA64PFR0_EL1.CSV3 = 1): Meltdown reads "Not affected", as on the board. The direct
     /// boot passes no KASLR seed, so the kernel then also skips KPTI; a board booted through UEFI
     /// gets a seed, and KASLR forces KPTI on there (the A78AE has no E0PD).
-    pub const CORTEX_A78AE: Self = Self { midr: 0x410f_d421, gic_sysregs: true, csv3: true, granule16: false, v81_atomics: false };
+    pub const CORTEX_A78AE: Self = Self { midr: 0x410f_d421, gic_sysregs: true, csv3: true, granule16: false, v81_atomics: false, dotprod: false };
 }
 
 pub struct Cpu {

@@ -12,6 +12,12 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ### Added
 
+- RK3566: a board made in another crate (`rk3588::rk3566::Extension`), with its own devices and
+  device tree, on the command line's runner (`sbc_emu::run_rk3566_extension`).
+- USB device mode (the RK3566's DWC3): isochronous endpoints, and a music program on the simulated PC
+  (`usb_pc_audio`): USB Audio 2 both ways, at the pace of the gadget's feedback, and USB-MIDI.
+- `SDOT` and `UDOT` on the RK3566's Cortex-A55 (programs built with `-mcpu=cortex-a55` use them).
+- The I2S/TDM controller records a board's stereo line input (`I2sTdm::line`).
 - Wi-Fi on the Raspberry Pi 5 (docs/raspberry-pi-5.md, `scripts/pi5-wifi.txt`): the CYW43455 on
   `sdio2` (the Pi 4's chip model) with the SoC's GPIO bank that powers it (WL_ON) and the bank's
   L2 interrupt controller. Raspberry Pi OS's `brcmfmac` downloads its firmware, `wlan0` has the
