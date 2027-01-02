@@ -10,6 +10,15 @@ in an earlier repository whose history was rewritten; it is summarised here with
 
 ## [Unreleased]
 
+### Added
+
+- The pad sampler plays on the site (`pads/`): the release file of its own project, fetched by
+  `tools/site-build.sh`.
+
+### Changed
+
+- The site carries no film: the pad sampler's is on YouTube.
+
 ## [0.2.0] - 2027-01-02
 
 ### Added
