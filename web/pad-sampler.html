@@ -27,9 +27,9 @@
   nav a { color: var(--silk-2); text-decoration: none; }
   nav a:hover { color: var(--gold); }
 
-  /* the film sits in the dark it was shot in */
+  /* the picture sits in the dark it was shot in */
   .stage { background: #050606; }
-  .stage video { display: block; width: 100%; max-width: calc(78vh * 16 / 9); aspect-ratio: 16 / 9; margin: 0 auto; background: #050606; }
+  .stage img { display: block; width: 100%; max-width: calc(78vh * 16 / 9); aspect-ratio: 16 / 9; margin: 0 auto; background: #050606; }
   .after { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px 64px; padding-block: 44px 64px; align-items: start; }
   h1 { font: 800 clamp(42px, 6vw, 84px)/.94 var(--display); letter-spacing: -.01em; margin: 0; text-wrap: balance; }
   .after p { margin: 0 0 20px; color: var(--silk-2); font-size: 19px; }
@@ -76,12 +76,12 @@
 </div>
 
 <main>
-  <div class="stage"><video controls playsinline preload="none" poster="pad-sampler.jpg" src="pad-sampler.mp4" aria-label="Film, 74 seconds: the emulated board boots Linux, Melodee plays a track made for the film, then MAGPIE plays its song BREAK TECHNO, shown on two different samplers"></video></div>
+  <div class="stage"><img src="pad-sampler.jpg" alt="The light and the dark pad sampler side by side in the dark, both showing the same MAGPIE recording, with pads lit and coloured light on the floor"></div>
 
   <div class="wrap after">
     <h1>This sampler is only software</h1>
     <div>
-      <p>An emulated RK3566 board boots Linux and runs real sampler firmware. The sound, the screens and the pads’ colours in the film come from it, one take for each firmware. The two samplers and the light show around them are 3D drawings that follow those recordings.</p>
+      <p>An emulated RK3566 board boots Linux and runs real sampler firmware. The screens and the pads’ colours in the picture come from it. The two samplers and the light show around them are 3D drawings that follow a recording of it.</p>
       <a class="go" href="https://github.com/joakimeriksson/rk3566-pad-sampler">Get the emulator</a>
     </div>
   </div>
@@ -116,7 +116,7 @@
       <div>
         <h3>Melodee</h3>
         <p class="by">By Kerem Kilic (Ellic Studio), AGPL-3.0</p>
-        <p>A 16-track groovebox with sampling, a sequencer and effects. It plays the first track in the film, and its own web page opens in your browser over the emulated USB cable.</p>
+        <p>A 16-track groovebox with sampling, a sequencer and effects. Its own web page opens in your browser over the emulated USB cable.</p>
         <p><a href="https://github.com/keremimo/melodee-sample">Melodee on GitHub</a></p>
       </div>
       <div>
@@ -147,7 +147,7 @@ cargo build --release
 
 <div class="wrap"><footer>
   <p>The emulator is an independent project, not affiliated with or endorsed by the makers of any hardware or firmware named here. It contains no vendor firmware, sounds, artwork or logos, and has no means to unpack any.</p>
-  <p>In the film, the boot log is shortened and each recording is cut to length. The sound, the screens and the pads’ colours are the recordings; the samplers, the light beams, the glowing floor and the floating pads are drawn for the film. Melodee’s 16 samples and track were made with Python for it. BREAK TECHNO comes with MAGPIE, with a few tracks muted for a bar at a time by a script. Rockchip, Arm, Apple and Linux are trademarks of their owners.</p>
+  <p>In the picture, the screens and the pads’ colours are a recording of MAGPIE playing its song BREAK TECHNO; the samplers, the light beams and the glowing floor are drawn. Rockchip, Arm, Apple and Linux are trademarks of their owners.</p>
 </footer></div>
 </body>
 </html>
